@@ -1,0 +1,146 @@
+// The Abla matvec_q8_0 and matvec_q8_0_decode_batch (src/kernels/abla_q8.ab) against a host reference in the CUDA C
+// kernels' order (matvec_q8_0.ab): per lane, its blocks and parts in turn with fmaf(scale * q, x, sum), then the
+// shuffle-down tree to lane 0. Bit for bit on Inkling's shape (the unchecked fast path), with the activations off a
+// 16-byte boundary (the checked loads) and with the weights at an odd address (the bytewise lanes); every batched
+// stream matches the reference for its input alone.
+import "abla/io"
+import "abla/float"
+import "abla/math"
+import "abla/kernel"
+import "../../src/backend/backend.ab"
+import "../../src/backend/cuda.ab"
+import "support.ab"
+
+// testSignal scaled by 1/pi plus a small varying offset: values that round, so a different summation order changes the bits.
+fun roughSignal(count: int, seed: int): array<f32> {
+    val base = testSignal(count, seed)
+    val out: array<f32> = []
+    for (i in 0 until count) out.append(base[i] * f32(0.31830987) + f32FromInt(i % 7) * f32(0.0137))
+    out
+}
+
+fun sameBits(name: string, got: array<f32>, expected: array<f32>): bool {
+    for (i in 0 until expected.size) {
+        if (f32ToBits(got[i]) != f32ToBits(expected[i])) {
+            println("$name: element $i is ${got[i]}, expected ${expected[i]}")
+            return false
+        }
+    }
+    true
+}
+
+// rows x cols of Q8_0 blocks: finite binary16 scales of both signs between about 2^-6 and 2^-2, quants of every value.
+fun q8Weights(rows: int, cols: int): array<int> {
+    val bytes: array<int> = []
+    for (block in 0 until rows * cols / 32) {
+        val scale = 0x2400 + (block * 397) % 0x1400 + (if (block % 3 == 1) 0x8000 else 0)
+        bytes.append(scale & 255)
+        bytes.append(scale >> 8)
+        for (i in 0 until 32) bytes.append((block * 61 + i * 29 + i / 5 * 7) & 255)
+    }
+    bytes
+}
+
+fun signedByte(value: int): f32 = f32FromInt(if (value >= 128) value - 256 else value)
+
+// The CUDA C kernel's result for row `row`: q8_dot_packed (even row address) or q8_dot_bytewise (odd), then the
+// shuffle-down tree.
+fun q8Reference(bytes: array<int>, x: array<f32>, xAt: int, row: int, cols: int, odd: bool): f32 {
+    val blocks = cols / 32
+    val start = row * blocks * 34
+    val sums: array<f32> = []
+    for (lane in 0 until 32) {
+        var sum = f32(0.0)
+        if (odd) {
+            for (block in 0 until blocks) {
+                val base = start + block * 34
+                val value = kernelF16ToF32(bytes[base] | (bytes[base + 1] << 8)) * signedByte(bytes[base + 2 + lane])
+                sum = fma(value, x[xAt + block * 32 + lane], sum)
+            }
+        } else {
+            val part = lane % 8
+            var block = lane / 8
+            while (block < blocks) {
+                val base = start + block * 34
+                val scale = kernelF16ToF32(bytes[base] | (bytes[base + 1] << 8))
+                for (j in 0 until 4) {
+                    sum = fma(scale * signedByte(bytes[base + 2 + part * 4 + j]), x[xAt + block * 32 + part * 4 + j], sum)
+                }
+                block = block + 4
+            }
+        }
+        sums.append(sum)
+    }
+    var width = 16
+    while (width > 0) {
+        for (lane in 0 until width) sums[lane] = sums[lane] + sums[lane + width]
+        width = width / 2
+    }
+    sums[0]
+}
+
+// `bytes` uploaded `offset` bytes into a device buffer (an odd offset puts every row at an odd address).
+fun uploadBytes(var backend: Backend, bytes: array<int>, offset: int): DeviceBuffer? {
+    val words: array<int> = []
+    val total = bytes.size + offset
+    for (word in 0 until (total + 3) / 4) {
+        var value = 0
+        for (k in 0 until 4) {
+            val at = word * 4 + k - offset
+            if (at >= 0 && at < bytes.size) value = value | (bytes[at] << (8 * k))
+        }
+        words.append(value)
+    }
+    uploadWords(backend, words)
+}
+
+// matvec_q8_0 and matvec_q8_0_decode_batch (2 to 4 streams) on rows x cols, the weights `wOffset` bytes and each input
+// `xOffset` floats past their buffers' starts.
+fun testShape(var backend: Backend, rows: int, cols: int, wOffset: int, xOffset: int): bool {
+    val bytes = q8Weights(rows, cols)
+    val streams = 4
+    val stride = (cols + xOffset + 7) / 4 * 4 // floats between the streams' inputs: each starts xOffset floats past a 16-byte boundary
+    val x = roughSignal(streams * stride, 91)
+    val expected: array<array<f32>> = []
+    for (s in 0 until streams) {
+        val column: array<f32> = []
+        for (row in 0 until rows) column.append(q8Reference(bytes, x, s * stride + xOffset, row, cols, wOffset % 2 == 1))
+        expected.append(column)
+    }
+    val label = "${rows}x${cols}, weights +$wOffset, inputs +$xOffset"
+    val dw = uploadBytes(backend, bytes, wOffset) ?? return false
+    val dx = uploadFloats(backend, x) ?? return false
+    val dy = uploadFloats(backend, roughSignal(streams * rows, 92)) ?? return false
+    if (!backend.launch("matvec_q8_0", kernelArgs().pointer(dw, wOffset).pointer(dx, xOffset * 4).pointer(dy).u32(rows).u32(cols), [rows]))
+        return false
+    if (!sameBits("matvec_q8_0 $label", downloadFloats(backend, dy, rows) ?? return false, expected[0])) return false
+    for (count in 2 until 5) {
+        val dyb = uploadFloats(backend, roughSignal(streams * rows, 93)) ?? return false
+        var args = kernelArgs().pointer(dw, wOffset).u32(rows).u32(cols).u32(count)
+        for (s in 0 until 4) {
+            val source = if (s < count) s else 0
+            args.pointer(dx, (source * stride + xOffset) * 4)
+            args.pointer(dyb, source * rows * 4)
+        }
+        if (!backend.launch("matvec_q8_0_decode_batch", args, [rows])) return false
+        val got = downloadFloats(backend, dyb, streams * rows) ?? return false
+        for (s in 0 until count) {
+            val column: array<f32> = []
+            for (row in 0 until rows) column.append(got[s * rows + row])
+            if (!sameBits("matvec_q8_0_decode_batch $label, $count streams, stream $s", column, expected[s])) return false
+        }
+    }
+    true
+}
+
+fun main: int {
+    var backend = cudaBackend() ?? return 1
+    val ok = testShape(backend, 384, 2304, 0, 0) && testShape(backend, 37, 2304, 0, 1) && testShape(backend, 37, 96, 1, 0) &&
+        testShape(backend, 9, 96, 3, 2)
+    if (!ok || !backend.close()) {
+        println("abla q8 kernel test FAILED (${cudaLastError()})")
+        return 1
+    }
+    println("abla matvec_q8_0 and matvec_q8_0_decode_batch match the CUDA C order bit for bit")
+    0
+}

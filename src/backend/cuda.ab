@@ -26,6 +26,7 @@ import "../kernels/abla_rmsnorm.ab"
 import "../kernels/abla_moe_route.ab"
 import "../kernels/abla_tail.ab"
 import "../kernels/abla_depth_mix.ab"
+import "../kernels/abla_q8.ab"
 import "abla/kernel"
 import "../kernels/rope.ab"
 import "../kernels/attention_decode.ab"
@@ -765,8 +766,9 @@ private val cudaKernels = [
     // Its batched entry point: up to four lanes' (x, y, ids), blockIdx.y lane * nUsed + slot.
     CudaKernelSpec("matvec_nvfp4_indexed_lanes", kernelMatvecNvfp4, 4, 128,
         cudaIndexedLanesArguments, cudaNvfp4IndexedLanesShape, 2, 19),
-    CudaKernelSpec("matvec_q8_0_decode_batch", kernelBatchQ8_0, 4, 128, cudaQ8DecodeBatchArguments, cudaQ8DecodeBatchShape),
-    CudaKernelSpec("matvec_q8_0", kernelMatvecQ8_0, 4, 128, cudaMatvecArguments, cudaQ8Shape),
+    CudaKernelSpec(ablaQ8BatchKernel, kernelBatchQ8_0, 4, 128, cudaQ8DecodeBatchArguments, cudaQ8DecodeBatchShape,
+        abla = true, ablaElementBytes = [1]),
+    CudaKernelSpec(ablaQ8Kernel, kernelMatvecQ8_0, 4, 128, cudaMatvecArguments, cudaQ8Shape, abla = true, ablaElementBytes = [1]),
     CudaKernelSpec("matvec_q8_0_indexed", kernelMatvecQ8_0, 4, 128,
         cudaIndexedMatvecArguments, cudaQ8IndexedShape, 2, 9),
     CudaKernelSpec("matvec_q4_k_indexed", kernelMatvecK, 4, 128,

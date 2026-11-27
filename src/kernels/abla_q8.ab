@@ -1,0 +1,190 @@
+import "abla/float"
+import "abla/kernel"
+import "abla/simd"
+
+// matvec_q8_0 and matvec_q8_0_decode_batch as Abla `@kernel` functions (ablac #1233), launched by those specs in
+// src/backend/cuda.ab in place of the CUDA C ones in matvec_q8_0.ab, with the same bits. GGML Q8_0 rows are blocks of
+// 34 bytes: a binary16 scale, then 32 signed bytes. One subgroup per row. When the row starts at an even address, lane l
+// takes blocks l / 8, l / 8 + 4, ... and in each the four weights 4 * (l % 8) to 4 * (l % 8) + 3 (two 2-byte loads)
+// against four activations (one f32x4); each weight is scale * q, and the four fold into the lane's sum as an fma chain.
+// At an odd address lane l takes weight l of every block, as q8_dot_bytewise does. The lanes' sums meet as CUDA's
+// shuffle-down loop gives lane 0 them (kernelSubgroupSum). The batched kernel reads each weight once for 2 to 4
+// streams and keeps every stream's order the same as the single one's, so a lane of a batch matches a solo decode.
+
+// The launch names of these kernels: their CudaKernelSpecs, and their PTX entries (the functions' own names).
+val ablaQ8Kernel = "matvec_q8_0"
+val ablaQ8BatchKernel = "matvec_q8_0_decode_batch"
+
+// The f32 value of the signed byte in the low 8 bits of `bits`.
+fun q8Signed(bits: int): f32 = f32FromInt(((bits & 255) ^ 128) - 128)
+
+// The binary16 scale of the block at byte `base`: one 2-byte load when `fast` (the caller has shown it inside and even).
+private trusted fun q8Scale(w: KernelU8Buffer, base: int, fast: bool): f32 =
+    kernelF16ToF32(if (fast) w.loadU16Aligned(base) else w.loadU16(base))
+
+// The four signed bytes of part `piece` of the block at `base`, little-endian in one int: two 2-byte loads when `fast`,
+// as the CUDA C kernel reads them.
+private trusted fun q8Quants(w: KernelU8Buffer, base: int, piece: int, fast: bool): int {
+    val at = base + 2 + piece * 4
+    if (fast) w.loadU16Aligned(at) | (w.loadU16Aligned(at + 2) << 16) else w.loadU32(at)
+}
+
+// Activations `index` to `index + 3`: one 16-byte load when `fast` (the caller has shown them inside and aligned).
+private trusted fun q8Values(x: KernelF32Buffer, index: int, fast: bool): f32x4 =
+    if (fast) x.load4Aligned(index) else x.load4(index)
+
+// sum + w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3, one fma each in that order (the CUDA C kernels' fmaf chain).
+fun q8Dot4(sum: f32, w0: f32, w1: f32, w2: f32, w3: f32, v: f32x4): f32 =
+    kernelFma(w3, v.get(3), kernelFma(w2, v.get(2), kernelFma(w1, v.get(1), kernelFma(w0, v.get(0), sum))))
+
+// This lane's sum of the row at byte `start` (`blocks` blocks, even address), loads unchecked when `fast`.
+private trusted fun q8RowPacked(w: KernelU8Buffer, x: KernelF32Buffer, start: int, blocks: int, fast: bool): f32 {
+    val lane = kernelSubgroupLane()
+    val piece = lane % 8
+    var sum = f32(0.0)
+    var block = lane / 8
+    while (block < blocks) {
+        val base = start + block * 34
+        val scale = q8Scale(w, base, fast)
+        val quants = q8Quants(w, base, piece, fast)
+        sum = q8Dot4(sum, scale * q8Signed(quants), scale * q8Signed(quants >> 8), scale * q8Signed(quants >> 16),
+            scale * q8Signed(quants >> 24), q8Values(x, block * 32 + piece * 4, fast))
+        block = block + 4
+    }
+    sum
+}
+
+// This lane's sum of the row at byte `start` at an odd address: weight `lane` of every block, checked loads.
+private fun q8RowBytewise(w: KernelU8Buffer, x: KernelF32Buffer, start: int, blocks: int): f32 {
+    val lane = kernelSubgroupLane()
+    var sum = f32(0.0)
+    var block = 0
+    while (block < blocks) {
+        val base = start + block * 34
+        sum = kernelFma(kernelF16ToF32(w.loadU16(base)) * q8Signed(w.load(base + 2 + lane)), x.load(block * 32 + lane), sum)
+        block = block + 1
+    }
+    sum
+}
+
+// Whether `x` holds elements 0 to cols - 1 at a 16-byte-aligned start (so every f32x4 of a row is one aligned load).
+private fun q8InputFast(x: KernelF32Buffer, cols: int): bool = cols <= x.size() && x.isAligned(0, 16)
+
+// Whether the row of `blocks` blocks at byte `start` is inside `w` at an even address.
+private fun q8RowFast(w: KernelU8Buffer, start: int, blocks: int): bool =
+    start >= 0 && start + blocks * 34 <= w.size() && w.isAligned(start, 2)
+
+/** y[row] = row `row` of the Q8_0 matrix `w` (rows x cols, cols a multiple of 32) dot x, a subgroup per row. */
+@kernel
+trusted fun matvec_q8_0(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer, rows: int, cols: int) {
+    val row = kernelGlobalId() / kernelSubgroupSize()
+    if (row >= rows) return
+    val blocks = cols / 32
+    val start = row * (blocks * 34)
+    var sum = f32(0.0)
+    if (!w.isAligned(start, 2)) sum = q8RowBytewise(w, x, start, blocks)
+    else if (q8RowFast(w, start, blocks) && q8InputFast(x, cols)) sum = q8RowPacked(w, x, start, blocks, true)
+    else sum = q8RowPacked(w, x, start, blocks, false)
+    val total = kernelSubgroupSum(sum)
+    if (kernelSubgroupLane() == 0) y.store(row, total)
+}
+
+// One row of the batched kernel for `streams` (2 to 4, a constant at each call) streams at an even address, loads
+// unchecked when `fast`: each block's four weights once, then each stream's fma chain in the single kernel's order.
+private trusted fun q8BatchPacked(w: KernelU8Buffer, start: int, blocks: int, row: int, streams: int, fast: bool,
+    x0: KernelF32Buffer, y0: KernelF32Buffer, x1: KernelF32Buffer, y1: KernelF32Buffer,
+    x2: KernelF32Buffer, y2: KernelF32Buffer, x3: KernelF32Buffer, y3: KernelF32Buffer) {
+    val lane = kernelSubgroupLane()
+    val piece = lane % 8
+    var s0 = f32(0.0)
+    var s1 = f32(0.0)
+    var s2 = f32(0.0)
+    var s3 = f32(0.0)
+    var block = lane / 8
+    while (block < blocks) {
+        val base = start + block * 34
+        val scale = q8Scale(w, base, fast)
+        val quants = q8Quants(w, base, piece, fast)
+        val w0 = scale * q8Signed(quants)
+        val w1 = scale * q8Signed(quants >> 8)
+        val w2 = scale * q8Signed(quants >> 16)
+        val w3 = scale * q8Signed(quants >> 24)
+        val index = block * 32 + piece * 4
+        s0 = q8Dot4(s0, w0, w1, w2, w3, q8Values(x0, index, fast))
+        s1 = q8Dot4(s1, w0, w1, w2, w3, q8Values(x1, index, fast))
+        if (streams > 2) s2 = q8Dot4(s2, w0, w1, w2, w3, q8Values(x2, index, fast))
+        if (streams > 3) s3 = q8Dot4(s3, w0, w1, w2, w3, q8Values(x3, index, fast))
+        block = block + 4
+    }
+    q8BatchStore(row, streams, s0, y0, s1, y1, s2, y2, s3, y3)
+}
+
+// One row of the batched kernel at an odd address: weight `lane` of every block, once for every stream.
+private fun q8BatchBytewise(w: KernelU8Buffer, start: int, blocks: int, row: int, streams: int,
+    x0: KernelF32Buffer, y0: KernelF32Buffer, x1: KernelF32Buffer, y1: KernelF32Buffer,
+    x2: KernelF32Buffer, y2: KernelF32Buffer, x3: KernelF32Buffer, y3: KernelF32Buffer) {
+    val lane = kernelSubgroupLane()
+    var s0 = f32(0.0)
+    var s1 = f32(0.0)
+    var s2 = f32(0.0)
+    var s3 = f32(0.0)
+    var block = 0
+    while (block < blocks) {
+        val base = start + block * 34
+        val value = kernelF16ToF32(w.loadU16(base)) * q8Signed(w.load(base + 2 + lane))
+        val index = block * 32 + lane
+        s0 = kernelFma(value, x0.load(index), s0)
+        s1 = kernelFma(value, x1.load(index), s1)
+        if (streams > 2) s2 = kernelFma(value, x2.load(index), s2)
+        if (streams > 3) s3 = kernelFma(value, x3.load(index), s3)
+        block = block + 1
+    }
+    q8BatchStore(row, streams, s0, y0, s1, y1, s2, y2, s3, y3)
+}
+
+// Each stream's lane sums met in lane 0 (every lane takes part in each subgroup sum), stored at `row` of its output.
+private fun q8BatchStore(row: int, streams: int, s0: f32, y0: KernelF32Buffer, s1: f32, y1: KernelF32Buffer,
+    s2: f32, y2: KernelF32Buffer, s3: f32, y3: KernelF32Buffer) {
+    val t0 = kernelSubgroupSum(s0)
+    val t1 = kernelSubgroupSum(s1)
+    var t2 = f32(0.0)
+    var t3 = f32(0.0)
+    if (streams > 2) t2 = kernelSubgroupSum(s2)
+    if (streams > 3) t3 = kernelSubgroupSum(s3)
+    if (kernelSubgroupLane() == 0) {
+        y0.store(row, t0)
+        y1.store(row, t1)
+        if (streams > 2) y2.store(row, t2)
+        if (streams > 3) y3.store(row, t3)
+    }
+}
+
+/** matvec_q8_0 for `streams` (2 to 4) decode streams at once: y_s[row] = row `row` of `w` dot x_s, each weight read once
+ *  (the batched decode graph's launch, src/model/decode_batch.ab). Every y_s gets the bits matvec_q8_0 gives it alone. */
+@kernel
+trusted fun matvec_q8_0_decode_batch(w: KernelU8Buffer, rows: int, cols: int, streams: int,
+    x0: KernelF32Buffer, y0: KernelF32Buffer, x1: KernelF32Buffer, y1: KernelF32Buffer,
+    x2: KernelF32Buffer, y2: KernelF32Buffer, x3: KernelF32Buffer, y3: KernelF32Buffer) {
+    val row = kernelGlobalId() / kernelSubgroupSize()
+    if (row >= rows || streams < 2 || streams > 4) return
+    val blocks = cols / 32
+    val start = row * (blocks * 34)
+    if (!w.isAligned(start, 2)) {
+        if (streams == 2) q8BatchBytewise(w, start, blocks, row, 2, x0, y0, x1, y1, x2, y2, x3, y3)
+        if (streams == 3) q8BatchBytewise(w, start, blocks, row, 3, x0, y0, x1, y1, x2, y2, x3, y3)
+        if (streams == 4) q8BatchBytewise(w, start, blocks, row, 4, x0, y0, x1, y1, x2, y2, x3, y3)
+        return
+    }
+    // One check for the whole row (outside the loop, so the loads of later blocks can be issued early).
+    val fast = q8RowFast(w, start, blocks) && q8InputFast(x0, cols) && q8InputFast(x1, cols) &&
+        (streams < 3 || q8InputFast(x2, cols)) && (streams < 4 || q8InputFast(x3, cols))
+    if (fast) {
+        if (streams == 2) q8BatchPacked(w, start, blocks, row, 2, true, x0, y0, x1, y1, x2, y2, x3, y3)
+        if (streams == 3) q8BatchPacked(w, start, blocks, row, 3, true, x0, y0, x1, y1, x2, y2, x3, y3)
+        if (streams == 4) q8BatchPacked(w, start, blocks, row, 4, true, x0, y0, x1, y1, x2, y2, x3, y3)
+        return
+    }
+    if (streams == 2) q8BatchPacked(w, start, blocks, row, 2, false, x0, y0, x1, y1, x2, y2, x3, y3)
+    if (streams == 3) q8BatchPacked(w, start, blocks, row, 3, false, x0, y0, x1, y1, x2, y2, x3, y3)
+    if (streams == 4) q8BatchPacked(w, start, blocks, row, 4, false, x0, y0, x1, y1, x2, y2, x3, y3)
+}
