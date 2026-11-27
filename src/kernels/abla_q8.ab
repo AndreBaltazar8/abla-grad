@@ -89,6 +89,16 @@ trusted fun matvec_q8_0(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffe
     if (kernelSubgroupLane() == 0) y.store(row, total)
 }
 
+// q8Dot4 of the part with scale `scale` and quants `quants` against activations `index` to `index + 3` of `x`.
+private trusted fun q8DotPart(sum: f32, scale: f32, quants: int, x: KernelF32Buffer, index: int, fast: bool): f32 =
+    q8Dot4(sum, scale * q8Signed(quants), scale * q8Signed(quants >> 8), scale * q8Signed(quants >> 16),
+        scale * q8Signed(quants >> 24), q8Values(x, index, fast))
+
+// `sum` with three parts of blocks 4 apart (activations from `index`, index + 128 and index + 256) added in that order.
+private trusted fun q8Dot3(sum: f32, sa: f32, qa: int, sb: f32, qb: int, sc: f32, qc: int, x: KernelF32Buffer, index: int,
+    fast: bool): f32 =
+    q8DotPart(q8DotPart(q8DotPart(sum, sa, qa, x, index, fast), sb, qb, x, index + 128, fast), sc, qc, x, index + 256, fast)
+
 // One row of the batched kernel for `streams` (2 to 4, a constant at each call) streams at an even address, loads
 // unchecked when `fast`: each block's four weights once, then each stream's fma chain in the single kernel's order.
 private trusted fun q8BatchPacked(w: KernelU8Buffer, start: int, blocks: int, row: int, streams: int, fast: bool,
@@ -101,6 +111,25 @@ private trusted fun q8BatchPacked(w: KernelU8Buffer, start: int, blocks: int, ro
     var s2 = f32(0.0)
     var s3 = f32(0.0)
     var block = lane / 8
+    // Three of the lane's blocks an iteration, so their loads are in flight together (the CUDA C kernel's unroll);
+    // each stream still adds them in block order.
+    while (block + 8 < blocks) {
+        val baseA = start + block * 34
+        val baseB = baseA + 4 * 34
+        val baseC = baseA + 8 * 34
+        val sa = q8Scale(w, baseA, fast)
+        val qa = q8Quants(w, baseA, piece, fast)
+        val sb = q8Scale(w, baseB, fast)
+        val qb = q8Quants(w, baseB, piece, fast)
+        val sc = q8Scale(w, baseC, fast)
+        val qc = q8Quants(w, baseC, piece, fast)
+        val index = block * 32 + piece * 4
+        s0 = q8Dot3(s0, sa, qa, sb, qb, sc, qc, x0, index, fast)
+        s1 = q8Dot3(s1, sa, qa, sb, qb, sc, qc, x1, index, fast)
+        if (streams > 2) s2 = q8Dot3(s2, sa, qa, sb, qb, sc, qc, x2, index, fast)
+        if (streams > 3) s3 = q8Dot3(s3, sa, qa, sb, qb, sc, qc, x3, index, fast)
+        block = block + 12
+    }
     while (block < blocks) {
         val base = start + block * 34
         val scale = q8Scale(w, base, fast)
