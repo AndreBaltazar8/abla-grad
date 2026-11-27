@@ -60,16 +60,18 @@ Aggregate greedy tokens per second of two to four independent sessions decoded i
 short seeded prefix (3 to 30 tokens), so attention is shallow. Every run compares each lane's greedy IDs and all
 200,058 final logits with the same lane replayed alone, and all matched bit for bit.
 
-| Lanes | abla-grad `63d7c54` tok/s | abla-grad `ce57198` tok/s | abla-grad `524259e` tok/s | abla-grad `be1b654` tok/s |
-|---:|---:|---:|---:|---:|
-| 2 | 183.1 | 207.6 | 219.5 | 221.1 |
-| 3 | 200.8 | 241.5 | 265.0 | 268.5 |
-| 4 | 218.5 | 283.7 | 291.1 | 304.8 |
+| Lanes | abla-grad `63d7c54` tok/s | abla-grad `ce57198` tok/s | abla-grad `524259e` tok/s | abla-grad `be1b654` tok/s | abla-grad `02744f8` tok/s |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 183.1 | 207.6 | 219.5 | 221.1 | 221.7 |
+| 3 | 200.8 | 241.5 | 265.0 | 268.5 | 268.9 |
+| 4 | 218.5 | 283.7 | 291.1 | 304.8 | 307.0 |
 
 `ce57198` runs each lane's unbatched launches on its own graph branch outside the model's fork, and `524259e` inside it
 too. Each pair of columns is one interleaved session: `524259e` was measured against `ce57198` at 214.0 / 256.2 / 277.7
 in its own, and `be1b654` (the batched Q8_0 matvec keeps several blocks' loads in flight) against `2057e70` (the code
-of `524259e`) at 219.8 / 263.9 / 297.3. Build `tests/bench/decode_sessions.ab` with
+of `524259e`) at 219.8 / 263.9 / 297.3. `02744f8` runs the Q8_0 matvecs as Abla `@kernel`s (`src/kernels/abla_q8.ab`,
+the same bits as the CUDA C ones) and was measured against `efc9887` (the CUDA C kernels) at 221.6 / 267.9 / 304.8 (2
+lanes over nine rounds, 3 and 4 over three). Build `tests/bench/decode_sessions.ab` with
 the installed ablac and the Nix shell's CUDA and NVRTC, then run, for each lane count:
 
 ```sh
