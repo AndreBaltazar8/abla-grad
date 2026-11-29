@@ -1089,9 +1089,13 @@ private fun cudaDecodeAttentionSpecs(): array<CudaKernelSpec> {
         val isGrouped = spec.name.startsWith(grouped)
         val base = if (isGrouped) grouped else split
         val name = spec.name + "_decode_batch"
-        val source = spec.source.replace("extern \"C\" __global__ void ${base}(",
+        // The grouped kernel carries launch bounds (attention_split.ab); the batch kernel that inlines it takes the same.
+        val bounds = "__launch_bounds__(256, 2)"
+        val source = spec.source.replace("extern \"C\" __global__ void $bounds ${base}(",
+            "static __device__ __forceinline__ void decode_attention_lane(").replace("extern \"C\" __global__ void ${base}(",
             "static __device__ __forceinline__ void decode_attention_lane(")
-        result.append(CudaKernelSpec(name, "#define DECODE_ATTENTION_BATCH $name\n" + source + "\n" + decodeAttentionBatch,
+        val defines = "#define DECODE_ATTENTION_BATCH $name\n" + (if (isGrouped) "#define DECODE_ATTENTION_BOUNDS $bounds\n" else "")
+        result.append(CudaKernelSpec(name, defines + source + "\n" + decodeAttentionBatch,
             1, 256, splitArgs, if (isGrouped) cudaAttentionGroupedBatchShape else cudaAttentionUngroupedBatchShape, 2))
     }
     result

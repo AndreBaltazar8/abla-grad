@@ -145,7 +145,7 @@ extern "C" __global__ void attention_rel_merge_gated(const float *part, float *o
 // Three query heads share one physical K/V row. Each warp keeps the same key
 // partition and FP32 reduction order as attention_rel_split_step at 128 dimensions.
 val kernelAttentionGrouped = kvAddressing + "\n" + """
-extern "C" __global__ void attention_rel_grouped_step(const float *q, const kv_element *k, const kv_element *v,
+extern "C" __global__ void __launch_bounds__(256, 2) attention_rel_grouped_step(const float *q, const kv_element *k, const kv_element *v,
     const float *table, float *part, const unsigned *step, unsigned heads, unsigned kvHeads,
     unsigned dim, unsigned window, unsigned extent, unsigned maxCtx, float scale, unsigned splits) {
     const unsigned pos = step[1], group = blockIdx.x / splits, split = blockIdx.x % splits;
@@ -159,13 +159,34 @@ extern "C" __global__ void attention_rel_grouped_step(const float *q, const kv_e
         #pragma unroll
         for (int d=0; d<4; ++d) query[h][d] = q[(group*3+h)*128 + lane + 32*d];
     }
-    for (unsigned j=split*8+warp; j<=pos; j+=8*splits) {
+    // Software-pipelined: the next key's K, V and bias loads are issued before this key's arithmetic, so a warp keeps
+    // two keys' loads in flight (at 114 registers only 16 warps an SM run, too few to hide one key's latency). The
+    // arithmetic and its order are unchanged.
+    const unsigned stride = 8*splits;
+    float key[4], value[4], bias[3];
+    unsigned j = split*8+warp;
+    if (j <= pos) {
         const unsigned long long row = base + (unsigned long long)j*128 + lane;
-        float key[4], value[4];
         #pragma unroll
         for (int d=0; d<4; ++d) {
             key[d] = kv_load(k, row+32*d);
             value[d] = kv_load(v, row+32*d);
+        }
+        #pragma unroll
+        for (int h=0; h<3; ++h) bias[h] = table[(group*3+h)*(extent+1) + min(pos-j,extent)];
+    }
+    for (; j<=pos; j+=stride) {
+        const unsigned next = j + stride;
+        float nextKey[4] = {}, nextValue[4] = {}, nextBias[3] = {};
+        if (next <= pos) {
+            const unsigned long long row = base + (unsigned long long)next*128 + lane;
+            #pragma unroll
+            for (int d=0; d<4; ++d) {
+                nextKey[d] = kv_load(k, row+32*d);
+                nextValue[d] = kv_load(v, row+32*d);
+            }
+            #pragma unroll
+            for (int h=0; h<3; ++h) nextBias[h] = table[(group*3+h)*(extent+1) + min(pos-next,extent)];
         }
         #pragma unroll
         for (int h=0; h<3; ++h) {
@@ -175,7 +196,7 @@ extern "C" __global__ void attention_rel_grouped_step(const float *q, const kv_e
             #pragma unroll
             for (int w=16; w; w>>=1) dot += __shfl_down_sync(0xffffffffu,dot,w);
             float score = __shfl_sync(0xffffffffu,dot,0)*scale;
-            score += table[(group*3+h)*(extent+1) + min(pos-j,extent)];
+            score += bias[h];
             const float m = fmaxf(mx[h],score);
             const float a = total[h] == 0 ? 0 : expf(mx[h]-m), b = expf(score-m);
             total[h] = total[h]*a+b;
@@ -183,6 +204,13 @@ extern "C" __global__ void attention_rel_grouped_step(const float *q, const kv_e
             #pragma unroll
             for (int d=0; d<4; ++d) accum[h][d] = fmaf(b,value[d],accum[h][d]*a);
         }
+        #pragma unroll
+        for (int d=0; d<4; ++d) {
+            key[d] = nextKey[d];
+            value[d] = nextValue[d];
+        }
+        #pragma unroll
+        for (int h=0; h<3; ++h) bias[h] = nextBias[h];
     }
     __shared__ float values[3][8][128], sum[3][8], maxima[3][8], weight[3][8];
     #pragma unroll
@@ -232,7 +260,10 @@ struct DecodeAttentionLane {
 #define ATTN_LANE_ARGS(n) const float *q##n, const kv_element *k##n, const kv_element *v##n, \
     const float *table##n, float *part##n, const unsigned *step##n, unsigned context##n
 #define ATTN_LANE(n) DecodeAttentionLane{q##n, k##n, v##n, table##n, part##n, step##n, context##n}
-extern "C" __global__ void DECODE_ATTENTION_BATCH(
+#ifndef DECODE_ATTENTION_BOUNDS
+#define DECODE_ATTENTION_BOUNDS
+#endif
+extern "C" __global__ void DECODE_ATTENTION_BOUNDS DECODE_ATTENTION_BATCH(
     ATTN_LANE_ARGS(0), ATTN_LANE_ARGS(1), ATTN_LANE_ARGS(2), ATTN_LANE_ARGS(3),
     unsigned heads, unsigned kvHeads, unsigned dim, unsigned window,
     unsigned extent, float scale, unsigned splits) {
