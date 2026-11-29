@@ -30,14 +30,54 @@ private fun serveSessionKey(request: HttpRequest): string {
 private fun serveIsChat(request: HttpRequest): bool =
     request.method == "POST" && (request.path == "/v1/chat/completions" || request.path == "/chat/completions")
 
+// The queue's calls on descriptors it owns: the listener, the poller and each intake socket, borrowed for one call. Since
+// ablac's descriptor capabilities (#1310, warn from 0.2.80), only trusted code wraps a descriptor number in a socket type,
+// writes a socket's descriptor or passes a number to abla/sys.
+private trusted fun serveCloseDescriptor(descriptor: int): bool = linuxTcpCloseDescriptor(descriptor)
+
+private trusted fun serveWatchDescriptor(poller: int, descriptor: int, enabled: bool): bool {
+    val borrowed = SocketPoller(poller)
+    val watched = if (enabled) borrowed.watchDescriptor(descriptor) else borrowed.unwatchDescriptor(descriptor)
+    borrowed.descriptor = -1
+    watched
+}
+
+private trusted fun serveWaitPoller(poller: int, maximumEvents: int, timeout: int): SocketEvents {
+    val borrowed = SocketPoller(poller)
+    val batch = borrowed.wait(maximumEvents, timeout)
+    borrowed.descriptor = -1
+    batch
+}
+
+private trusted fun serveAccept(listener: int): TcpConnection {
+    val borrowed = TcpListener(listener)
+    val connection = borrowed.accept()
+    borrowed.descriptor = -1
+    move(connection)
+}
+
+// Gives up an accepted connection's descriptor to the intake list (TcpConnection.release() is newer than ablac 0.2.79).
+private trusted fun serveKeepDescriptor(var connection: TcpConnection): int {
+    val fd = connection.descriptor
+    connection.descriptor = -1
+    fd
+}
+
+private trusted fun serveReadDescriptor(descriptor: int, maximum: int): SocketReadResult {
+    val borrowed = TcpConnection(descriptor)
+    val read = borrowed.readResult(maximum)
+    borrowed.descriptor = -1
+    read
+}
+
 class ServeQueue(
     val listener: int, val poller: int,
     val reading: array<ServeReading> = [], val waiting: array<ServeQueuedRequest> = [],
     var bytes: int = 0, var lastSession: string = "", var servedSession: bool = false, var failed: bool = false
 ) {
     fun closePending(): void {
-        for (entry in this.reading) linuxTcpCloseDescriptor(entry.descriptor)
-        for (entry in this.waiting) linuxTcpCloseDescriptor(entry.descriptor)
+        for (entry in this.reading) serveCloseDescriptor(entry.descriptor)
+        for (entry in this.waiting) serveCloseDescriptor(entry.descriptor)
         this.reading.clear()
         this.waiting.clear()
         this.bytes = 0
@@ -45,17 +85,12 @@ class ServeQueue(
     }
 
 fun watch(descriptor: int, enabled: bool): bool {
-    val poller = SocketPoller(this.poller)
-    val watched = if (enabled) poller.watchDescriptor(descriptor) else poller.unwatchDescriptor(descriptor)
-    poller.descriptor = -1
-    watched
+    serveWatchDescriptor(this.poller, descriptor, enabled)
 }
 
 fun admit(): void {
         for (index in 0 until SERVE_INTAKE_SOCKETS) {
-            val listener = TcpListener(this.listener)
-            val connection = listener.accept()
-            listener.descriptor = -1
+            var connection = serveAccept(this.listener)
             if (connection.descriptor < 0) return
             if (!connection.setNonblocking()) {
                 connection.close()
@@ -70,8 +105,7 @@ fun admit(): void {
                 connection.close()
                 continue
             }
-            val fd = connection.descriptor
-            connection.descriptor = -1
+            val fd = serveKeepDescriptor(connection)
             this.reading.append(ServeReading(fd, monotonicMilliseconds(), httpEventChunkState(), byteBuffer()))
         }
         return
@@ -80,15 +114,13 @@ fun admit(): void {
     fun discard(entry: ServeReading): void {
         this.bytes -= entry.bytes
         this.watch(entry.descriptor, false)
-        linuxTcpCloseDescriptor(entry.descriptor)
+        serveCloseDescriptor(entry.descriptor)
         return
     }
 
     fun readReady(index: int): void {
         val entry = this.reading.takeAt(index)
-        val connection = TcpConnection(entry.descriptor)
-        val read = connection.readResult(131072)
-        connection.descriptor = -1
+        val read = serveReadDescriptor(entry.descriptor, 131072)
         if (!read.hasData()) {
             if (read.errorCode == 11) this.reading.append(entry) else this.discard(entry)
             return
@@ -127,9 +159,7 @@ fun admit(): void {
 
     fun pump(timeout: int): void {
         if (this.failed || tcpShutdownRequested()) return
-        val poller = SocketPoller(this.poller)
-        val batch = poller.wait(SERVE_INTAKE_SOCKETS + 2, timeout)
-        poller.descriptor = -1
+        val batch = serveWaitPoller(this.poller, SERVE_INTAKE_SOCKETS + 2, timeout)
         if (batch.errorCode != 0) {
             this.failed = true
             return
@@ -181,7 +211,9 @@ fun admit(): void {
     }
 }
 
-fun serveQueuedConnection(descriptor: int): TcpConnection {
+// Takes over the descriptor of a queued request (the queue gave it up with the request): trusted, as it wraps a
+// descriptor number.
+trusted fun serveQueuedConnection(descriptor: int): TcpConnection {
     val connection = TcpConnection(descriptor)
     if (!connection.setNonblocking(false) || !connection.setTimeouts(SERVE_SOCKET_TIMEOUT, SERVE_SOCKET_TIMEOUT)) connection.close()
     move(connection)

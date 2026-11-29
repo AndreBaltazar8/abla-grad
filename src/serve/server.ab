@@ -55,12 +55,28 @@ private fun serveSpecialId(tokenizer: Tokenizer, text: string): int {
     if (ids.size == 1) ids[0] else -1
 }
 
-// Writes `text` to the socket `descriptor` without taking ownership (closures cannot capture the connection itself).
-private fun serveSend(descriptor: int, text: string): bool {
+// Writes `text` to the socket `descriptor` without taking ownership (closures cannot capture the connection itself):
+// trusted, as it wraps a descriptor number (ablac's descriptor capabilities, #1310).
+private trusted fun serveSend(descriptor: int, text: string): bool {
     var link = TcpConnection(descriptor)
     val written = link.write(text)
     link.descriptor = -1
     written >= 0
+}
+
+// Readies a queued request's socket for its batched reply and leaves it open for the run, which keeps the number:
+// false when the socket could not be set up (it is closed then).
+private trusted fun servePrepareQueued(descriptor: int): bool {
+    var prepared = serveQueuedConnection(descriptor)
+    if (prepared.descriptor < 0) return false
+    prepared.descriptor = -1
+    true
+}
+
+// Takes back the socket of a finished batched run as a connection, which closes it.
+private trusted fun serveAdoptDescriptor(descriptor: int): TcpConnection {
+    val connection = TcpConnection(descriptor)
+    move(connection)
 }
 
 private fun serveWriteJson(var connection: TcpConnection, status: int, body: string): void {
@@ -369,9 +385,7 @@ private fun ServeBatchRequest.finished(): bool {
 }
 
 private fun ServeBatchRequest.start(modelName: string, var counters: ServeCounters): void {
-    val prepared = serveQueuedConnection(this.entry.descriptor)
-    if (prepared.descriptor < 0) return
-    prepared.descriptor = -1
+    if (!servePrepareQueued(this.entry.descriptor)) return
     counters.requests += 1
     val id = "chatcmpl-${counters.requests}-${monotonicMilliseconds()}"
     val name = if (this.request.model != "") this.request.model else modelName
@@ -386,7 +400,7 @@ private fun ServeBatchRequest.start(modelName: string, var counters: ServeCounte
 
 private fun ServeBatchRequest.finish(message: string = ""): void {
     if (!this.opened) return
-    var connection = TcpConnection(this.run.fd)
+    var connection = serveAdoptDescriptor(this.run.fd)
     if (message != "") {
         if (this.run.streaming) this.run.send("data: ${serveErrorBody(message, "server_error", "")}\n\n")
         else serveWriteError(connection, 500, message, "server_error", "")
