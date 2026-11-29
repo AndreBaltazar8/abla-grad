@@ -3,7 +3,7 @@
 - [GGUF reader](../src/gguf/reader.ab) maps the file read-only. Tensor addresses stay valid until close. [Quantization layouts](../src/gguf/quant.ab) define block sizes and row strides.
 - [Tokenizer](../src/tokenizer/tokenizer.ab) loads byte-level BPE from GGUF or Hugging Face JSON. Fixed IDs and special-token cases live in [tests/prompts](../tests/prompts).
 - Model code calls [typed ops](../src/ops.ab) over [Backend](../src/backend/backend.ab). A device buffer belongs to its allocating backend; drop releases it. Kernel parameters are ordered by the op and launch geometry comes from the backend registry.
-- [CUDA](../src/backend/cuda.ab) uses the driver API, CUDA graphs and NVRTC. Kernel sources and ABIs live in [src/kernels](../src/kernels); CPU reference implementations live in the tests. The backend also loads compiler-emitted PTX for Abla `@kernel` definitions.
+- [CUDA](../src/backend/cuda.ab) uses the driver API, CUDA graphs and NVRTC. Kernel sources and ABIs live in [src/kernels](../src/kernels); CPU reference implementations live in the tests. The backend also loads compiler-emitted PTX for Abla `@kernel` definitions; [kernel requests](kernel-requests.md) lists what those kernels still need from ablac.
 - [The fusion generator](../src/fuse) emits CUDA kernels from supported op chains. `tools/test-fuse.sh` covers accepted and rejected chains.
 
 ## Inkling
