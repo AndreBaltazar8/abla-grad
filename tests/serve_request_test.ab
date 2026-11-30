@@ -1,0 +1,98 @@
+// serve's request parser (src/serve/openai.ab): the requests it rejects, and the model, stream and stop fields of
+// requests it accepts. Also its error replies. Tools, message content, token limits, usage and responses aren't tested.
+import "abla/io"
+import "abla/json"
+import "../src/serve/openai.ab"
+
+private fun failed(label: string): bool {
+    eprintln("serve request test: $label failed")
+    false
+}
+
+// A rejected request gives no result and exactly one error.
+private fun rejects(label: string, body: string, expected: string): bool {
+    val errors: array<string> = []
+    val request = serveParseRequest(body, errors)
+    if (request != null || errors.size != 1) return failed(label)
+    if (errors[0] != expected) return failed(label)
+    true
+}
+
+private fun checkRejected(): bool {
+    val notObject = "the request body is not a JSON object"
+    if (!rejects("an empty body", "", notObject)) return false
+    if (!rejects("a body that isn't JSON", "not json", notObject)) return false
+    if (!rejects("a cut-off body", "{\"messages\":[", notObject)) return false
+    if (!rejects("an array body", "[]", notObject)) return false
+    if (!rejects("a string body", "\"text\"", notObject)) return false
+    if (!rejects("a number body", "7", notObject)) return false
+
+    val notArray = "messages must be an array"
+    if (!rejects("a body without messages", "{}", notArray)) return false
+    if (!rejects("null messages", "{\"messages\":null}", notArray)) return false
+    if (!rejects("object messages", "{\"messages\":{}}", notArray)) return false
+    if (!rejects("string messages", "{\"messages\":\"hi\"}", notArray)) return false
+
+    val noRole = "every message needs a role"
+    if (!rejects("a number message", "{\"messages\":[7]}", noRole)) return false
+    if (!rejects("a string message", "{\"messages\":[\"hi\"]}", noRole)) return false
+    if (!rejects("a message without a role", "{\"messages\":[{}]}", noRole)) return false
+    if (!rejects("a null role", "{\"messages\":[{\"role\":null}]}", noRole)) return false
+    if (!rejects("a number role", "{\"messages\":[{\"role\":7}]}", noRole)) return false
+    // One bad message rejects the whole request, even after a good one.
+    rejects("a bad second message", "{\"messages\":[{\"role\":\"user\"},{}]}", noRole)
+}
+
+// Parses a request with one message and the given other fields, then checks its model, stream and stop values.
+private fun accepts(label: string, fields: string, stream: bool, stop: array<string>): bool {
+    val errors: array<string> = []
+    val request = serveParseRequest("{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\"}]$fields}", errors)
+    if (request == null) return failed(label)
+    if (errors.size != 0 || request.messages.size != 1) return failed(label)
+    if (request.model != "test-model" || request.stream != stream) return failed(label)
+    if (request.stop.size != stop.size) return failed(label)
+    for (i in 0 until stop.size) if (request.stop[i] != stop[i]) return failed(label)
+    true
+}
+
+private fun checkAccepted(): bool {
+    if (!accepts("stream on, without stop", ",\"stream\":true", true, [])) return false
+    if (!accepts("stream off, without stop", ",\"stream\":false", false, [])) return false
+    if (!accepts("a stop string", ",\"stream\":false,\"stop\":\"END\"", false, ["END"])) return false
+    if (!accepts("a stop list", ",\"stream\":true,\"stop\":[\"B\",\"A\"]", true, ["B", "A"])) return false
+    if (!accepts("an empty stop list", ",\"stream\":false,\"stop\":[]", false, [])) return false
+    // Entries in a stop list that are empty or aren't strings are dropped. The others keep their order.
+    accepts("a mixed stop list", ",\"stream\":false,\"stop\":[\"B\",\"\",7,null,{},\"A\"]", false, ["B", "A"])
+}
+
+// Reads the reply back as JSON, so this doesn't depend on its spacing or key order.
+private fun errorReply(label: string, message: string, kind: string, code: string): bool {
+    val parsed = jsonParse(serveErrorBody(message, kind, code))
+    if (!parsed.succeeded || !parsed.value.isObject()) return failed(label)
+    val error = parsed.value.get("error")
+    if (!error.isObject()) return failed(label)
+    if (!error.get("message").isString() || error.getString("message") != message) return failed(label)
+    if (!error.get("type").isString() || error.getString("type") != kind) return failed(label)
+    if (!error.has("param") || jsonStringify(error.get("param")) != "null") return failed(label)
+    if (!error.has("code")) return failed(label)
+    if (code == "") {
+        if (jsonStringify(error.get("code")) != "null") return failed(label)
+        return true
+    }
+    if (!error.get("code").isString() || error.getString("code") != code) return failed(label)
+    true
+}
+
+private fun checkErrorReplies(): bool {
+    if (!errorReply("an error with a code", "no such endpoint", "invalid_request_error", "not_found")) return false
+    if (!errorReply("an error without a code", "request failed", "server_error", "")) return false
+    if (!errorReply("an empty error message", "", "server_error", "")) return false
+    // Quotes, a backslash (U+005C) and a line break need escaping in JSON.
+    errorReply("an error that needs escaping", "say \"hi\" \u005c then\nstop", "invalid_request_error", "bad \"code\"")
+}
+
+fun main: int {
+    if (!checkRejected() || !checkAccepted() || !checkErrorReplies()) return 1
+    println("serve request checks passed")
+    0
+}
