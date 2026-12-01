@@ -1,0 +1,50 @@
+// serveCanonicalArguments (src/serve/template.ab): a JSON object's text with its top-level keys sorted and no extra
+// spaces. Nested objects keep their key order. The non-blank text below that isn't a JSON object gives "". Blank text,
+// repeated keys, keys with capital or non-ASCII letters, and number formats aren't tested.
+import "abla/io"
+import "../src/serve/template.ab"
+
+private fun check(label: string, arguments: string, expected: string): bool {
+    val actual = serveCanonicalArguments(arguments)
+    if (actual == expected) return true
+    eprintln("serve arguments test: $label gave '$actual', not '$expected'")
+    false
+}
+
+private fun checkObjects(): bool {
+    if (!check("an empty object", "{}", "{}")) return false
+    if (!check("an empty object with spaces", " { } ", "{}")) return false
+    if (!check("one key", "{\"path\":\"a.txt\"}", "{\"path\":\"a.txt\"}")) return false
+    if (!check("sorted keys", "{\"a\":1,\"b\":2,\"c\":3}", "{\"a\":1,\"b\":2,\"c\":3}")) return false
+    if (!check("reversed keys", "{\"d\":4,\"c\":3,\"b\":2,\"a\":1}", "{\"a\":1,\"b\":2,\"c\":3,\"d\":4}")) return false
+    // A key comes before any longer key that starts with it.
+    if (!check("keys that start the same", "{\"ab\":1,\"b\":2,\"a\":3,\"abc\":4}", "{\"a\":3,\"ab\":1,\"abc\":4,\"b\":2}")) return false
+    if (!check("spaces and line breaks", " { \"b\" : [ 2 , 1 ] ,\n \"a\" : true } ", "{\"a\":true,\"b\":[2,1]}")) return false
+    if (!check("null, false and an empty string", "{\"c\":\"\",\"b\":false,\"a\":null}", "{\"a\":null,\"b\":false,\"c\":\"\"}")) return false
+    // Only spaces outside strings are removed.
+    if (!check("spaces in strings", "{\"b c\": \" x  y \", \"a\": 1}", "{\"a\":1,\"b c\":\" x  y \"}")) return false
+    // U+005C is the backslash, so the quotes inside the key and value are escaped in both texts.
+    if (!check("escaped quotes", "{\"b\":\"say \u005c\"hi\u005c\"\",\"a\u005c\"\":1}", "{\"a\u005c\"\":1,\"b\":\"say \u005c\"hi\u005c\"\"}")) return false
+    // Only the top-level keys are sorted. Keys in nested objects and items in lists keep their order.
+    if (!check("a nested object", "{\"z\":{\"d\":1,\"c\":{\"y\":2,\"x\":3}},\"a\":4}", "{\"a\":4,\"z\":{\"d\":1,\"c\":{\"y\":2,\"x\":3}}}")) return false
+    check("objects in a list", "{\"b\":[{\"q\":1,\"p\":2},{\"n\":3,\"m\":4}],\"a\":[]}", "{\"a\":[],\"b\":[{\"q\":1,\"p\":2},{\"n\":3,\"m\":4}]}")
+}
+
+private fun checkNotObjects(): bool {
+    if (!check("text that isn't JSON", "path", "")) return false
+    if (!check("a cut-off object", "{\"a\":1", "")) return false
+    if (!check("an object without a value", "{\"a\":}", "")) return false
+    if (!check("text after an object", "{\"a\":1} extra", "")) return false
+    if (!check("a list", "[]", "")) return false
+    if (!check("a list with an object", "[{\"a\":1}]", "")) return false
+    if (!check("a string", "\"a\"", "")) return false
+    if (!check("a number", "7", "")) return false
+    if (!check("true", "true", "")) return false
+    check("null", "null", "")
+}
+
+fun main: int {
+    if (!checkObjects() || !checkNotObjects()) return 1
+    println("serve arguments checks passed")
+    0
+}
