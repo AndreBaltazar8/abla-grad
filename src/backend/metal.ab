@@ -8,15 +8,22 @@
 // (useResource), and Metal tracks no hazards on it. Launches are encoded into one concurrent compute encoder with a
 // buffer barrier before each dispatch, so they run in order; command buffers are committed every so many dispatches
 // and at every wait, each waiting on an event its predecessor signals.
+//
+// A recording (metal_recording.ab) becomes an indirect command buffer whose commands read their argument structs from
+// a buffer the recording owns (indirect commands have no setBytes), written once when the recording ends; replay
+// executes it one level at a time with buffer barriers between levels. When an indirect command buffer cannot hold a
+// recording, replay re-encodes the recorded launches instead, which is slower (said once a process).
 import "backend.ab"
 import "platform.ab"
 import "metal_args.ab"
 import "metal_buffers.ab"
 import "metal_pipeline.ab"
+import "metal_recording.ab"
 import "macos/objc.ab"
 import "../kernels/metal/registry.ab"
 import "abla/kernel"
 import "abla/fs"
+import "abla/io"
 import "abla/process/environment"
 import "abla/process/time"
 import "abla/unsafe/memory"
@@ -29,16 +36,22 @@ private val METAL_PAGE_BYTES = 16384
 // Committing every so many dispatches lets the GPU start while the host is still encoding.
 private val METAL_DISPATCHES_PER_COMMAND_BUFFER = 64
 private val METAL_STATUS_COMPLETED = 4
+private val METAL_USAGE_READ = 1
 private val METAL_USAGE_READ_WRITE = 3
 private val METAL_BARRIER_BUFFERS = 1
 private val METAL_DISPATCH_CONCURRENT = 1
 private val METAL_PIPELINE_FAIL_ON_ARCHIVE_MISS = 4
 private val METAL_FAMILY_APPLE7 = 1007
 private val METAL_FAMILY_METAL3 = 5001
+private val METAL_INDIRECT_CONCURRENT_DISPATCH = 32
+// The offset alignment of every argument slot in a recording's argument buffer (generous: Apple silicon needs 4 bytes
+// for constant buffers, older Macs 256).
+private val METAL_ARGUMENT_ALIGN = 256
 
 private var metalError = ""
 private var metalAllocationError = ""
 private val metalDebug = KernelDebug()
+private var metalReencodeNoticed = false
 
 fun metalLastError(): string = metalError
 fun metalLastAllocationError(): string = metalAllocationError
@@ -52,8 +65,33 @@ private fun metalFail(message: string): bool {
     false
 }
 
-// A kernel's compute pipeline with the limits its launches are checked against and its argument struct.
-class MetalPipeline(val state: int, val maxThreads: int, val staticShared: int, val layout: MetalArgsLayout)
+private fun metalReencodeNotice(reason: string): void {
+    if (metalReencodeNoticed) return
+    metalReencodeNoticed = true
+    eprintln("abla-grad: Metal recordings are re-encoded on every replay, which is slower: $reason")
+    return
+}
+
+// A kernel's compute pipeline with the limits its launches are checked against, its argument struct and whether
+// indirect command buffers can run it.
+class MetalPipeline(val state: int, val maxThreads: int, val staticShared: int, val layout: MetalArgsLayout,
+    val indirect: bool)
+
+// A recording slot (a Recording's handle is its index): the launches of the recording being made or of a finished one
+// (`live`), their replay order and levels, and the indirect command buffer and argument buffer holding them (both 0
+// when replay re-encodes the launches). A released slot is reused.
+class MetalRecorded(
+    val commands: MetalCommandList,
+    var live: bool,
+    var order: array<int>,
+    var ranges: array<MetalCommandRange>,
+    var icb: int,
+    var arguments: int
+)
+
+fun metalRecordingSlot(): MetalRecorded = MetalRecorded(metalCommandList(), false, [], [], 0, 0)
+
+class MetalIndirect(val icb: int, val arguments: int, val error: string = "")
 
 class MetalBackend(
     var device: int,
@@ -88,7 +126,15 @@ class MetalBackend(
     var archive: int = 0,
     var archiveCache: MetalArchiveCache? = null,
     var archiveDirty: bool = false,
-    var liveBuffers: int = 0
+    var liveBuffers: int = 0,
+    // Whether launches are being recorded instead of run, into slot `current`, and the first failure while recording
+    // (endRecording then gives no recording).
+    var recording: bool = false,
+    var current: int = 0,
+    var recordingError: string = "",
+    val slots: array<MetalRecorded> = [],
+    // ABLA_GRAD_METAL_ICB=0 turns indirect command buffers off: every recording is re-encoded at replay.
+    val indirectEnabled: bool = true
 ) : Backend {
     fun name(): string = "metal"
     // Metal has no E4M3 hardware; the metal kernel set has no FP8 KV kernels.
@@ -143,9 +189,14 @@ class MetalBackend(
         val entry = this.table.remove(handle)
         if (entry == null) return
         this.liveBuffers -= 1
-        // Queued or running work may still reach the buffer; it goes once that work is done.
-        if (this.commandBuffer == 0 && this.inFlight.size == 0) objcRelease(entry.object)
-        else this.deferredReleases.append(entry.object)
+        this.releaseLater(entry.object)
+        return
+    }
+
+    // Releases an object now, or once the queued or running work that may still use it has finished.
+    fun releaseLater(object: int): void {
+        if (object == 0) return
+        if (this.commandBuffer == 0 && this.inFlight.size == 0) objcRelease(object) else this.deferredReleases.append(object)
         return
     }
 
@@ -158,6 +209,7 @@ class MetalBackend(
     // ---- copies ----
 
     fun copyRangeValid(buffer: DeviceBuffer, offset: int, hostAddress: int, bytes: int): bool {
+        if (this.recording) return metalFail("copies and synchronization are not allowed while recording")
         if (buffer.owner != this || offset < 0 || bytes < 0 || offset > buffer.bytes || bytes > buffer.bytes - offset ||
             (hostAddress == 0 && bytes != 0)) return metalFail("Metal copy range or buffer owner is invalid")
         true
@@ -310,6 +362,7 @@ class MetalBackend(
     }
 
     fun synchronize(): bool {
+        if (this.recording) return metalFail("copies and synchronization are not allowed while recording")
         val ok = this.drain()
         this.saveArchive()
         ok
@@ -317,10 +370,19 @@ class MetalBackend(
 
     // ---- launches ----
 
-    trusted fun launch(kernel: string, args: KernelArgs, problem: array<int>): bool {
+    trusted fun launch(kernel: string, args: KernelArgs, problem: array<int>): bool =
+        this.recorded(this.launchOrRecord(kernel, args, problem))
+
+    // Notes the first failure while recording.
+    fun recorded(ok: bool): bool {
+        if (!ok && this.recording && this.recordingError == "") this.recordingError = metalError
+        ok
+    }
+
+    trusted fun launchOrRecord(kernel: string, args: KernelArgs, problem: array<int>): bool {
         val debug = metalDebug
         if (debug.always && debug.skipSingle != "" && debug.skipSingle == kernel) return true
-        if (debug.always && debug.skipKernels.size > 0) {
+        if ((this.recording || debug.always) && debug.skipKernels.size > 0) {
             for (skipped in debug.skipKernels) if (skipped == kernel) return true
         }
         val checked = metalLaunchCheck(kernel, args, problem)
@@ -335,48 +397,50 @@ class MetalBackend(
         val dispatch = metalDispatchCheck(kernel, geometry, pipeline.maxThreads, pipeline.staticShared, this.deviceShared,
             pipeline.layout.dynamicShared, packed.bytes.size)
         if (dispatch.error != "") return metalFail(dispatch.error)
-        var started = 0
-        if (debug.timeKernels) {
-            if (!this.drain()) return false
-            started = monotonicNanoseconds()
+        if (this.recording) {
+            this.slots[this.current].commands.record(kernel, pipeline.state, pipeline.indirect, packed.bytes, dispatch, used.addresses)
+            debug.launchCounts.set(kernel, (debug.launchCounts.get(kernel) ?? 0) + 1)
+            return true
         }
+        // Timed launches run alone in a command buffer, measured by the GPU's own clock.
+        if (debug.timeKernels && !this.drain()) return false
         if (!this.openEncoder()) return false
-        this.encode(pipeline, packed, used, dispatch)
+        this.useObjects(used.objects, METAL_USAGE_READ_WRITE)
+        metalEncodeDispatch(this.encoder, pipeline.state, packed.bytes, dispatch, this.encoderDispatches > 0)
+        this.dispatched(1)
         if (debug.timeKernels) {
-            val ok = this.drain()
-            debug.kernelNanos.set(kernel, (debug.kernelNanos.get(kernel) ?? 0) + (monotonicNanoseconds() - started))
-            if (!ok) return false
+            val nanos = this.drainTimed()
+            if (nanos < 0) return false
+            debug.kernelNanos.set(kernel, (debug.kernelNanos.get(kernel) ?? 0) + nanos)
         } else if (this.bufferDispatches >= METAL_DISPATCHES_PER_COMMAND_BUFFER) this.commit()
         if (debug.always) debug.launchCounts.set(kernel, (debug.launchCounts.get(kernel) ?? 0) + 1)
         true
     }
 
-    trusted fun encode(pipeline: MetalPipeline, packed: MetalPackedArgs, used: MetalResidency, dispatch: MetalDispatch): void {
-        val encoder = this.encoder
-        // A concurrent encoder overlaps dispatches that no barrier separates; launches run in order.
-        if (this.encoderDispatches > 0) msg1(encoder, "memoryBarrierWithScope:", METAL_BARRIER_BUFFERS)
-        for (object in used.objects) {
+    // Waits for all queued work, the open command buffer last, and returns the GPU time that command buffer took
+    // (GPUStartTime to GPUEndTime); -1 when the work failed.
+    fun drainTimed(): int {
+        val buffer = objcRetain(this.commandBuffer)
+        val ok = this.drain()
+        val nanos = if (buffer == 0) 0 else metalGpuNanos(msgF(buffer, "GPUStartTime"), msgF(buffer, "GPUEndTime"))
+        objcRelease(buffer)
+        if (ok) nanos else -1
+    }
+
+    // Makes `objects` resident for the open encoder, each once an encoder.
+    fun useObjects(objects: array<int>, usage: int): void {
+        for (object in objects) {
             if (this.encoderResources.has(object)) continue
-            msg2(encoder, "useResource:usage:", object, METAL_USAGE_READ_WRITE)
+            msg2(this.encoder, "useResource:usage:", object, usage)
             this.encoderResources.set(object, true)
         }
-        msg1(encoder, "setComputePipelineState:", pipeline.state)
-        // The struct, then the dynamic threadgroup memory's byte count; setBytes copies both at encode time.
-        val size = packed.bytes.size
-        val bytes = nativeByteBuffer(size + 4)
-        for (index in 0 until size) bytes.store(index, packed.bytes[index])
-        for (k in 0 until 4) bytes.store(size + k, (dispatch.dynamicBytes >> (8 * k)) & 255)
-        val base = nativePointerAddress(bytes.address)
-        msg3(encoder, "setBytes:length:atIndex:", base, size, 0)
-        if (dispatch.threadgroupMemory > 0) {
-            msg2(encoder, "setThreadgroupMemoryLength:atIndex:", dispatch.threadgroupMemory, 0)
-            msg3(encoder, "setBytes:length:atIndex:", base + size, 4, 1)
-        }
-        msgSizes2(encoder, "dispatchThreadgroups:threadsPerThreadgroup:", dispatch.gridX, dispatch.gridY, 1,
-            dispatch.threads, 1, 1)
-        bytes.close()
-        this.encoderDispatches += 1
-        this.bufferDispatches += 1
+        return
+    }
+
+    // Counts dispatches queued in the open encoder and command buffer.
+    fun dispatched(count: int): void {
+        this.encoderDispatches += count
+        this.bufferDispatches += count
         return
     }
 
@@ -405,7 +469,8 @@ class MetalBackend(
             return null
         }
         if (state == 0) return null
-        val made = MetalPipeline(state, msg(state, "maxTotalThreadsPerThreadgroup"), msg(state, "staticThreadgroupMemoryLength"), layout)
+        val made = MetalPipeline(state, msg(state, "maxTotalThreadsPerThreadgroup"), msg(state, "staticThreadgroupMemoryLength"), layout,
+            msgBool(state, "supportIndirectCommandBuffers"))
         this.pipelines.set(spec.entry, made)
         made
     }
@@ -414,6 +479,7 @@ class MetalBackend(
     trusted fun newPipelineState(entry: string, function: int): int {
         val descriptor = objcNew("MTLComputePipelineDescriptor")
         msg1(descriptor, "setComputeFunction:", function)
+        msg1(descriptor, "setSupportIndirectCommandBuffers:", 1)
         val error = nativeI64Cell(0)
         val errorAt = nativePointerAddress(error.address)
         var state = 0
@@ -524,17 +590,159 @@ class MetalBackend(
 
     // ---- recordings ----
 
-    fun beginRecording(): bool = metalFail("the Metal backend cannot record launches yet")
-    fun endRecording(): Recording? {
-        metalError = "no recording in progress"
-        null
+    fun beginRecording(): bool {
+        if (this.device == 0) return metalFail("the Metal backend is closed")
+        if (this.recording) return metalFail("a recording is already in progress")
+        var free = 0
+        while (free < this.slots.size && this.slots[free].live) free += 1
+        if (free == this.slots.size) this.slots.append(metalRecordingSlot()) else this.slots[free] = metalRecordingSlot()
+        this.current = free
+        this.recordingError = ""
+        this.recording = true
+        true
     }
-    fun replay(recording: Recording): bool = metalFail("the Metal backend cannot replay recordings yet")
-    // Branches only matter inside a recording.
-    fun fork(count: int): bool = true
-    fun branch(index: int): bool = true
-    fun join(): bool = true
+
+    trusted fun endRecording(): Recording? {
+        if (!this.recording) {
+            metalError = "no recording in progress"
+            return null
+        }
+        this.recording = false
+        val handle = this.current
+        if (this.recordingError != "") {
+            metalError = "the recording failed: ${this.recordingError}"
+            this.recordingError = ""
+            this.slots[handle] = metalRecordingSlot()
+            return null
+        }
+        this.slots[handle].commands.join()
+        val order = this.slots[handle].commands.order()
+        val launches = this.slots[handle].commands.launches.size
+        val refusal = if (launches == 0) "" else
+            metalIndirectRefusal(this.slots[handle].commands.launches, this.macosMajor, this.indirectEnabled)
+        val indirect = if (launches == 0 || refusal != "") MetalIndirect(0, 0, refusal) else this.encodeIndirect(handle, order)
+        if (indirect.error != "") metalReencodeNotice(indirect.error)
+        this.slots[handle].ranges = this.slots[handle].commands.ranges()
+        this.slots[handle].order = order
+        this.slots[handle].icb = indirect.icb
+        this.slots[handle].arguments = indirect.arguments
+        this.slots[handle].live = true
+        Recording(this, handle, launches)
+    }
+
+    // The recorded launches as an indirect command buffer, in replay order, with their structs and dynamic threadgroup
+    // byte counts in a new argument buffer; `error` says why not.
+    trusted fun encodeIndirect(handle: int, order: array<int>): MetalIndirect {
+        val launches = this.slots[handle].commands.launches
+        val slots = metalArgumentSlots(launches, METAL_ARGUMENT_ALIGN)
+        val arguments = msg2(this.device, "newBufferWithLength:options:", slots.bytes, METAL_BUFFER_OPTIONS)
+        if (arguments == 0) return MetalIndirect(0, 0, "Metal could not allocate a ${slots.bytes}-byte argument buffer")
+        val image = metalArgumentImage(launches, slots)
+        val staged = nativeByteBuffer(slots.bytes)
+        for (index in 0 until slots.bytes) staged.store(index, image[index])
+        ablaUnsafeCopyMemory(msg(arguments, "contents"), nativePointerAddress(staged.address), slots.bytes)
+        staged.close()
+        val descriptor = objcNew("MTLIndirectCommandBufferDescriptor")
+        msg1(descriptor, "setCommandTypes:", METAL_INDIRECT_CONCURRENT_DISPATCH)
+        msg1(descriptor, "setInheritPipelineState:", 0)
+        msg1(descriptor, "setInheritBuffers:", 0)
+        // The struct at index 0 and the dynamic threadgroup byte count at index 1.
+        msg1(descriptor, "setMaxKernelBufferBindCount:", 2)
+        if (this.macosMajor >= 14) msg1(descriptor, "setMaxKernelThreadgroupMemoryBindCount:", 1)
+        val icb = msg3(this.device, "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:", descriptor, launches.size,
+            METAL_BUFFER_OPTIONS)
+        objcRelease(descriptor)
+        if (icb == 0) {
+            objcRelease(arguments)
+            return MetalIndirect(0, 0, "Metal could not create an indirect command buffer of ${launches.size} commands")
+        }
+        val pool = autoreleasePush()
+        for (position in 0 until order.size) {
+            val index = order[position]
+            val launch = launches[index]
+            val dispatch = launch.dispatch
+            val command = msg1(icb, "indirectComputeCommandAtIndex:", position)
+            msg1(command, "setComputePipelineState:", launch.pipeline)
+            msg3(command, "setKernelBuffer:offset:atIndex:", arguments, slots.structs[index], 0)
+            if (dispatch.threadgroupMemory > 0) {
+                msg2(command, "setThreadgroupMemoryLength:atIndex:", dispatch.threadgroupMemory, 0)
+                msg3(command, "setKernelBuffer:offset:atIndex:", arguments, slots.counts[index], 1)
+            }
+            msgSizes2(command, "concurrentDispatchThreadgroups:threadsPerThreadgroup:", dispatch.gridX, dispatch.gridY, 1,
+                dispatch.threads, 1, 1)
+        }
+        autoreleasePop(pool)
+        MetalIndirect(icb, arguments)
+    }
+
+    // Queues the recording: each level a range of its indirect command buffer (or its launches encoded again), a
+    // buffer barrier before each level. The slot is read afresh at each use: encoding changes this backend.
+    trusted fun replay(recording: Recording): bool {
+        if (this.recording) return metalFail("cannot replay while recording")
+        if (recording.owner != this) return metalFail("the recording belongs to another backend")
+        val handle = recording.handle
+        if (handle < 0 || handle >= this.slots.size || !this.slots[handle].live) return metalFail("the recording has been released")
+        if (this.slots[handle].commands.launches.size == 0) return true
+        val objects = this.recordedObjects(handle) ?? return false
+        val icb = this.slots[handle].icb
+        val arguments = this.slots[handle].arguments
+        val levels = this.slots[handle].ranges.size
+        if (!this.openEncoder()) return false
+        this.useObjects(objects, METAL_USAGE_READ_WRITE)
+        if (icb != 0) this.useObjects([icb, arguments], METAL_USAGE_READ)
+        for (level in 0 until levels) {
+            val start = this.slots[handle].ranges[level].start
+            val count = this.slots[handle].ranges[level].count
+            if (icb != 0) {
+                if (this.encoderDispatches > 0) msg1(this.encoder, "memoryBarrierWithScope:", METAL_BARRIER_BUFFERS)
+                msg3(this.encoder, "executeCommandsInBuffer:withRange:", icb, start, count)
+                this.dispatched(count)
+                continue
+            }
+            for (k in 0 until count) {
+                val index = this.slots[handle].order[start + k]
+                metalEncodeDispatch(this.encoder, this.slots[handle].commands.launches[index].pipeline,
+                    this.slots[handle].commands.launches[index].bytes, this.slots[handle].commands.launches[index].dispatch,
+                    k == 0 && this.encoderDispatches > 0)
+                this.dispatched(1)
+            }
+        }
+        if (this.bufferDispatches >= METAL_DISPATCHES_PER_COMMAND_BUFFER) this.commit()
+        true
+    }
+
+    // The MTLBuffers at the addresses recording `handle` reaches; null when one of them has been released since it was
+    // recorded.
+    fun recordedObjects(handle: int): array<int>? {
+        val objects: array<int> = []
+        for (address in this.slots[handle].commands.buffers) {
+            val entry = this.table.find(address)
+            if (entry == null || entry.address != address) {
+                metalError = "a recording reaches a Metal buffer that has been released (GPU address $address)"
+                return null
+            }
+            objects.append(entry.object)
+        }
+        objects
+    }
+
+    // Branches only matter inside a recording, where they shape its levels (metal_recording.ab).
+    fun fork(count: int): bool = !this.recording || this.planned(this.slots[this.current].commands.fork(count))
+    fun branch(index: int): bool = !this.recording || this.planned(this.slots[this.current].commands.branch(index))
+    fun waitBranches(target: int, sources: array<int>): bool =
+        !this.recording || this.planned(this.slots[this.current].commands.waitBranches(target, sources))
+    fun join(): bool {
+        if (this.recording) this.slots[this.current].commands.join()
+        true
+    }
+
+    fun planned(error: string): bool = this.recorded(error == "" || metalFail(error))
+
     fun releaseRecording(handle: int): void {
+        if (handle < 0 || handle >= this.slots.size || !this.slots[handle].live) return
+        this.releaseLater(this.slots[handle].icb)
+        this.releaseLater(this.slots[handle].arguments)
+        this.slots[handle] = metalRecordingSlot()
         return
     }
 
@@ -542,8 +750,14 @@ class MetalBackend(
     fun close(): bool {
         if (this.device == 0) return true
         if (this.liveBuffers != 0) return metalFail("the Metal backend still owns ${this.liveBuffers} device buffers")
+        this.recording = false
         val ok = this.drain()
         this.saveArchive()
+        for (recorded in this.slots) {
+            objcRelease(recorded.icb)
+            objcRelease(recorded.arguments)
+        }
+        this.slots.clear()
         for (pipeline in this.pipelines.values()) objcRelease(pipeline.state)
         this.pipelines.clear()
         objcRelease(this.archive)
@@ -598,7 +812,29 @@ fun metalBackend(ordinal: int): MetalBackend? {
         metalError = "Metal could not create a command queue on $name"
         return null
     }
-    MetalBackend(device, queue, event, name, major, osVersion, msg(device, "maxThreadgroupMemoryLength"))
+    MetalBackend(device, queue, event, name, major, osVersion, msg(device, "maxThreadgroupMemoryLength"),
+        indirectEnabled = processEnvironmentOr("ABLA_GRAD_METAL_ICB", "1") != "0")
+}
+
+// A dispatch of `pipeline` with the struct `packed` on `encoder`, after a buffer barrier when `barrier` is set: a
+// concurrent encoder overlaps dispatches that no barrier separates.
+private trusted fun metalEncodeDispatch(encoder: int, pipeline: int, packed: array<int>, dispatch: MetalDispatch, barrier: bool): void {
+    if (barrier) msg1(encoder, "memoryBarrierWithScope:", METAL_BARRIER_BUFFERS)
+    msg1(encoder, "setComputePipelineState:", pipeline)
+    // The struct, then the dynamic threadgroup memory's byte count; setBytes copies both at encode time.
+    val size = packed.size
+    val bytes = nativeByteBuffer(size + 4)
+    for (index in 0 until size) bytes.store(index, packed[index])
+    for (k in 0 until 4) bytes.store(size + k, (dispatch.dynamicBytes >> (8 * k)) & 255)
+    val base = nativePointerAddress(bytes.address)
+    msg3(encoder, "setBytes:length:atIndex:", base, size, 0)
+    if (dispatch.threadgroupMemory > 0) {
+        msg2(encoder, "setThreadgroupMemoryLength:atIndex:", dispatch.threadgroupMemory, 0)
+        msg3(encoder, "setBytes:length:atIndex:", base + size, 4, 1)
+    }
+    msgSizes2(encoder, "dispatchThreadgroups:threadsPerThreadgroup:", dispatch.gridX, dispatch.gridY, 1, dispatch.threads, 1, 1)
+    bytes.close()
+    return
 }
 
 // NSOperatingSystemVersion is three NSIntegers (24 bytes), so it goes as the address of a copy.

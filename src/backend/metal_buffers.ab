@@ -64,12 +64,14 @@ class MetalAddressTable(val entries: array<MetalBufferEntry> = []) {
     }
 }
 
-// The MTLBuffer objects a launch reaches through its pointer arguments, each once in first-use order, or `error`
-// naming the argument that points outside every buffer.
-class MetalResidency(val objects: array<int>, val error: string = "")
+// The MTLBuffer objects a launch reaches through its pointer arguments, each once in first-use order, with their base
+// GPU addresses (`addresses`, which a recording keeps to find the objects again at replay), or `error` naming the
+// argument that points outside every buffer.
+class MetalResidency(val objects: array<int>, val error: string = "", val addresses: array<int> = [])
 
 fun metalReferencedObjects(table: MetalAddressTable, spec: MetalKernelSpec, args: KernelArgs): MetalResidency {
     val objects: array<int> = []
+    val addresses: array<int> = []
     for (index in 0 until args.kinds.size) {
         if (args.kinds[index] != KERNEL_ARG_POINTER) continue
         val address = args.words[index]
@@ -78,9 +80,12 @@ fun metalReferencedObjects(table: MetalAddressTable, spec: MetalKernelSpec, args
             return MetalResidency([], "argument $index of kernel ${spec.name} (address $address, $extent bytes) is in no Metal buffer")
         var known = false
         for (object in objects) if (object == entry.object) known = true
-        if (!known) objects.append(entry.object)
+        if (!known) {
+            objects.append(entry.object)
+            addresses.append(entry.address)
+        }
     }
-    MetalResidency(objects)
+    MetalResidency(objects, "", addresses)
 }
 
 // The whole pages around host memory [address, address + bytes): what newBufferWithBytesNoCopy can wrap (a

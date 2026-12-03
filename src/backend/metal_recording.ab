@@ -1,0 +1,194 @@
+// MetalBackend's recordings, without the device: the launches a recording captured, each with its argument struct
+// copied when it was recorded (a recording's parameters are frozen), and the order they replay in.
+//
+// Inside an indirect command buffer a command can only wait for every command before it (setBarrier), so a branch
+// cannot wait for just its own previous launch. The launches are therefore planned in levels: a launch's level is the
+// first one after everything it waits for (the previous launch on its branch, the main line at its fork, the sources
+// of a waitBranches, every branch at a join). The launches of one level run side by side; replay executes each level
+// as its own range of the indirect command buffer with a buffer barrier between ranges, so launches outside a fork run
+// one at a time in launch order while the branches of a fork overlap.
+import "abla/float"
+import "metal_pipeline.ab"
+
+class MetalRecordedLaunch(
+    val kernel: string,
+    // The MTLComputePipelineState and whether indirect command buffers can run it.
+    val pipeline: int,
+    val indirect: bool,
+    val bytes: array<int>,
+    val dispatch: MetalDispatch,
+    val level: int
+)
+
+// Commands [start, start + count) of the replay order: one level.
+class MetalCommandRange(val start: int, val count: int)
+
+// The fork and branch state of a recording and the level the next launch on each branch may take.
+class MetalRecordingPlan(
+    // Per branch of the open fork (0 = the main line, 1.. the fork's branches): the first level its next launch may take.
+    val ready: array<int> = [0],
+    var forked: int = 0,
+    var current: int = 0
+) {
+    // The level of a launch on the current branch.
+    fun place(): int {
+        val level = this.ready[this.current]
+        this.ready[this.current] = level + 1
+        level
+    }
+
+    // `count` branches that start after everything the main line has launched so far.
+    fun fork(count: int): string {
+        if (this.forked > 0 || count < 1) return "fork: a fork is already open or the count is empty"
+        val start = this.ready[0]
+        for (index in 0 until count) this.ready.append(start)
+        this.forked = count
+        this.current = 0
+        ""
+    }
+
+    fun branch(index: int): string {
+        if (index < 0 || index > this.forked) return "branch: no such branch"
+        this.current = index
+        ""
+    }
+
+    // Branch `target`'s next launches also wait for everything launched so far on each of `sources`.
+    fun waitBranches(target: int, sources: array<int>): string {
+        if (this.forked == 0 || target < 0 || target > this.forked) return "waitBranches: no such branch"
+        for (source in sources) if (source < 0 || source > this.forked) return "waitBranches: no such branch"
+        for (source in sources) if (this.ready[source] > this.ready[target]) this.ready[target] = this.ready[source]
+        ""
+    }
+
+    // The main line waits for every branch; nothing when no fork is open.
+    fun join(): void {
+        var all = 0
+        for (level in this.ready) if (level > all) all = level
+        this.ready.clear()
+        this.ready.append(all)
+        this.forked = 0
+        this.current = 0
+        return
+    }
+}
+
+// The launches of one recording (metalCommandList() starts an empty one).
+class MetalCommandList(
+    val plan: MetalRecordingPlan,
+    val launches: array<MetalRecordedLaunch>,
+    // The base GPU addresses of the buffers the launches reach, each once in first-use order: replay makes them resident.
+    val buffers: array<int>,
+    val known: Map<int, bool>
+) {
+    fun fork(count: int): string = this.plan.fork(count)
+    fun branch(index: int): string = this.plan.branch(index)
+    fun waitBranches(target: int, sources: array<int>): string = this.plan.waitBranches(target, sources)
+    fun join(): void {
+        this.plan.join()
+        return
+    }
+
+    // Records a launch on the current branch with a copy of its struct.
+    fun record(kernel: string, pipeline: int, indirect: bool, bytes: array<int>, dispatch: MetalDispatch,
+        buffers: array<int>): void {
+        val copy: array<int> = []
+        for (byte in bytes) copy.append(byte)
+        this.launches.append(MetalRecordedLaunch(kernel, pipeline, indirect, copy, dispatch, this.plan.place()))
+        for (address in buffers) {
+            if (this.known.has(address)) continue
+            this.known.set(address, true)
+            this.buffers.append(address)
+        }
+        return
+    }
+
+    fun levelCount(): int {
+        var count = 0
+        for (launch in this.launches) if (launch.level + 1 > count) count = launch.level + 1
+        count
+    }
+
+    // The launches (their indices) in replay order: level by level, each level in launch order.
+    fun order(): array<int> {
+        val levels = this.levelCount()
+        val starts: array<int> = []
+        for (level in 0 until levels + 1) starts.append(0)
+        for (launch in this.launches) starts[launch.level + 1] = starts[launch.level + 1] + 1
+        for (level in 0 until levels) starts[level + 1] = starts[level + 1] + starts[level]
+        val order: array<int> = []
+        for (index in 0 until this.launches.size) order.append(0)
+        for (index in 0 until this.launches.size) {
+            val level = this.launches[index].level
+            order[starts[level]] = index
+            starts[level] = starts[level] + 1
+        }
+        order
+    }
+
+    // The levels as ranges of the replay order.
+    fun ranges(): array<MetalCommandRange> {
+        val counts: array<int> = []
+        for (level in 0 until this.levelCount()) counts.append(0)
+        for (launch in this.launches) counts[launch.level] = counts[launch.level] + 1
+        val ranges: array<MetalCommandRange> = []
+        var start = 0
+        for (count in counts) {
+            if (count == 0) continue
+            ranges.append(MetalCommandRange(start, count))
+            start += count
+        }
+        ranges
+    }
+}
+
+fun metalCommandList(): MetalCommandList = MetalCommandList(MetalRecordingPlan([0], 0, 0), [], [], Map())
+
+// Where each launch's struct (bound at buffer index 0) and dynamic threadgroup byte count (buffer index 1, -1 when the
+// launch binds no threadgroup memory) sit in the recording's argument buffer, by launch index, and the buffer's size.
+class MetalArgumentSlots(val structs: array<int>, val counts: array<int>, val bytes: int)
+
+fun metalArgumentSlots(launches: array<MetalRecordedLaunch>, align: int): MetalArgumentSlots {
+    val structs: array<int> = []
+    val counts: array<int> = []
+    var cursor = 0
+    for (launch in launches) {
+        structs.append(cursor)
+        cursor += (launch.bytes.size + align - 1) / align * align
+        if (launch.dispatch.threadgroupMemory > 0) {
+            counts.append(cursor)
+            cursor += align
+        } else counts.append(-1)
+    }
+    MetalArgumentSlots(structs, counts, cursor)
+}
+
+// The argument buffer's bytes: every struct at its slot, every count as a little-endian uint, zero elsewhere.
+fun metalArgumentImage(launches: array<MetalRecordedLaunch>, slots: MetalArgumentSlots): array<int> {
+    val image: array<int> = []
+    for (index in 0 until slots.bytes) image.append(0)
+    for (index in 0 until launches.size) {
+        val launch = launches[index]
+        val at = slots.structs[index]
+        for (k in 0 until launch.bytes.size) image[at + k] = launch.bytes[k]
+        val count = slots.counts[index]
+        if (count >= 0) for (k in 0 until 4) image[count + k] = (launch.dispatch.dynamicBytes >> (8 * k)) & 255
+    }
+    image
+}
+
+// Why an indirect command buffer cannot hold these launches, "" when it can: then replay re-encodes them instead.
+// Indirect compute commands bind threadgroup memory only from macOS 14 (maxKernelThreadgroupMemoryBindCount).
+fun metalIndirectRefusal(launches: array<MetalRecordedLaunch>, macosMajor: int, enabled: bool): string {
+    if (!enabled) return "indirect command buffers are turned off (ABLA_GRAD_METAL_ICB=0)"
+    for (launch in launches) {
+        if (!launch.indirect) return "the Metal pipeline of kernel ${launch.kernel} cannot run in indirect command buffers"
+        if (launch.dispatch.threadgroupMemory > 0 && macosMajor < 14)
+            return "kernel ${launch.kernel} takes dynamic threadgroup memory, which indirect command buffers bind from macOS 14"
+    }
+    ""
+}
+
+// Nanoseconds between a command buffer's GPUStartTime and GPUEndTime (seconds; 0 until it has run).
+fun metalGpuNanos(start: f64, end: f64): int =
+    if (start <= 0.0 || end <= start) 0 else f64ToInt((end - start) * 1000000000.0 + 0.5)

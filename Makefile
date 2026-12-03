@@ -13,6 +13,7 @@ test-host:
 	tests/entry_imports_test.sh
 	$(COMPILER) build tests/kernel_set_test.ab -o $(BUILD)/kernel_set_test --fast --no-cache && $(BUILD)/kernel_set_test
 	$(COMPILER) build tests/metal_backend_test.ab -o $(BUILD)/metal_backend_test --fast --no-cache && $(BUILD)/metal_backend_test
+	$(COMPILER) build tests/metal_recording_test.ab -o $(BUILD)/metal_recording_test --fast --no-cache && $(BUILD)/metal_recording_test
 	$(COMPILER) build tests/ops_test.ab -o $(BUILD)/ops_test --fast --no-cache && $(BUILD)/ops_test
 	$(COMPILER) build tests/compare_test.ab -o $(BUILD)/compare_test --fast --no-cache && $(BUILD)/compare_test
 	tests/compare_cli_test.sh $(COMPILER)

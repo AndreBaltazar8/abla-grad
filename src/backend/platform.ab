@@ -18,7 +18,8 @@ class KernelDebug(
     // Apply the skip list and `skipSingle` to every launch (not only recordings) and count every launch.
     var always: bool = false,
     var skipSingle: string = "",
-    // With `always`: every launch is bracketed by device synchronizations and its wall time added to kernelNanos[kernel].
+    // With `always`: every launch is bracketed by device synchronizations and its time added to kernelNanos[kernel] (wall
+    // time on CUDA, the command buffer's GPU time on Metal).
     var timeKernels: bool = false,
     val kernelNanos: Map<string, int> = Map()
 )

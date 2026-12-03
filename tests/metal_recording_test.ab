@@ -1,0 +1,218 @@
+// MetalBackend's recordings without a Mac: the command list a recording captures (argument structs copied at record
+// time, the buffers replay makes resident), the level plan that orders launches, forks, branches, waitBranches and
+// joins, the recording's argument buffer, when an indirect command buffer cannot hold a recording, and GPU timestamps.
+import "abla/io"
+import "abla/text"
+import "../src/backend/metal_pipeline.ab"
+import "../src/backend/metal_recording.ab"
+
+fun fail(message: string): int {
+    println("metal recording test FAILED: $message")
+    1
+}
+
+fun listed(values: array<int>): string {
+    val parts: array<string> = []
+    for (value in values) parts.append("$value")
+    "[" + parts.join(", ") + "]"
+}
+
+fun sameInts(got: array<int>, expected: array<int>): bool {
+    if (got.size != expected.size) return false
+    for (i in 0 until got.size) if (got[i] != expected[i]) return false
+    true
+}
+
+fun plain(): MetalDispatch = MetalDispatch(4, 1, 256, 0, 0)
+
+fun levelsOf(list: MetalCommandList): array<int> {
+    val levels: array<int> = []
+    for (launch in list.launches) levels.append(launch.level)
+    levels
+}
+
+fun rangesOf(list: MetalCommandList): array<int> {
+    val flat: array<int> = []
+    for (range in list.ranges()) {
+        flat.append(range.start)
+        flat.append(range.count)
+    }
+    flat
+}
+
+fun add(var list: MetalCommandList, kernel: string): void {
+    list.record(kernel, 1, true, [1, 2, 3], plain(), [])
+    return
+}
+
+// Outside a fork every launch waits for the one before it: one launch a level, in launch order.
+fun sequential(): string {
+    val list = metalCommandList()
+    for (name in ["a", "b", "c"]) add(list, name)
+    list.join()
+    if (!sameInts(levelsOf(list), [0, 1, 2])) return "sequential launches take levels ${listed(levelsOf(list))}"
+    if (!sameInts(list.order(), [0, 1, 2])) return "sequential launches replay as ${listed(list.order())}"
+    if (!sameInts(rangesOf(list), [0, 1, 1, 1, 2, 1])) return "sequential launches execute as ranges ${listed(rangesOf(list))}"
+    ""
+}
+
+// a; fork(2); branch 1: b, c; branch 2: d; main: e; join; f. The branches start after a and run side by side, each in
+// its own order; f waits for all of them.
+fun forked(): string {
+    val list = metalCommandList()
+    add(list, "a")
+    if (list.fork(2) != "") return "fork(2) is refused"
+    if (list.branch(1) != "") return "branch(1) is refused"
+    add(list, "b")
+    add(list, "c")
+    list.branch(2)
+    add(list, "d")
+    list.branch(0)
+    add(list, "e")
+    list.join()
+    add(list, "f")
+    if (!sameInts(levelsOf(list), [0, 1, 2, 1, 1, 3])) return "a fork takes levels ${listed(levelsOf(list))}"
+    if (!sameInts(list.order(), [0, 1, 3, 4, 2, 5])) return "a fork replays as ${listed(list.order())}"
+    if (!sameInts(rangesOf(list), [0, 1, 1, 3, 4, 1, 5, 1])) return "a fork executes as ranges ${listed(rangesOf(list))}"
+    // A second fork starts after everything the first one joined.
+    if (list.fork(1) != "") return "a fork after a join is refused"
+    list.branch(1)
+    add(list, "g")
+    if (list.launches[6].level != 4) return "a branch of the second fork takes level ${list.launches[6].level}"
+    ""
+}
+
+// fork(2) with nothing before it; branch 1: x, y; branch 2 waits for branch 1, then z; branch 1: w. z follows y, and
+// w (branch 1 after y) runs beside z.
+fun waits(): string {
+    val list = metalCommandList()
+    list.fork(2)
+    list.branch(1)
+    add(list, "x")
+    add(list, "y")
+    if (list.waitBranches(2, [1, 2]) != "") return "waitBranches(2, [1, 2]) is refused"
+    list.branch(2)
+    add(list, "z")
+    list.branch(1)
+    add(list, "w")
+    // Waiting for a branch that has launched nothing changes nothing.
+    list.waitBranches(1, [0])
+    list.branch(1)
+    add(list, "v")
+    list.join()
+    add(list, "u")
+    if (!sameInts(levelsOf(list), [0, 1, 2, 2, 3, 4])) return "waitBranches gives levels ${listed(levelsOf(list))}"
+    if (!sameInts(rangesOf(list), [0, 1, 1, 1, 2, 2, 4, 1, 5, 1])) return "waitBranches executes as ranges ${listed(rangesOf(list))}"
+    // The main line waits for a side branch inside the fork.
+    val main = metalCommandList()
+    main.fork(1)
+    main.branch(1)
+    add(main, "p")
+    add(main, "q")
+    main.branch(0)
+    add(main, "r")
+    main.waitBranches(0, [1])
+    add(main, "s")
+    if (!sameInts(levelsOf(main), [0, 1, 0, 2])) return "the main line waiting for a branch gives levels ${listed(levelsOf(main))}"
+    ""
+}
+
+fun errors(): string {
+    val list = metalCommandList()
+    if (list.fork(0) != "fork: a fork is already open or the count is empty") return "fork(0) gives \"${list.fork(0)}\""
+    if (list.waitBranches(0, []) != "waitBranches: no such branch") return "waitBranches outside a fork is accepted"
+    if (list.branch(1) != "branch: no such branch") return "branch(1) outside a fork is accepted"
+    if (list.branch(0) != "") return "branch(0) outside a fork is refused"
+    list.fork(2)
+    if (list.fork(1) != "fork: a fork is already open or the count is empty") return "a nested fork is accepted"
+    if (list.branch(3) != "branch: no such branch" || list.branch(-1) != "branch: no such branch")
+        return "a branch outside the fork is accepted"
+    list.branch(1)
+    add(list, "a")
+    // A bad source refuses the whole wait, so branch 2 still starts at level 0.
+    if (list.waitBranches(2, [1, 5]) != "waitBranches: no such branch") return "a wait on branch 5 is accepted"
+    if (list.waitBranches(3, [1]) != "waitBranches: no such branch") return "a wait by branch 3 is accepted"
+    list.branch(2)
+    add(list, "b")
+    if (list.launches[1].level != 0) return "a refused wait still orders branch 2 (level ${list.launches[1].level})"
+    // A join with no fork open is nothing.
+    list.join()
+    list.join()
+    add(list, "c")
+    if (list.launches[2].level != 1) return "a launch after two joins takes level ${list.launches[2].level}"
+    ""
+}
+
+// Parameters are frozen when a launch is recorded, and the buffers replay makes resident are listed once each.
+fun commands(): string {
+    val list = metalCommandList()
+    val bytes = [9, 8, 7, 6]
+    list.record("first", 11, true, bytes, plain(), [0x20000, 0x10000])
+    bytes[0] = 100
+    bytes.append(5)
+    list.record("second", 12, false, [1, 2], MetalDispatch(2, 3, 64, 112, 100), [0x10000, 0x30000, 0x20000])
+    if (list.launches.size != 2 || !sameInts(list.launches[0].bytes, [9, 8, 7, 6]))
+        return "a recorded struct changes with its source: ${listed(list.launches[0].bytes)}"
+    val second = list.launches[1]
+    if (second.kernel != "second" || second.pipeline != 12 || second.indirect || second.dispatch.gridY != 3 ||
+        second.dispatch.threadgroupMemory != 112) return "a recorded launch loses its pipeline or dispatch"
+    if (!sameInts(list.buffers, [0x20000, 0x10000, 0x30000])) return "the recording's buffers are ${listed(list.buffers)}"
+    ""
+}
+
+fun argumentBuffer(): string {
+    val list = metalCommandList()
+    val first: array<int> = []
+    for (i in 0 until 56) first.append(i)
+    val second: array<int> = []
+    for (i in 0 until 80) second.append(200 + i % 50)
+    val third: array<int> = []
+    for (i in 0 until 300) third.append(i % 256)
+    list.record("a", 1, true, first, plain(), [])
+    list.record("b", 2, true, second, MetalDispatch(1, 1, 256, 112, 0x1234), [])
+    list.record("c", 3, true, third, plain(), [])
+    val slots = metalArgumentSlots(list.launches, 256)
+    if (!sameInts(slots.structs, [0, 256, 768]) || !sameInts(slots.counts, [-1, 512, -1]) || slots.bytes != 1280)
+        return "the argument slots are ${listed(slots.structs)} ${listed(slots.counts)}, ${slots.bytes} bytes"
+    val image = metalArgumentImage(list.launches, slots)
+    if (image.size != 1280) return "the argument image has ${image.size} bytes"
+    for (i in 0 until 56) if (image[i] != i) return "byte $i of the first struct is ${image[i]}"
+    for (i in 56 until 256) if (image[i] != 0) return "the padding after the first struct is not zero"
+    for (i in 0 until 80) if (image[256 + i] != 200 + i % 50) return "byte $i of the second struct is ${image[256 + i]}"
+    if (!sameInts([image[512], image[513], image[514], image[515]], [0x34, 0x12, 0, 0]))
+        return "the dynamic byte count is stored as ${listed([image[512], image[513], image[514], image[515]])}"
+    for (i in 0 until 300) if (image[768 + i] != i % 256) return "byte $i of the third struct is ${image[768 + i]}"
+    val empty = metalArgumentSlots([], 256)
+    if (empty.bytes != 0 || empty.structs.size != 0) return "an empty recording has ${empty.bytes} argument bytes"
+    ""
+}
+
+fun indirect(): string {
+    val list = metalCommandList()
+    list.record("a", 1, true, [0], plain(), [])
+    if (metalIndirectRefusal(list.launches, 13, true) != "") return "a plain recording is refused on macOS 13"
+    if (metalIndirectRefusal(list.launches, 15, false) != "indirect command buffers are turned off (ABLA_GRAD_METAL_ICB=0)")
+        return "turning indirect command buffers off gives \"${metalIndirectRefusal(list.launches, 15, false)}\""
+    list.record("dyn", 2, true, [0], MetalDispatch(1, 1, 256, 16, 0), [])
+    if (metalIndirectRefusal(list.launches, 14, true) != "") return "dynamic threadgroup memory is refused on macOS 14"
+    if (metalIndirectRefusal(list.launches, 13, true) !=
+        "kernel dyn takes dynamic threadgroup memory, which indirect command buffers bind from macOS 14")
+        return "dynamic threadgroup memory on macOS 13 gives \"${metalIndirectRefusal(list.launches, 13, true)}\""
+    list.record("direct", 3, false, [0], plain(), [])
+    if (metalIndirectRefusal(list.launches, 15, true) != "the Metal pipeline of kernel direct cannot run in indirect command buffers")
+        return "a pipeline without indirect support gives \"${metalIndirectRefusal(list.launches, 15, true)}\""
+    ""
+}
+
+fun timestamps(): string {
+    if (metalGpuNanos(1.5, 1.5000025) != 2500) return "1.5 s to 1.5000025 s is ${metalGpuNanos(1.5, 1.5000025)} ns"
+    if (metalGpuNanos(2.0, 1.0) != 0 || metalGpuNanos(0.0, 1.0) != 0) return "a command buffer without valid times takes time"
+    ""
+}
+
+fun main: int {
+    for (check in [sequential(), forked(), waits(), errors(), commands(), argumentBuffer(), indirect(), timestamps()])
+        if (check != "") return fail(check)
+    println("metal recording test passed")
+    0
+}

@@ -185,6 +185,7 @@ fun residency(): string {
     val args = KernelArgs([P, P, P, U], [0x20100, 0x10000, 0x20800, 7], [0x100, 0x1000, 0x800, 0])
     val used = metalReferencedObjects(table, spec, args)
     if (used.error != "" || !sameInts(used.objects, [22, 11])) return "the launch references ${listed(used.objects)}: ${used.error}"
+    if (!sameInts(used.addresses, [0x20000, 0x10000])) return "the referenced buffers start at ${listed(used.addresses)}"
     val absent = metalReferencedObjects(table, spec, KernelArgs([P, L, P, U], [0x20100, 0, 0x20800, 7], [0x100, 0, 0x100, 0]))
     if (absent.error != "" || !sameInts(absent.objects, [22])) return "a null pointer is looked up: ${absent.error}"
     val stray = metalReferencedObjects(table, spec, KernelArgs([P, P, P, U], [0x20100, 0x30000, 0x20800, 7], [0x100, 4, 0x100, 0]))
