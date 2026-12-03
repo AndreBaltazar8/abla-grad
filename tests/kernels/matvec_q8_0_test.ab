@@ -6,6 +6,9 @@ import "packed_matvec_test_support.ab"
 fun verify(backend: Backend): bool =
     testPackedMatvec(backend, "q8_0", 32, 34, oracleQ8_0, true) &&
     testPackedMatvec(backend, "q8_0", 32, 34, oracleQ8_0, true, inputOffset = 4) &&
-    testPackedMatvec(backend, "q8_0", 32, 34, oracleQ8_0, true, weightOffset = 1)
+    testPackedMatvec(backend, "q8_0", 32, 34, oracleQ8_0, true, weightOffset = 1) &&
+    testPackedMatvec(backend, "q8_0", 32, 34, oracleQ8_0, true, rows = 37, blockCount = 19) &&
+    testPackedMatvec(backend, "q8_0", 32, 34, oracleQ8_0, true, weightOffset = 1, inputOffset = 4,
+        rows = 9, blockCount = 128)
 
 fun main: int = runCudaKernelTest("matvec_q8_0 (plain, indexed, gather)", verify)

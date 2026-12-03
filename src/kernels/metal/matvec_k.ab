@@ -1,0 +1,223 @@
+// The K-quant matvecs (matvec_q4_k, matvec_q5_k, matvec_q6_k) and gathers (gather_row_q4_k, gather_row_q6_k) of the
+// metal kernel set (registry.ab). GGML K-quant blocks hold 256 weights in 8 groups of 32: Q4_K (144 bytes) and Q5_K
+// (176) a binary16 scale and min, 12 bytes of 6-bit group scales and mins, (Q5_K) 32 bytes of fifth bits and 128 bytes
+// of nibbles, two groups to a 32-byte chunk; Q6_K (210) 128 bytes of nibbles, 64 of two-bit tops, 16 signed group scales
+// and a binary16 scale. One 32-lane SIMD group a row, the whole group on one block at a time, two blocks in flight an
+// iteration: lane l reads one 4-byte word of the block's quants (bytes 4 (l % 8) to 4 (l % 8) + 3 of chunk l / 8, eight
+// weights of two groups) against two 16-byte loads of x, and sums each group's products before its scale multiplies them
+// (Q4_K and Q5_K subtract each group's min times the sum of its x). Q6_K rows are only 2-byte aligned, so its words are
+// two 2-byte loads. Misaligned rows or inputs take the same lanes with checked loads. A gather is a thread an element.
+import "abla/float"
+import "abla/kernel"
+import "quant.ab"
+
+// The launch names of the kernels below (their entries are metal_<name>).
+val metalMatvecQ4KKernel = "matvec_q4_k"
+val metalMatvecQ5KKernel = "matvec_q5_k"
+val metalMatvecQ6KKernel = "matvec_q6_k"
+val metalGatherRowQ4KKernel = "gather_row_q4_k"
+val metalGatherRowQ6KKernel = "gather_row_q6_k"
+
+// Byte k (0 to 11) of a block's 12 scale bytes, held little-endian in s0, s1 and s2.
+private fun metalKScaleByte(s0: int, s1: int, s2: int, k: int): int =
+    ((if (k < 4) s0 else if (k < 8) s1 else s2) >> ((k & 3) * 8)) & 255
+
+// The 6-bit scale of group g (0 to 7) of a Q4_K or Q5_K block, with its 6-bit min in bits 8 to 13.
+fun metalKScaleMin(s0: int, s1: int, s2: int, g: int): int {
+    if (g < 4) {
+        val minimum = metalKScaleByte(s0, s1, s2, g + 4) & 63
+        return (metalKScaleByte(s0, s1, s2, g) & 63) | (minimum << 8)
+    }
+    val both = metalKScaleByte(s0, s1, s2, g + 4)
+    val scale = (both & 15) | ((metalKScaleByte(s0, s1, s2, g - 4) >> 6) << 4)
+    val minimum = (both >> 4) | ((metalKScaleByte(s0, s1, s2, g) >> 6) << 4)
+    scale | (minimum << 8)
+}
+
+// A Q4_K or Q5_K quant: the nibble of qs at `shift`, with bit `high` of qh as its fifth bit (qh 0 for Q4_K).
+private fun metalK45Quant(qs: int, qh: int, shift: int, high: int): f32 =
+    metalSmallF32(((qs >> shift) & 15) | (((qh >> high) & 1) << 4))
+
+// The four quants of one group in a lane's words (bytes 0 to 3 at `shift`, fifth bits at `high`) dot v.
+private fun metalK45Dot(qs: int, qh: int, shift: int, high: int, v: f32x4): f32 =
+    metalDot4(f32(0.0), metalK45Quant(qs, qh, shift, high),
+        metalK45Quant(qs, qh, shift + 8, high + 8), metalK45Quant(qs, qh, shift + 16, high + 16),
+        metalK45Quant(qs, qh, shift + 24, high + 24), v)
+
+// This lane's part of the Q4_K or (five) Q5_K block at byte `base`: columns o to o + 3 of groups 2 chunk and
+// 2 chunk + 1 against x from `xAt` (the block's first column), loads unchecked when wFast / xFast.
+private trusted fun metalK45Part(w: KernelU8Buffer, x: KernelF32Buffer, base: int, xAt: int,
+    chunk: int, o: int, five: bool, wFast: bool, xFast: bool): f32 {
+    val dm = metalU32(w, base, wFast)
+    val s0 = metalU32(w, base + 4, wFast)
+    val s1 = metalU32(w, base + 8, wFast)
+    val s2 = metalU32(w, base + 12, wFast)
+    val qs = metalU32(w, base + (if (five) 48 else 16) + chunk * 32 + o, wFast)
+    val qh = if (five) metalU32(w, base + 16 + o, wFast) else 0
+    val g = chunk * 2
+    val lo = metalX4(x, xAt + chunk * 64 + o, xFast)
+    val hi = metalX4(x, xAt + chunk * 64 + 32 + o, xFast)
+    val m0 = metalKScaleMin(s0, s1, s2, g)
+    val m1 = metalKScaleMin(s0, s1, s2, g + 1)
+    val scaled = metalSmallF32(m0 & 63) * metalK45Dot(qs, qh, 0, g, lo) +
+        metalSmallF32(m1 & 63) * metalK45Dot(qs, qh, 4, g + 1, hi)
+    val mins = metalSmallF32(m0 >> 8) * metalSum4(lo) + metalSmallF32(m1 >> 8) * metalSum4(hi)
+    kernelF16ToF32(dm & 65535) * scaled - kernelF16ToF32(dm >> 16) * mins
+}
+
+// This lane's sum of the Q4_K or (five) Q5_K row at byte `start` (`blocks` blocks).
+private trusted fun metalK45Row(w: KernelU8Buffer, x: KernelF32Buffer, start: int, blocks: i32,
+    five: bool, wFast: bool, xFast: bool): f32 {
+    val lane = metalLane()
+    val chunk = int(lane >> 3)
+    val o = int(lane & i32(7)) * 4
+    val bytes = if (five) 176 else 144
+    var block = i32(0)
+    var base = start
+    var xAt = 0
+    var a = f32(0.0)
+    var b = f32(0.0)
+    while (block + i32(1) < blocks) {
+        a = a + metalK45Part(w, x, base, xAt, chunk, o, five, wFast, xFast)
+        b = b + metalK45Part(w, x, base + bytes, xAt + 256, chunk, o, five, wFast, xFast)
+        block += i32(2)
+        base += bytes * 2
+        xAt += 512
+    }
+    if (block < blocks) a = a + metalK45Part(w, x, base, xAt, chunk, o, five, wFast, xFast)
+    a + b
+}
+
+// y[row] for the Q4_K or (five) Q5_K matvec.
+private trusted fun metalK45Matvec(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int, five: bool) {
+    val row = metalRow()
+    if (row >= rows) return
+    val blocks = cols / 256
+    val rowBytes = blocks * (if (five) 176 else 144)
+    val start = row * rowBytes
+    val wFast = metalBytesFast(w, start, rowBytes, 4)
+    val xFast = metalInputFast(x, cols)
+    metalStoreRow(y, row, metalK45Row(w, x, start, i32(blocks), five, wFast, xFast))
+}
+
+/** y[row] = row `row` of the Q4_K matrix `w` (rows x cols, cols a multiple of 256) dot x, one SIMD group a row. */
+@kernel
+trusted fun metal_matvec_q4_k(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int) {
+    metalK45Matvec(w, x, y, rows, cols, false)
+}
+
+/** y[row] = row `row` of the Q5_K matrix `w` (rows x cols, cols a multiple of 256) dot x, one SIMD group a row. */
+@kernel
+trusted fun metal_matvec_q5_k(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int) {
+    metalK45Matvec(w, x, y, rows, cols, true)
+}
+
+// A Q6_K quant minus 32: the nibble of ql at `shift` with the two bits of qh at `high` above it.
+private fun metalQ6Quant(ql: int, qh: int, shift: int, high: int): f32 =
+    f32FromBits(u32(0x4b000000 | ((ql >> shift) & 15) | (((qh >> high) & 3) << 4))) - f32(8388640.0)
+
+// The four quants of one group in a lane's words (nibbles at `shift`, top bits at `high`) dot v.
+private fun metalQ6Dot(ql: int, qh: int, shift: int, high: int, v: f32x4): f32 =
+    metalDot4(f32(0.0), metalQ6Quant(ql, qh, shift, high),
+        metalQ6Quant(ql, qh, shift + 8, high + 8), metalQ6Quant(ql, qh, shift + 16, high + 16),
+        metalQ6Quant(ql, qh, shift + 24, high + 24), v)
+
+// This lane's part of the Q6_K block at byte `base`: columns o to o + 3 of groups g and g + 2 (g = 4 (chunk / 2) +
+// chunk % 2, the low and high nibbles of nibble chunk `chunk`; their top bits share top-bit chunk chunk / 2) against x
+// from `xAt` (the block's first column), loads unchecked when wFast / xFast.
+private trusted fun metalQ6Part(w: KernelU8Buffer, x: KernelF32Buffer, base: int, xAt: int,
+    chunk: int, o: int, wFast: bool, xFast: bool): f32 {
+    val half = chunk >> 1
+    val quarter = chunk & 1
+    val g = half * 4 + quarter
+    val lowAt = base + chunk * 32 + o
+    val highAt = base + 128 + half * 32 + o
+    val ql = metalU16(w, lowAt, wFast) | (metalU16(w, lowAt + 2, wFast) << 16)
+    val qh = metalU16(w, highAt, wFast) | (metalU16(w, highAt + 2, wFast) << 16)
+    // Columns o to o + 3 share one of the group's two scales (one per 16 columns).
+    val pick = (o >> 4) * 8
+    val s0 = metalS8F32(metalU16(w, base + 192 + g * 2, wFast) >> pick)
+    val s1 = metalS8F32(metalU16(w, base + 196 + g * 2, wFast) >> pick)
+    val lo = metalX4(x, xAt + g * 32 + o, xFast)
+    val hi = metalX4(x, xAt + g * 32 + 64 + o, xFast)
+    val low = s0 * metalQ6Dot(ql, qh, 0, quarter * 2, lo)
+    val high = s1 * metalQ6Dot(ql, qh, 4, quarter * 2 + 4, hi)
+    kernelF16ToF32(metalU16(w, base + 208, wFast)) * (low + high)
+}
+
+// This lane's sum of the Q6_K row at byte `start` (`blocks` blocks).
+private trusted fun metalQ6Row(w: KernelU8Buffer, x: KernelF32Buffer, start: int, blocks: i32,
+    wFast: bool, xFast: bool): f32 {
+    val lane = metalLane()
+    val chunk = int(lane >> 3)
+    val o = int(lane & i32(7)) * 4
+    var block = i32(0)
+    var base = start
+    var xAt = 0
+    var a = f32(0.0)
+    var b = f32(0.0)
+    while (block + i32(1) < blocks) {
+        a = a + metalQ6Part(w, x, base, xAt, chunk, o, wFast, xFast)
+        b = b + metalQ6Part(w, x, base + 210, xAt + 256, chunk, o, wFast, xFast)
+        block += i32(2)
+        base += 420
+        xAt += 512
+    }
+    if (block < blocks) a = a + metalQ6Part(w, x, base, xAt, chunk, o, wFast, xFast)
+    a + b
+}
+
+/** y[row] = row `row` of the Q6_K matrix `w` (rows x cols, cols a multiple of 256) dot x, one SIMD group a row. */
+@kernel
+trusted fun metal_matvec_q6_k(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int) {
+    val row = metalRow()
+    if (row >= rows) return
+    val blocks = cols / 256
+    val start = row * blocks * 210
+    val wFast = metalBytesFast(w, start, blocks * 210, 2)
+    metalStoreRow(y, row, metalQ6Row(w, x, start, i32(blocks), wFast, metalInputFast(x, cols)))
+}
+
+// Weight `lane` (0 to 31) of group g of the Q4_K block at byte `base`, checked loads.
+private fun metalQ4KWeight(table: KernelU8Buffer, base: int, g: int, lane: int): f32 {
+    val s0 = table.loadU32(base + 4)
+    val sm = metalKScaleMin(s0, table.loadU32(base + 8), table.loadU32(base + 12), g)
+    val q = (table.load(base + 16 + (g / 2) * 32 + lane) >> ((g % 2) * 4)) & 15
+    kernelF16ToF32(table.loadU16(base)) * metalSmallF32(sm & 63) * metalSmallF32(q) -
+        kernelF16ToF32(table.loadU16(base + 2)) * metalSmallF32(sm >> 8)
+}
+
+// Weight `lane` (0 to 31) of group g of the Q6_K block at byte `base`, checked loads.
+private fun metalQ6KWeight(table: KernelU8Buffer, base: int, g: int, lane: int): f32 {
+    val half = g / 4
+    val quarter = g % 4
+    val low = table.load(base + half * 64 + (quarter % 2) * 32 + lane)
+    val high = table.load(base + 128 + half * 32 + lane)
+    val q = ((low >> ((quarter / 2) * 4)) & 15) | (((high >> (quarter * 2)) & 3) << 4)
+    val scale = metalS8F32(table.load(base + 192 + g * 2 + lane / 16))
+    kernelF16ToF32(table.loadU16(base + 208)) * scale * (metalSmallF32(q) - f32(32.0))
+}
+
+/** out[col] = row `row` of the Q4_K table (cols a multiple of 256) at col, for col < cols. */
+@kernel
+fun metal_gather_row_q4_k(table: KernelU8Buffer, row: int, out: KernelF32Buffer, cols: int) {
+    val col = kernelGlobalId()
+    if (col < cols) {
+        val base = (row * (cols / 256) + col / 256) * 144
+        out.store(col, metalQ4KWeight(table, base, (col % 256) / 32, col % 32))
+    }
+}
+
+/** out[col] = row `row` of the Q6_K table (cols a multiple of 256) at col, for col < cols. */
+@kernel
+fun metal_gather_row_q6_k(table: KernelU8Buffer, row: int, out: KernelF32Buffer, cols: int) {
+    val col = kernelGlobalId()
+    if (col < cols) {
+        val base = (row * (cols / 256) + col / 256) * 210
+        out.store(col, metalQ6KWeight(table, base, (col % 256) / 32, col % 32))
+    }
+}

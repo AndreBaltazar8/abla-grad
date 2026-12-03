@@ -1,16 +1,19 @@
 import "../../src/backend/backend.ab"
+import "../device_platform.ab"
 import "device_test_support.ab"
 import "abla/float"
+import "abla/io"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 
-// All fixtures contain three blocks per row so Q8_0 and Q6_K also
-// exercise alternating row alignment. The gather fetches an interior row.
+// By default the fixtures contain three blocks per row so Q8_0 and Q6_K also
+// exercise alternating row alignment; blockCount and rows (at least 6) widen them.
+// The gather fetches an interior row. The indexed check runs when the kernel set has
+// matvec_<kind>_indexed.
 trusted fun testPackedMatvec(backend: Backend, kind: string, elements: int, blockBytes: int,
     decode: (string) -> array<f32>, gather: bool = false, indexed: bool = true,
-    weightOffset: int = 0, inputOffset: int = 0): bool {
-    val rows = 7
-    val blocks = if (elements == 1) 97 else 3
+    weightOffset: int = 0, inputOffset: int = 0, rows: int = 7, blockCount: int = 0): bool {
+    val blocks = if (blockCount > 0) blockCount else if (elements == 1) 97 else 3
     val cols = blocks * elements
     val rowBytes = blockBytes * blocks
     val weights = nativeByteBuffer(rows * rowBytes)
@@ -67,6 +70,10 @@ trusted fun testPackedMatvec(backend: Backend, kind: string, elements: int, bloc
         if (!testNear("matvec_${kind}", row, testLoadFloat(ya, row), expected)) return false
     }
     if (!indexed) return true
+    if (!testSetHas("matvec_${kind}_indexed")) {
+        println("matvec_${kind}_indexed: not in the ${testPlatform().kernelSet()} kernel set, not checked")
+        return true
+    }
     // Two experts use the first six packed rows, selected out of order.
     val expertRows = 3
     val slots = 2

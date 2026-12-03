@@ -5,6 +5,10 @@
 // here. A launch name missing from this registry is an error, never a fall back to another set.
 import "../../backend/backend.ab"
 import "elementwise.ab"
+import "matvec.ab"
+import "matvec_k.ab"
+import "matvec_nvfp4.ab"
+import "matvec_q8_0.ab"
 
 // One launch's size: gridX x gridY threadgroups of `threads` threads, with `dynamicSharedBytes` of dynamic threadgroup
 // memory.
@@ -43,18 +47,72 @@ fun metalGroups(problem: array<int>, itemsPerGroup: int, threads: int, dynamicSh
 // One thread an element, 256 to a group.
 fun metalElementwiseGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 256, 256)
 
+// One 32-lane SIMD group an output row, 4 rows to a group.
+fun metalRowGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 4, 128)
+
 // ---- validators (the CUDA registry's, by argument position) ----
 
 fun metalCountIsLast3(args: KernelArgs, problem: array<int>): bool = args.words[3] == problem[0]
 
+// A matvec (w, x, y, rows, cols): a problem of `rows` rows, a row of at least one column.
+fun metalMatvecShape(args: KernelArgs, problem: array<int>): bool = args.words[3] == problem[0] && args.words[4] > 0
+
+// A matvec of rows in whole blocks of `elements` columns.
+fun metalBlockMatvecShape(args: KernelArgs, problem: array<int>, elements: int): bool =
+    metalMatvecShape(args, problem) && args.words[4] % elements == 0
+
+fun metalQ8MatvecShape(args: KernelArgs, problem: array<int>): bool = metalBlockMatvecShape(args, problem, 32)
+
+fun metalKMatvecShape(args: KernelArgs, problem: array<int>): bool = metalBlockMatvecShape(args, problem, 256)
+
+fun metalNvfp4MatvecShape(args: KernelArgs, problem: array<int>): bool = metalBlockMatvecShape(args, problem, 64)
+
+// A gather (table, row, out, cols) of a row in whole blocks of 32 (Q8_0) or 256 (K-quant) columns.
+fun metalQ8GatherShape(args: KernelArgs, problem: array<int>): bool =
+    metalCountIsLast3(args, problem) && args.words[3] % 32 == 0
+
+fun metalKGatherShape(args: KernelArgs, problem: array<int>): bool =
+    metalCountIsLast3(args, problem) && args.words[3] % 256 == 0
+
 // ---- the registry ----
 
 private val metalArgsBinary = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
+private val metalArgsMatvec =
+    [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32]
+private val metalArgsGather = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
+// Packed weights and tables are bytes (KernelU8Buffer); the other pointers are f32.
+private val metalBytesFirst = [1]
 
 val metalKernelSpecs = [
     // elementwise.ab
     metalKernel(metalAddKernel, metalArgsBinary, metalCountIsLast3, metalElementwiseGeometry),
-    metalKernel(metalSiluMulKernel, metalArgsBinary, metalCountIsLast3, metalElementwiseGeometry)
+    metalKernel(metalSiluMulKernel, metalArgsBinary, metalCountIsLast3, metalElementwiseGeometry),
+    // matvec.ab
+    metalKernel(metalMatvecF32Kernel, metalArgsMatvec, metalMatvecShape, metalRowGeometry),
+    metalKernel(metalMatvecBf16Kernel, metalArgsMatvec, metalMatvecShape, metalRowGeometry,
+        elementBytes = metalBytesFirst),
+    metalKernel(metalGatherRowF32Kernel, metalArgsGather, metalCountIsLast3, metalElementwiseGeometry),
+    metalKernel(metalGatherRowBf16Kernel, metalArgsGather, metalCountIsLast3, metalElementwiseGeometry,
+        elementBytes = metalBytesFirst),
+    // matvec_q8_0.ab
+    metalKernel(metalMatvecQ8Kernel, metalArgsMatvec, metalQ8MatvecShape, metalRowGeometry,
+        elementBytes = metalBytesFirst),
+    metalKernel(metalGatherRowQ8Kernel, metalArgsGather, metalQ8GatherShape, metalElementwiseGeometry,
+        elementBytes = metalBytesFirst),
+    // matvec_k.ab
+    metalKernel(metalMatvecQ4KKernel, metalArgsMatvec, metalKMatvecShape, metalRowGeometry,
+        elementBytes = metalBytesFirst),
+    metalKernel(metalMatvecQ5KKernel, metalArgsMatvec, metalKMatvecShape, metalRowGeometry,
+        elementBytes = metalBytesFirst),
+    metalKernel(metalMatvecQ6KKernel, metalArgsMatvec, metalKMatvecShape, metalRowGeometry,
+        elementBytes = metalBytesFirst),
+    metalKernel(metalGatherRowQ4KKernel, metalArgsGather, metalKGatherShape, metalElementwiseGeometry,
+        elementBytes = metalBytesFirst),
+    metalKernel(metalGatherRowQ6KKernel, metalArgsGather, metalKGatherShape, metalElementwiseGeometry,
+        elementBytes = metalBytesFirst),
+    // matvec_nvfp4.ab
+    metalKernel(metalMatvecNvfp4Kernel, metalArgsMatvec, metalNvfp4MatvecShape, metalRowGeometry,
+        elementBytes = metalBytesFirst)
 ]
 
 fun metalKernelSpec(name: string): MetalKernelSpec? {

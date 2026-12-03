@@ -8,6 +8,11 @@ fun decodeBf16(bytes: string): array<f32> {
     [f32FromBits(u32((bytes[0] | (bytes[1] << 8)) << 16))]
 }
 
-fun verify(backend: Backend): bool = testPackedMatvec(backend, "bf16", 1, 2, decodeBf16, true, false)
+fun verify(backend: Backend): bool =
+    testPackedMatvec(backend, "bf16", 1, 2, decodeBf16, true, false) &&
+    testPackedMatvec(backend, "bf16", 1, 2, decodeBf16, true, false, rows = 37, blockCount = 1152) &&
+    testPackedMatvec(backend, "bf16", 1, 2, decodeBf16, true, false, rows = 9, blockCount = 98) &&
+    testPackedMatvec(backend, "bf16", 1, 2, decodeBf16, true, false, weightOffset = 2, inputOffset = 4, rows = 9,
+        blockCount = 1028)
 
 fun main: int = runCudaKernelTest("matvec_bf16 (plain and gather)", verify)

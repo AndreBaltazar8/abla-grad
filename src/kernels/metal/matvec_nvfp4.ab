@@ -1,0 +1,76 @@
+// matvec_nvfp4 of the metal kernel set (registry.ab). GGML NVFP4 rows are blocks of 36 bytes for 64 weights: four UE4M3
+// scales (one per 16 weights), then four groups of eight bytes of E2M1 pairs (byte j of a group: weight j in its low
+// nibble, weight j + 8 in its high one). One 32-lane SIMD group a row: lane l takes 4-byte word l % 8 of blocks l / 8,
+// l / 8 + 4, ... (eight weights of group (l % 8) / 2) against two 16-byte loads of x, two blocks in flight an iteration;
+// each word's products are summed before its scale multiplies them, and simd_sum meets the lanes' sums. Misaligned rows
+// or inputs take the same lanes with checked loads.
+import "abla/float"
+import "abla/kernel"
+import "quant.ab"
+
+// The launch name of the kernel below (its entry is metal_<name>).
+val metalMatvecNvfp4Kernel = "matvec_nvfp4"
+
+// Half the UE4M3 scale `code` (0 to 255): GGML reads 0x7f as 0 and ignores the top bit otherwise.
+fun metalNvfp4HalfScale(code: int): f32 {
+    val exponent = (code >> 3) & 15
+    val mantissa = code & 7
+    if (code == 127) return f32(0.0)
+    if (exponent == 0) return metalSmallF32(mantissa) * f32(0.0009765625)
+    f32FromBits(u32(((exponent + 119) << 23) | (mantissa << 20)))
+}
+
+// Twice the E2M1 value in the low 4 bits of `code`: magnitudes 0, 1, 2, 3, 4, 6, 8, 12, negative with bit 3.
+fun metalE2m1Twice(code: int): f32 {
+    val magnitude = (0xc8643210 >> ((code & 7) * 4)) & 15
+    metalS8F32(magnitude - ((code & 8) >> 2) * magnitude)
+}
+
+// This lane's part of the NVFP4 block at byte `base`: word `part` (0 to 7) against x from `xAt` (the block's first
+// column), loads unchecked when wFast / xFast.
+private trusted fun metalNvfp4Part(w: KernelU8Buffer, x: KernelF32Buffer, base: int, xAt: int,
+    part: int, wFast: bool, xFast: bool): f32 {
+    val group = part >> 1
+    val scale = metalNvfp4HalfScale((metalU32(w, base, wFast) >> (group * 8)) & 255)
+    val q = metalU32(w, base + 4 + part * 4, wFast)
+    val at = xAt + group * 16 + (part & 1) * 4
+    val lo = metalX4(x, at, xFast)
+    val hi = metalX4(x, at + 8, xFast)
+    val low = metalDot4(f32(0.0), metalE2m1Twice(q), metalE2m1Twice(q >> 8),
+        metalE2m1Twice(q >> 16), metalE2m1Twice(q >> 24), lo)
+    scale * metalDot4(low, metalE2m1Twice(q >> 4), metalE2m1Twice(q >> 12),
+        metalE2m1Twice(q >> 20), metalE2m1Twice(q >> 28), hi)
+}
+
+// This lane's sum of the NVFP4 row at byte `start` (`blocks` blocks).
+private trusted fun metalNvfp4Row(w: KernelU8Buffer, x: KernelF32Buffer, start: int, blocks: i32,
+    wFast: bool, xFast: bool): f32 {
+    val lane = metalLane()
+    val part = int(lane & i32(7))
+    var block = lane >> 3
+    var base = start + int(block) * 36
+    var xAt = int(block) * 64
+    var a = f32(0.0)
+    var b = f32(0.0)
+    while (block + i32(4) < blocks) {
+        a = a + metalNvfp4Part(w, x, base, xAt, part, wFast, xFast)
+        b = b + metalNvfp4Part(w, x, base + 144, xAt + 256, part, wFast, xFast)
+        block += i32(8)
+        base += 288
+        xAt += 512
+    }
+    if (block < blocks) a = a + metalNvfp4Part(w, x, base, xAt, part, wFast, xFast)
+    a + b
+}
+
+/** y[row] = row `row` of the NVFP4 matrix `w` (rows x cols, cols a multiple of 64) dot x, one SIMD group a row. */
+@kernel
+trusted fun metal_matvec_nvfp4(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int) {
+    val row = metalRow()
+    if (row >= rows) return
+    val blocks = cols / 64
+    val start = row * blocks * 36
+    val wFast = metalBytesFast(w, start, blocks * 36, 4)
+    metalStoreRow(y, row, metalNvfp4Row(w, x, start, i32(blocks), wFast, metalInputFast(x, cols)))
+}

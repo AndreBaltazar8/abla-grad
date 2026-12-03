@@ -1,0 +1,65 @@
+// What the metal set's matvec and gather kernels share: the row layout (one 32-lane SIMD group an output row, the SIMD
+// width of Apple GPUs and of CUDA), GGML's small number formats decoded without 64-bit integer conversions, and the
+// loads a kernel picks once per row (wide and unchecked where it has shown them inside and aligned, else checked).
+import "abla/float"
+import "abla/kernel"
+import "abla/simd"
+
+// The output row of this thread's SIMD group.
+fun metalRow(): int = kernelGlobalId() >> 5
+
+// This thread's lane in its SIMD group, for 32-bit index math.
+fun metalLane(): i32 = i32(kernelSubgroupLane())
+
+// v (0 to 2^23 - 1) as an f32, exactly: v as the mantissa of 2^23, minus 2^23. An int-to-float conversion is a 64-bit
+// one, which Apple GPUs do in software.
+fun metalSmallF32(v: int): f32 = f32FromBits(u32(0x4b000000 | v)) - f32(8388608.0)
+
+// The signed byte in the low 8 bits of `bits` as an f32 (the byte plus 128 as metalSmallF32 does it, minus 128).
+fun metalS8F32(bits: int): f32 =
+    f32FromBits(u32(0x4b000000 | ((bits ^ 128) & 255))) - f32(8388736.0)
+
+// The bf16 in the low 16 bits of `bits` as an f32.
+fun metalBf16Low(bits: int): f32 = f32FromBits(u32((bits & 65535) << 16))
+
+// The bf16 in bits 16 to 31 of `bits` as an f32.
+fun metalBf16High(bits: int): f32 = f32FromBits(u32(bits & 4294901760))
+
+// sum + w0 * v.x + w1 * v.y + w2 * v.z + w3 * v.w, an fma each.
+fun metalDot4(sum: f32, w0: f32, w1: f32, w2: f32, w3: f32, v: f32x4): f32 {
+    val first = kernelFma(w0, v.get(0), sum)
+    kernelFma(w3, v.get(3), kernelFma(w2, v.get(2), kernelFma(w1, v.get(1), first)))
+}
+
+// sum + w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w, an fma each.
+fun metalDot4x4(sum: f32, w: f32x4, v: f32x4): f32 =
+    metalDot4(sum, w.get(0), w.get(1), w.get(2), w.get(3), v)
+
+// v.x + v.y + v.z + v.w.
+fun metalSum4(v: f32x4): f32 = (v.get(0) + v.get(1)) + (v.get(2) + v.get(3))
+
+// Whether x holds elements 0 to cols - 1 from a 16-byte boundary, so each f32x4 of a row at a multiple of 4 is one
+// aligned load.
+fun metalInputFast(x: KernelF32Buffer, cols: int): bool = cols <= x.size() && x.isAligned(0, 16)
+
+// Whether bytes start to start + bytes - 1 are inside w and start is a multiple of `alignment`.
+fun metalBytesFast(w: KernelU8Buffer, start: int, bytes: int, alignment: int): bool =
+    start >= 0 && start + bytes <= w.size() && w.isAligned(start, alignment)
+
+// Elements index to index + 3 of x: one 16-byte load when `fast` (the caller has shown them inside and aligned).
+trusted fun metalX4(x: KernelF32Buffer, index: int, fast: bool): f32x4 =
+    if (fast) x.load4Aligned(index) else x.load4(index)
+
+// The little-endian u16 at byte `index` of w: one 2-byte load when `fast` (the caller has shown it inside and even).
+trusted fun metalU16(w: KernelU8Buffer, index: int, fast: bool): int =
+    if (fast) w.loadU16Aligned(index) else w.loadU16(index)
+
+// The little-endian u32 at byte `index` of w: one 4-byte load when `fast` (the caller has shown it inside and aligned).
+trusted fun metalU32(w: KernelU8Buffer, index: int, fast: bool): int =
+    if (fast) w.loadU32Aligned(index) else w.loadU32(index)
+
+// The lanes' sums of a row met in lane 0, which stores it as y[row]. Every lane of the SIMD group calls it.
+fun metalStoreRow(y: KernelF32Buffer, row: int, sum: f32) {
+    val total = kernelSubgroupSum(sum)
+    if (kernelSubgroupLane() == 0) y.store(row, total)
+}

@@ -65,12 +65,13 @@ fun main: int {
         eprintln(testPlatform().lastError())
         return 1
     }
-    val passed = testMatvec(backend, 7, 97) && testMatvec(backend, 37, 1152)
+    val passed = testMatvec(backend, 7, 97) && testMatvec(backend, 37, 1152) && testMatvec(backend, 1, 4) &&
+        testMatvec(backend, 9, 130) && testMatvec(backend, 6, 4100)
     val closed = testPlatform().closeBackend(backend)
     if (!passed || !closed) {
         eprintln(testPlatform().lastError())
         return 1
     }
-    println("CUDA FP32 matvec matches FP64 CPU reference (7x97 and 37x1152)")
+    println("${testPlatform().kernelSet()} FP32 matvec matches FP64 CPU reference (7x97, 37x1152, 1x4, 9x130, 6x4100)")
     0
 }

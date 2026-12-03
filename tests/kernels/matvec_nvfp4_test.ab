@@ -1,4 +1,5 @@
 import "../../src/backend/backend.ab"
+import "../device_platform.ab"
 import "device_test_support.ab"
 import "../gguf_quant_oracle.ab"
 import "abla/crypto"
@@ -118,16 +119,21 @@ trusted fun nvfp4TestLaunch(backend: Backend, rows: int, cols: int, experts: int
 }
 
 fun verifyFromArgs(backend: Backend): bool {
+    val indexed = testSetHas("matvec_nvfp4_indexed")
+    if (!indexed) println("matvec_nvfp4_indexed: not in the ${testPlatform().kernelSet()} kernel set, not checked")
     var passed = nvfp4TestLaunch(backend, 7, 64, 1, [], 0) &&
-        nvfp4TestLaunch(backend, 7, 320, 5, [4, 1, 4], 0) &&
-        nvfp4TestLaunch(backend, 11, 1152, 5, [3, 0, 2, 3], 1161, withScales = true)
+        nvfp4TestLaunch(backend, 5, 320, 1, [], 0) &&
+        nvfp4TestLaunch(backend, 37, 1152, 1, [], 0) &&
+        nvfp4TestLaunch(backend, 3, 4096, 1, [], 0) &&
+        (!indexed || nvfp4TestLaunch(backend, 7, 320, 5, [4, 1, 4], 0) &&
+            nvfp4TestLaunch(backend, 11, 1152, 5, [3, 0, 2, 3], 1161, withScales = true))
     if (passed && processArgumentCount() == 1) {
         val packed = path(processArgument(0)).readText()
         if (packed.size != 1296) {
             eprintln("Expected two 1152-column Inkling rows (1296 bytes)")
             passed = false
         } else {
-            passed = nvfp4TestLaunch(backend, 2, 1152, 1, [0], 0, packed)
+            passed = nvfp4TestLaunch(backend, 2, 1152, 1, if (indexed) [0] else [], 0, packed)
             if (passed) println("NVFP4 matched both packed Inkling fixture rows")
         }
     }

@@ -4,10 +4,7 @@ import "abla/float"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 
-trusted fun verify(backend: Backend): bool {
-    val rows = 3
-    val cols = 131
-    val token = 2
+trusted fun gatherRow(backend: Backend, rows: int, cols: int, token: int): bool {
     val values: array<f32> = []
     for (i in 0 until rows * cols) values.append(f32FromInt(i % 251 - 105) / 16.0)
     val weights = testFloatBuffer(values)
@@ -22,5 +19,8 @@ trusted fun verify(backend: Backend): bool {
     for (col in 0 until cols) if (testLoadFloat(ya, col) != values[token * cols + col]) return false
     true
 }
+
+fun verify(backend: Backend): bool =
+    gatherRow(backend, 3, 131, 2) && gatherRow(backend, 1, 1, 0) && gatherRow(backend, 5, 4096, 4)
 
 fun main: int = runCudaKernelTest("gather_row_f32", verify)

@@ -1,0 +1,113 @@
+// The f32 and bf16 matvecs and row gathers of the metal kernel set (registry.ab). A matvec gives each output row one
+// 32-lane SIMD group: on the aligned path lane l reads columns 4l to 4l + 3 of every 128 as one 16-byte load of the
+// weights (two 4-byte loads for bf16) and one of x, two such steps in flight an iteration, and simd_sum meets the
+// lanes' sums. Rows that are not 16-byte aligned (or bf16 rows not 4-byte aligned), widths that are not a multiple of 4
+// and misaligned inputs take the checked path, a column a lane in turn. A gather is a thread an element.
+import "abla/kernel"
+import "quant.ab"
+
+// The launch names of the kernels below (their entries are metal_<name>).
+val metalMatvecF32Kernel = "matvec_f32"
+val metalMatvecBf16Kernel = "matvec_bf16"
+val metalGatherRowF32Kernel = "gather_row_f32"
+val metalGatherRowBf16Kernel = "gather_row_bf16"
+
+// This lane's sum of the f32 row at element `start` (cols a multiple of 4; the row and x shown inside and 16-byte
+// aligned).
+private trusted fun metalF32RowAligned(w: KernelF32Buffer, x: KernelF32Buffer, start: int,
+    cols: i32, lane: i32): f32 {
+    var col = lane * i32(4)
+    var a = f32(0.0)
+    var b = f32(0.0)
+    while (col + i32(128) < cols) {
+        val i = int(col)
+        a = metalDot4x4(a, w.load4Aligned(start + i), x.load4Aligned(i))
+        b = metalDot4x4(b, w.load4Aligned(start + i + 128), x.load4Aligned(i + 128))
+        col += i32(256)
+    }
+    if (col < cols) a = metalDot4x4(a, w.load4Aligned(start + int(col)), x.load4Aligned(int(col)))
+    a + b
+}
+
+/** y[row] = row `row` of the f32 matrix `w` (rows x cols) dot x, one SIMD group a row. */
+@kernel
+trusted fun metal_matvec_f32(w: KernelF32Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int) {
+    val row = metalRow()
+    if (row >= rows) return
+    val start = row * cols
+    val lane = metalLane()
+    val n = i32(cols)
+    val aligned = cols % 4 == 0 && start + cols <= w.size() && w.isAligned(start, 16)
+    var sum = f32(0.0)
+    if (aligned && metalInputFast(x, cols)) {
+        sum = metalF32RowAligned(w, x, start, n, lane)
+    } else {
+        var col = lane
+        while (col < n) {
+            sum = kernelFma(w.load(start + int(col)), x.load(int(col)), sum)
+            col += i32(32)
+        }
+    }
+    metalStoreRow(y, row, sum)
+}
+
+// sum + columns `col` to col + 3 of the bf16 row at byte `start` dot v (two 4-byte loads, shown inside and aligned).
+private trusted fun metalBf16Dot(sum: f32, w: KernelU8Buffer, start: int, col: int, v: f32x4): f32 {
+    val a = w.loadU32Aligned(start + col * 2)
+    val b = w.loadU32Aligned(start + col * 2 + 4)
+    metalDot4(sum, metalBf16Low(a), metalBf16High(a), metalBf16Low(b), metalBf16High(b), v)
+}
+
+// This lane's sum of the bf16 row at byte `start` (cols a multiple of 4; the row shown inside and 4-byte aligned, x
+// inside and 16-byte aligned).
+private trusted fun metalBf16RowAligned(w: KernelU8Buffer, x: KernelF32Buffer, start: int,
+    cols: i32, lane: i32): f32 {
+    var col = lane * i32(4)
+    var a = f32(0.0)
+    var b = f32(0.0)
+    while (col + i32(128) < cols) {
+        val i = int(col)
+        a = metalBf16Dot(a, w, start, i, x.load4Aligned(i))
+        b = metalBf16Dot(b, w, start, i + 128, x.load4Aligned(i + 128))
+        col += i32(256)
+    }
+    if (col < cols) a = metalBf16Dot(a, w, start, int(col), x.load4Aligned(int(col)))
+    a + b
+}
+
+/** y[row] = row `row` of the bf16 matrix `w` (rows x cols, bytes) dot x, one SIMD group a row. */
+@kernel
+trusted fun metal_matvec_bf16(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int) {
+    val row = metalRow()
+    if (row >= rows) return
+    val start = row * cols * 2
+    val lane = metalLane()
+    val n = i32(cols)
+    var sum = f32(0.0)
+    if (cols % 4 == 0 && metalBytesFast(w, start, cols * 2, 4) && metalInputFast(x, cols)) {
+        sum = metalBf16RowAligned(w, x, start, n, lane)
+    } else {
+        var col = lane
+        while (col < n) {
+            sum = kernelFma(metalBf16Low(w.loadU16(start + int(col) * 2)), x.load(int(col)), sum)
+            col += i32(32)
+        }
+    }
+    metalStoreRow(y, row, sum)
+}
+
+/** out[col] = table[row][col] for col < cols, from the f32 table (an embedding row). */
+@kernel
+fun metal_gather_row_f32(table: KernelF32Buffer, row: int, out: KernelF32Buffer, cols: int) {
+    val col = kernelGlobalId()
+    if (col < cols) out.store(col, table.load(row * cols + col))
+}
+
+/** out[col] = table[row][col] for col < cols, from the bf16 table (bytes). */
+@kernel
+fun metal_gather_row_bf16(table: KernelU8Buffer, row: int, out: KernelF32Buffer, cols: int) {
+    val col = kernelGlobalId()
+    if (col < cols) out.store(col, metalBf16Low(table.loadU16((row * cols + col) * 2)))
+}

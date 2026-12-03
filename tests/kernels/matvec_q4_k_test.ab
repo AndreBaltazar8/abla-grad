@@ -3,6 +3,10 @@ import "../gguf_quant_oracle.ab"
 import "device_test_support.ab"
 import "packed_matvec_test_support.ab"
 
-fun verify(backend: Backend): bool = testPackedMatvec(backend, "q4_k", 256, 144, oracleQ4K, true)
+fun verify(backend: Backend): bool =
+    testPackedMatvec(backend, "q4_k", 256, 144, oracleQ4K, true) &&
+    testPackedMatvec(backend, "q4_k", 256, 144, oracleQ4K, true, rows = 37, blockCount = 16) &&
+    testPackedMatvec(backend, "q4_k", 256, 144, oracleQ4K, true, weightOffset = 2, inputOffset = 4,
+        rows = 9, blockCount = 5)
 
 fun main: int = runCudaKernelTest("matvec_q4_k", verify)
