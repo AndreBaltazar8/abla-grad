@@ -1,0 +1,94 @@
+// MetalBackend's buffers by GPU address. A DeviceBuffer's handle is its MTLBuffer's gpuAddress (or, for host memory
+// wrapped without a copy, an address inside the wrapping buffer), and kernels receive raw addresses inside their
+// argument structs, so every lookup goes from an address to the buffer that contains it: views made by offsetting a
+// handle (an arena's tensors) resolve to the arena, which is the buffer that must be resident.
+import "../kernels/metal/registry.ab"
+import "backend.ab"
+
+// One MTLBuffer: its gpuAddress and length, the object, its CPU address (`contents`), and the handle it was given.
+class MetalBufferEntry(val address: int, val bytes: int, val object: int, val host: int, val handle: int) {
+    // The CPU address of the GPU address `at` inside this buffer (unified memory: the same bytes).
+    fun hostAddress(at: int): int = this.host + (at - this.address)
+}
+
+// The live buffers in address order (they never overlap).
+class MetalAddressTable(val entries: array<MetalBufferEntry> = []) {
+    // The index of the last entry starting at or below `address`, -1 when none does.
+    fun below(address: int): int {
+        var low = 0
+        var high = this.entries.size
+        while (low < high) {
+            val middle = (low + high) / 2
+            if (this.entries[middle].address <= address) low = middle + 1 else high = middle
+        }
+        low - 1
+    }
+
+    // Adds a buffer; false when it is empty or overlaps a live one.
+    fun add(entry: MetalBufferEntry): bool {
+        if (entry.bytes < 1 || entry.address < 1) return false
+        val before = this.below(entry.address)
+        if (before >= 0 && this.entries[before].address + this.entries[before].bytes > entry.address) return false
+        val after = before + 1
+        if (after < this.entries.size && this.entries[after].address < entry.address + entry.bytes) return false
+        this.entries.append(entry)
+        var index = this.entries.size - 1
+        while (index > after) {
+            this.entries[index] = this.entries[index - 1]
+            index -= 1
+        }
+        this.entries[after] = entry
+        true
+    }
+
+    // The buffer containing `address`.
+    fun find(address: int): MetalBufferEntry? {
+        val index = this.below(address)
+        if (index < 0) return null
+        val entry = this.entries[index]
+        if (address < entry.address + entry.bytes) entry else null
+    }
+
+    // The buffer containing all of [address, address + bytes).
+    fun findRange(address: int, bytes: int): MetalBufferEntry? {
+        val entry = this.find(address) ?? return null
+        if (bytes >= 0 && address + bytes <= entry.address + entry.bytes) entry else null
+    }
+
+    // Removes and returns the buffer whose handle is `handle`, null when no live buffer has it.
+    fun remove(handle: int): MetalBufferEntry? {
+        val index = this.below(handle)
+        if (index < 0 || this.entries[index].handle != handle ||
+            handle >= this.entries[index].address + this.entries[index].bytes) return null
+        this.entries.takeAt(index)
+    }
+}
+
+// The MTLBuffer objects a launch reaches through its pointer arguments, each once in first-use order, or `error`
+// naming the argument that points outside every buffer.
+class MetalResidency(val objects: array<int>, val error: string = "")
+
+fun metalReferencedObjects(table: MetalAddressTable, spec: MetalKernelSpec, args: KernelArgs): MetalResidency {
+    val objects: array<int> = []
+    for (index in 0 until args.kinds.size) {
+        if (args.kinds[index] != KERNEL_ARG_POINTER) continue
+        val address = args.words[index]
+        val extent = args.extents[index]
+        val entry = table.findRange(address, if (extent > 0) extent else 1) ??
+            return MetalResidency([], "argument $index of kernel ${spec.name} (address $address, $extent bytes) is in no Metal buffer")
+        var known = false
+        for (object in objects) if (object == entry.object) known = true
+        if (!known) objects.append(entry.object)
+    }
+    MetalResidency(objects)
+}
+
+// The whole pages around host memory [address, address + bytes): what newBufferWithBytesNoCopy can wrap (a
+// page-aligned start and a length of whole pages, inside one mapping), and where the memory starts in it.
+class MetalHostRegion(val start: int, val length: int, val offset: int)
+
+fun metalNoCopyRegion(address: int, bytes: int, page: int): MetalHostRegion {
+    val start = address / page * page
+    val end = (address + bytes + page - 1) / page * page
+    MetalHostRegion(start, end - start, address - start)
+}

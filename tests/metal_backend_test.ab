@@ -1,0 +1,316 @@
+// MetalBackend's logic that needs no Mac: the argument struct layout read from kernelMsl()'s text and its packing,
+// the gpuAddress table (interior lookups, releases, the buffers a launch references), the zero-copy page region, the
+// device refusal, the compile settings, the dispatch checks against a pipeline's limits, and the pipeline cache's key,
+// directory and corruption handling.
+import "abla/io"
+import "abla/fs"
+import "abla/process/environment"
+import "abla/process/time"
+import "abla/text"
+import "../src/backend/backend.ab"
+import "../src/backend/metal_args.ab"
+import "../src/backend/metal_buffers.ab"
+import "../src/backend/metal_pipeline.ab"
+import "../src/kernels/metal/registry.ab"
+
+fun fail(message: string): int {
+    println("metal backend test FAILED: $message")
+    1
+}
+
+fun listed(values: array<int>): string {
+    val parts: array<string> = []
+    for (value in values) parts.append("$value")
+    "[" + parts.join(", ") + "]"
+}
+
+fun sameInts(got: array<int>, expected: array<int>): bool {
+    if (got.size != expected.size) return false
+    for (i in 0 until got.size) if (got[i] != expected[i]) return false
+    true
+}
+
+fun anyShape(args: KernelArgs, problem: array<int>): bool = true
+
+fun oneGroup(problem: array<int>): MetalKernelGeometry = MetalKernelGeometry(1, 1, 32)
+
+val P = KERNEL_ARG_POINTER
+val U = KERNEL_ARG_U32
+val I = KERNEL_ARG_I32
+val L = KERNEL_ARG_U64
+val F = KERNEL_ARG_F32
+
+// The text kernelMsl() emits for metal_add (src/kernels/metal/elementwise.ab), and a kernel with every field width,
+// dynamic threadgroup memory and launch bounds.
+val SAMPLE_MSL = "#include <metal_stdlib>\nusing namespace metal;\n\n" +
+    "struct metal_add_args {\n    device float* a;\n    unsigned long a_count;\n    device float* b;\n" +
+    "    unsigned long b_count;\n    device float* out;\n    unsigned long out_count;\n    long n;\n};\n\n" +
+    "struct metal_add_bias_args {\n    device float* a;\n    unsigned long a_count;\n};\n\n" +
+    "struct metal_mixed_args {\n    device uchar* bytes;\n    unsigned long bytes_count;\n    uint rows;\n" +
+    "    float scale;\n    int shift;\n    long n;\n    ushort tag;\n    device float* out;\n" +
+    "    unsigned long out_count;\n    unsigned long seed;\n    uchar flag;\n};\n\n" +
+    "struct metal_vector_args {\n    float4 v;\n};\n\n" +
+    "kernel void metal_add(constant metal_add_args& args [[buffer(0)]], uint abla_gtid [[thread_position_in_grid]]) {\n" +
+    "    return;\n}\n\n" +
+    "[[max_total_threads_per_threadgroup(256)]]\nkernel void metal_mixed(constant metal_mixed_args& args [[buffer(0)]], " +
+    "uint abla_ltid [[thread_index_in_threadgroup]], threadgroup uchar* abla_dyn ABLA_TG0, " +
+    "constant uint& abla_dyn_bytes [[buffer(1)]]) {\n    return;\n}\n\n" +
+    "kernel void metal_add_bias(constant metal_add_bias_args& args [[buffer(0)]]) {\n    return;\n}\n"
+
+fun fieldOffsets(layout: MetalArgsLayout): array<int> {
+    val offsets: array<int> = []
+    for (field in layout.fields) offsets.append(field.offset)
+    offsets
+}
+
+fun bytesAt(bytes: array<int>, from: int, count: int): array<int> {
+    val part: array<int> = []
+    for (i in from until from + count) part.append(bytes[i])
+    part
+}
+
+fun layouts(): string {
+    val add = metalArgsLayout(SAMPLE_MSL, "metal_add")
+    if (add.error != "") return "metal_add's struct is refused: ${add.error}"
+    if (!sameInts(fieldOffsets(add), [0, 8, 16, 24, 32, 40, 48]) || add.bytes != 56 || add.dynamicShared)
+        return "metal_add lays out as ${listed(fieldOffsets(add))}, ${add.bytes} bytes, dynamic ${add.dynamicShared}"
+    if (add.fields[0].name != "a" || !add.fields[0].pointer || add.fields[1].name != "a_count" || add.fields[1].pointer ||
+        add.fields[6].name != "n" || add.fields[6].bytes != 8) return "metal_add's fields are misread"
+    // A prefix of another struct's name is not that struct.
+    val bias = metalArgsLayout(SAMPLE_MSL, "metal_add_bias")
+    if (bias.error != "" || bias.fields.size != 2 || bias.dynamicShared) return "metal_add_bias is misread: ${bias.error}"
+    val mixed = metalArgsLayout(SAMPLE_MSL, "metal_mixed")
+    if (mixed.error != "") return "metal_mixed's struct is refused: ${mixed.error}"
+    // 8-byte fields align to 8, 4-byte ones to 4, the struct's size to its widest field.
+    if (!sameInts(fieldOffsets(mixed), [0, 8, 16, 20, 24, 32, 40, 48, 56, 64, 72]) || mixed.bytes != 80)
+        return "metal_mixed lays out as ${listed(fieldOffsets(mixed))}, ${mixed.bytes} bytes"
+    if (!mixed.dynamicShared) return "metal_mixed's dynamic threadgroup memory is not seen"
+    val missing = metalArgsLayout(SAMPLE_MSL, "metal_nope")
+    if (missing.error != "the Metal kernels have no argument struct for metal_nope")
+        return "a missing struct gives \"${missing.error}\""
+    val vector = metalArgsLayout(SAMPLE_MSL, "metal_vector")
+    if (vector.error != "metal_vector's argument v has the type float4, which no launch argument fills")
+        return "a vector field gives \"${vector.error}\""
+    ""
+}
+
+fun packing(): string {
+    val add = metalArgsLayout(SAMPLE_MSL, "metal_add")
+    val packed = metalPackArgs(add, [4096, 100, 8192, 16, 12288, 15, 7])
+    if (packed.error != "" || packed.bytes.size != 56) return "metal_add packs to ${packed.bytes.size} bytes: ${packed.error}"
+    if (!sameInts(bytesAt(packed.bytes, 0, 8), [0, 16, 0, 0, 0, 0, 0, 0]) ||
+        !sameInts(bytesAt(packed.bytes, 8, 8), [100, 0, 0, 0, 0, 0, 0, 0]) ||
+        !sameInts(bytesAt(packed.bytes, 48, 8), [7, 0, 0, 0, 0, 0, 0, 0]))
+        return "metal_add packs as ${listed(packed.bytes)}"
+    val mixed = metalArgsLayout(SAMPLE_MSL, "metal_mixed")
+    val words = [0x123456789a, 64, 4000000000, 0x3fc00000, -2, -1000, 0xbeef, 0x20000, 30, -1, 1]
+    val bytes = metalPackArgs(mixed, words)
+    if (bytes.error != "" || bytes.bytes.size != 80) return "metal_mixed packs to ${bytes.bytes.size} bytes: ${bytes.error}"
+    val expected = [
+        0x9a, 0x78, 0x56, 0x34, 0x12, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0,
+        0x00, 0x28, 0x6b, 0xee, 0x00, 0x00, 0xc0, 0x3f, 0xfe, 0xff, 0xff, 0xff, 0, 0, 0, 0,
+        0x18, 0xfc, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xef, 0xbe, 0, 0, 0, 0, 0, 0,
+        0, 0, 2, 0, 0, 0, 0, 0, 30, 0, 0, 0, 0, 0, 0, 0,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0, 0, 0, 0, 0
+    ]
+    if (!sameInts(bytes.bytes, expected)) return "metal_mixed packs as ${listed(bytes.bytes)}"
+    val short = metalPackArgs(add, [4096, 100, 8192])
+    if (short.error != "metal_add takes 7 argument fields, the launch gives 3")
+        return "a short word list gives \"${short.error}\""
+    // A null nullable pointer (u64 0) expands to (0, 0): an empty buffer in the struct.
+    val spec = MetalKernelSpec("add", "metal_add", [P, P, P, U], anyShape, oneGroup, nullablePointer = 1)
+    val absent = KernelArgs([P, L, P, U], [4096, 0, 12288, 7], [400, 0, 400, 0])
+    val nulled = metalPackArgs(add, metalKernelWords(spec, absent))
+    if (nulled.error != "" || !sameInts(bytesAt(nulled.bytes, 16, 16), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) ||
+        !sameInts(bytesAt(nulled.bytes, 8, 8), [100, 0, 0, 0, 0, 0, 0, 0]))
+        return "a null pointer packs as ${listed(nulled.bytes)}"
+    // A KernelBuffers<B, 2> parameter: two (pointer, count) pairs, as two pointer arguments.
+    val pairs = "struct metal_pairs_args {\n    device float* xs_0;\n    unsigned long xs_0_count;\n" +
+        "    device float* xs_1;\n    unsigned long xs_1_count;\n    uint n;\n};\n"
+    val pairLayout = metalArgsLayout(pairs, "metal_pairs")
+    val pairSpec = MetalKernelSpec("pairs", "metal_pairs", [P, P, U], anyShape, oneGroup)
+    if (pairLayout.error != "" || pairLayout.bytes != 40 || metalArgsLayoutCheck(pairLayout, pairSpec) != "")
+        return "a KernelBuffers pair struct is refused: ${pairLayout.error} ${metalArgsLayoutCheck(pairLayout, pairSpec)}"
+    val pairBytes = metalPackArgs(pairLayout, metalKernelWords(pairSpec, KernelArgs([P, P, U], [256, 512, 9], [40, 80, 0])))
+    if (!sameInts(bytesAt(pairBytes.bytes, 24, 8), [20, 0, 0, 0, 0, 0, 0, 0]) || pairBytes.bytes[32] != 9)
+        return "a KernelBuffers pair packs as ${listed(pairBytes.bytes)}"
+    ""
+}
+
+fun layoutChecks(): string {
+    val add = metalArgsLayout(SAMPLE_MSL, "metal_add")
+    val good = MetalKernelSpec("add", "metal_add", [P, P, P, U], anyShape, oneGroup)
+    if (metalArgsLayoutCheck(add, good) != "") return "metal_add's struct does not match (a, b, out, n): ${metalArgsLayoutCheck(add, good)}"
+    val swapped = MetalKernelSpec("add", "metal_add", [P, U, P, P], anyShape, oneGroup)
+    if (metalArgsLayoutCheck(add, swapped) != "the struct of metal_add does not match the arguments of launch add at field b")
+        return "a pointer where the struct has a count gives \"${metalArgsLayoutCheck(add, swapped)}\""
+    val extra = MetalKernelSpec("add", "metal_add", [P, P, P, U, F], anyShape, oneGroup)
+    if (metalArgsLayoutCheck(add, extra) != "metal_add takes 7 argument fields, launch add gives 8")
+        return "an extra argument gives \"${metalArgsLayoutCheck(add, extra)}\""
+    ""
+}
+
+fun table(): string {
+    val table = MetalAddressTable()
+    // gpu addresses, sizes, MTLBuffer objects and CPU addresses, added out of order.
+    if (!table.add(MetalBufferEntry(0x30000, 0x1000, 3, 0x930000, 0x30000)) ||
+        !table.add(MetalBufferEntry(0x10000, 0x800, 1, 0x910000, 0x10000)) ||
+        !table.add(MetalBufferEntry(0x20000, 0x4000, 2, 0x920000, 0x20100))) return "a disjoint buffer is refused"
+    if (table.entries.size != 3 || table.entries[0].object != 1 || table.entries[2].object != 3) return "the table is not in address order"
+    if (table.add(MetalBufferEntry(0x10400, 0x1000, 4, 0, 0x10400)) || table.add(MetalBufferEntry(0x2f000, 0x2000, 5, 0, 0x2f000)) ||
+        table.add(MetalBufferEntry(0x40000, 0, 6, 0, 0x40000))) return "an overlapping or empty buffer is accepted"
+    val base = table.find(0x20000) ?? return "a base address is not found"
+    if (base.object != 2) return "0x20000 resolves to object ${base.object}"
+    val inside = table.find(0x23fff) ?? return "the last byte of a buffer is not found"
+    if (inside.object != 2 || inside.hostAddress(0x23fff) != 0x923fff) return "an interior address resolves wrongly"
+    if (table.find(0x24000) != null || table.find(0x0ffff) != null || table.find(0x50000) != null)
+        return "an address outside every buffer is found"
+    if (table.findRange(0x10700, 0x100) == null || table.findRange(0x10700, 0x101) != null)
+        return "a range is checked against the wrong end of its buffer"
+    // Release takes the handle the buffer was given (its gpuAddress, or an address inside a wrapped region).
+    if (table.remove(0x20000) != null) return "a release by an address that is not the handle removes the buffer"
+    val wrapped = table.remove(0x20100) ?? return "a release by its handle does not find the buffer"
+    if (wrapped.object != 2 || table.entries.size != 2 || table.find(0x20100) != null) return "a released buffer is still found"
+    if (table.remove(0x20100) != null) return "a buffer is released twice"
+    if (!table.add(MetalBufferEntry(0x20000, 0x4000, 7, 0, 0x20000))) return "a released range cannot be reused"
+    ""
+}
+
+fun residency(): string {
+    val table = MetalAddressTable()
+    table.add(MetalBufferEntry(0x10000, 0x1000, 11, 0, 0x10000))
+    table.add(MetalBufferEntry(0x20000, 0x1000, 22, 0, 0x20000))
+    val spec = MetalKernelSpec("add", "metal_add", [P, P, P, U], anyShape, oneGroup, nullablePointer = 1)
+    // Two views into one arena and one buffer of its own: two distinct objects, in first-use order.
+    val args = KernelArgs([P, P, P, U], [0x20100, 0x10000, 0x20800, 7], [0x100, 0x1000, 0x800, 0])
+    val used = metalReferencedObjects(table, spec, args)
+    if (used.error != "" || !sameInts(used.objects, [22, 11])) return "the launch references ${listed(used.objects)}: ${used.error}"
+    val absent = metalReferencedObjects(table, spec, KernelArgs([P, L, P, U], [0x20100, 0, 0x20800, 7], [0x100, 0, 0x100, 0]))
+    if (absent.error != "" || !sameInts(absent.objects, [22])) return "a null pointer is looked up: ${absent.error}"
+    val stray = metalReferencedObjects(table, spec, KernelArgs([P, P, P, U], [0x20100, 0x30000, 0x20800, 7], [0x100, 4, 0x100, 0]))
+    if (stray.error != "argument 1 of kernel add (address 196608, 4 bytes) is in no Metal buffer")
+        return "a pointer outside every buffer gives \"${stray.error}\""
+    val over = metalReferencedObjects(table, spec, KernelArgs([P, P, P, U], [0x20100, 0x10f00, 0x20800, 7], [0x100, 0x200, 0x100, 0]))
+    if (over.error != "argument 1 of kernel add (address 69376, 512 bytes) is in no Metal buffer")
+        return "a pointer running past its buffer gives \"${over.error}\""
+    ""
+}
+
+fun regions(): string {
+    val page = 16384
+    val inner = metalNoCopyRegion(3 * page + 100, 1000, page)
+    if (inner.start != 3 * page || inner.length != page || inner.offset != 100) return "a tensor inside one page wraps as ${inner.start}+${inner.length}"
+    val across = metalNoCopyRegion(3 * page + page - 8, 16, page)
+    if (across.start != 3 * page || across.length != 2 * page || across.offset != page - 8) return "a tensor across pages wraps wrongly"
+    val exact = metalNoCopyRegion(5 * page, 2 * page, page)
+    if (exact.start != 5 * page || exact.length != 2 * page || exact.offset != 0) return "a page-aligned tensor wraps wrongly"
+    ""
+}
+
+fun devices(): string {
+    if (metalDeviceRefusal("Apple M2 Max", true, true, 1) != "") return "an Apple silicon device is refused"
+    if (metalDeviceRefusal("Intel Iris Plus", false, false, 1) !=
+        "the Metal device Intel Iris Plus does not support Metal 3 (GPU addresses in argument structs); abla-grad needs an Apple silicon Mac with macOS 13 or later")
+        return "a device without Metal 3 gives \"${metalDeviceRefusal("Intel Iris Plus", false, false, 1)}\""
+    if (metalDeviceRefusal("Intel UHD Graphics 630", true, false, 0) !=
+        "the Metal device Intel UHD Graphics 630 has tier 1 argument buffers; abla-grad needs tier 2 (Apple silicon)")
+        return "a tier 1 device gives \"${metalDeviceRefusal("Intel UHD Graphics 630", true, false, 0)}\""
+    if (metalDeviceRefusal("AMD Radeon Pro 5500M", true, false, 1) !=
+        "the Metal device AMD Radeon Pro 5500M is not an Apple7 (M1) or later GPU; abla-grad needs Apple silicon")
+        return "a Metal 3 GPU that is not Apple7 gives \"${metalDeviceRefusal("AMD Radeon Pro 5500M", true, false, 1)}\""
+    for (pair in [[13, 196608], [14, 196609], [15, 196610], [26, 196610]]) {
+        if (metalLanguageVersion(pair[0]) != pair[1]) return "macOS ${pair[0]} compiles MSL ${metalLanguageVersion(pair[0])}"
+    }
+    if (metalUsesMathMode(14) || !metalUsesMathMode(15)) return "the math mode setting is chosen for the wrong macOS"
+    ""
+}
+
+fun dispatches(): string {
+    val plain = metalDispatchCheck("add", MetalKernelGeometry(4, 2, 256), 1024, 0, 32768, false, 56)
+    if (plain.error != "" || plain.threadgroupMemory != 0) return "a plain dispatch is refused: ${plain.error}"
+    val wide = metalDispatchCheck("add", MetalKernelGeometry(4, 1, 1024), 512, 0, 32768, false, 56)
+    if (wide.error != "kernel add runs 1024 threads a threadgroup, its Metal pipeline allows 512")
+        return "too many threads give \"${wide.error}\""
+    val unwanted = metalDispatchCheck("add", MetalKernelGeometry(4, 1, 256, 100), 1024, 0, 32768, false, 56)
+    if (unwanted.error != "kernel add gets 100 bytes of dynamic threadgroup memory but its Metal kernel takes none")
+        return "dynamic memory for a kernel without it gives \"${unwanted.error}\""
+    val rounded = metalDispatchCheck("mixed", MetalKernelGeometry(1, 1, 256, 100), 1024, 0, 32768, true, 80)
+    if (rounded.error != "" || rounded.threadgroupMemory != 112) return "100 dynamic bytes bind ${rounded.threadgroupMemory}: ${rounded.error}"
+    val none = metalDispatchCheck("mixed", MetalKernelGeometry(1, 1, 256, 0), 1024, 0, 32768, true, 80)
+    if (none.error != "" || none.threadgroupMemory != 16) return "a dynamic kernel given no bytes binds ${none.threadgroupMemory}"
+    val full = metalDispatchCheck("mixed", MetalKernelGeometry(1, 1, 256, 32768 - 4096), 1024, 4096, 32768, true, 80)
+    if (full.error != "" || full.threadgroupMemory != 28672) return "threadgroup memory filled exactly is refused: ${full.error}"
+    val over = metalDispatchCheck("mixed", MetalKernelGeometry(1, 1, 256, 32768 - 4096 + 1), 1024, 4096, 32768, true, 80)
+    if (over.error != "kernel mixed needs 4096 static and 28688 dynamic bytes of threadgroup memory, the device has 32768")
+        return "too much threadgroup memory gives \"${over.error}\""
+    val big = metalDispatchCheck("add", MetalKernelGeometry(1, 1, 32), 1024, 0, 32768, false, 4096)
+    if (big.error != "kernel add has a 4096-byte argument struct, setBytes takes under 4096")
+        return "a 4 KB struct gives \"${big.error}\""
+    ""
+}
+
+fun cacheKeys(): string {
+    val key = metalCacheKey("kernel void a() {}", "Apple M2 Max", "Version 15.1 (Build 24B83)")
+    if (key.size != 64) return "the cache key is not a SHA-256 in hex: $key"
+    if (key != metalCacheKey("kernel void a() {}", "Apple M2 Max", "Version 15.1 (Build 24B83)")) return "the cache key is not stable"
+    for (other in [metalCacheKey("kernel void b() {}", "Apple M2 Max", "Version 15.1 (Build 24B83)"),
+        metalCacheKey("kernel void a() {}", "Apple M3 Max", "Version 15.1 (Build 24B83)"),
+        metalCacheKey("kernel void a() {}", "Apple M2 Max", "Version 15.2 (Build 24C101)")]) {
+        if (other == key) return "the cache key ignores the source, the device or the OS"
+    }
+    if (metalCacheDirectory("/x/cache", "/Users/a") != "/x/cache/abla-grad/metal-v1") return "XDG_CACHE_HOME is not used"
+    if (metalCacheDirectory("relative", "/Users/a") != "/Users/a/Library/Caches/abla-grad/metal-v1" ||
+        metalCacheDirectory("", "/Users/a") != "/Users/a/Library/Caches/abla-grad/metal-v1") return "the macOS cache directory is not used"
+    if (metalCacheDirectory("", "") != "" || metalCacheDirectory("", "nowhere") != "") return "a cache directory is made up"
+    ""
+}
+
+fun archives(): string {
+    val root = "${processEnvironmentOr("TMPDIR", "/tmp")}/abla-grad-metal-test-${monotonicNanoseconds()}"
+    val result = archivesIn(root)
+    path(root).removeTree()
+    result
+}
+
+fun archivesIn(root: string): string {
+    if (!path(root).createDirectories(0o700)) return "cannot create $root"
+    val key = metalCacheKey("kernel void a() {}", "Apple M2 Max", "Version 15.1")
+    val cache = MetalArchiveCache(root, key)
+    if (cache.verify()) return "a missing archive is accepted"
+    // Metal serializes the archive to a temporary file, which commit moves into place with its digest.
+    val first = cache.temporaryPath(1)
+    if (first == cache.archivePath() || !first.startsWith(root)) return "the temporary path ${first} is not beside the archive"
+    path(first).writeText("archive bytes v1")
+    if (!cache.commit(first) || path(first).exists()) return "a serialized archive is not committed"
+    if (!cache.verify() || path(cache.archivePath()).readText() != "archive bytes v1") return "a committed archive is not accepted"
+    // A changed archive (a torn or foreign write) no longer matches its digest: both files go.
+    path(cache.archivePath()).writeText("archive bytes v2")
+    if (cache.verify()) return "a corrupted archive is accepted"
+    if (path(cache.archivePath()).exists() || path(cache.checkPath()).exists()) return "a corrupted archive is left in the cache"
+    // A check file for another key, a truncated one, or one without its archive.
+    val second = cache.temporaryPath(2)
+    path(second).writeText("archive bytes v3")
+    if (!cache.commit(second)) return "a second archive is not committed"
+    val check = path(cache.checkPath()).readText()
+    path(cache.checkPath()).writeText(check.replace(key, metalCacheKey("other", "Apple M2 Max", "Version 15.1")))
+    if (cache.verify()) return "a check file for another key is accepted"
+    val third = cache.temporaryPath(3)
+    path(third).writeText("archive bytes v4")
+    cache.commit(third)
+    path(cache.checkPath()).writeText(path(cache.checkPath()).readText().slice(0, 40))
+    if (cache.verify()) return "a truncated check file is accepted"
+    val fourth = cache.temporaryPath(4)
+    path(fourth).writeText("archive bytes v5")
+    cache.commit(fourth)
+    path(cache.archivePath()).remove()
+    if (cache.verify() || path(cache.checkPath()).exists()) return "a check file without its archive is accepted or kept"
+    if (cache.commit("$root/never-written")) return "committing a file that does not exist succeeds"
+    ""
+}
+
+fun main: int {
+    for (check in [layouts(), packing(), layoutChecks(), table(), residency(), regions(), devices(), dispatches(), cacheKeys(),
+        archives()]) if (check != "") return fail(check)
+    println("metal backend test passed")
+    0
+}

@@ -1,0 +1,628 @@
+// MetalBackend: the metal kernel set (src/kernels/metal) on the system's Metal device, through the Objective-C bridge
+// (macos/objc.ab). Only the macOS platform (metal_platform.ab) imports it.
+//
+// Memory is shared storage (CPU and GPU see the same pages), so copies are memcpy into a buffer's `contents` once no
+// queued work can touch it. A DeviceBuffer's handle is its MTLBuffer's gpuAddress, which kernels receive inside their
+// argument structs (metal_args.ab); the address table (metal_buffers.ab) maps addresses back to buffers for copies,
+// releases and residency: a buffer reached only through an address is not resident unless the encoder is told
+// (useResource), and Metal tracks no hazards on it. Launches are encoded into one concurrent compute encoder with a
+// buffer barrier before each dispatch, so they run in order; command buffers are committed every so many dispatches
+// and at every wait, each waiting on an event its predecessor signals.
+import "backend.ab"
+import "platform.ab"
+import "metal_args.ab"
+import "metal_buffers.ab"
+import "metal_pipeline.ab"
+import "macos/objc.ab"
+import "../kernels/metal/registry.ab"
+import "abla/kernel"
+import "abla/fs"
+import "abla/process/environment"
+import "abla/process/time"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+// MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked: the barriers and events order the work.
+private val METAL_BUFFER_OPTIONS = 256
+// Apple silicon's page size, which newBufferWithBytesNoCopy needs the memory aligned to.
+private val METAL_PAGE_BYTES = 16384
+// Committing every so many dispatches lets the GPU start while the host is still encoding.
+private val METAL_DISPATCHES_PER_COMMAND_BUFFER = 64
+private val METAL_STATUS_COMPLETED = 4
+private val METAL_USAGE_READ_WRITE = 3
+private val METAL_BARRIER_BUFFERS = 1
+private val METAL_DISPATCH_CONCURRENT = 1
+private val METAL_PIPELINE_FAIL_ON_ARCHIVE_MISS = 4
+private val METAL_FAMILY_APPLE7 = 1007
+private val METAL_FAMILY_METAL3 = 5001
+
+private var metalError = ""
+private var metalAllocationError = ""
+private val metalDebug = KernelDebug()
+
+fun metalLastError(): string = metalError
+fun metalLastAllocationError(): string = metalAllocationError
+fun metalClearAllocationError(): void {
+    metalAllocationError = ""
+}
+fun metalKernelDebug(): KernelDebug = metalDebug
+
+private fun metalFail(message: string): bool {
+    metalError = message
+    false
+}
+
+// A kernel's compute pipeline with the limits its launches are checked against and its argument struct.
+class MetalPipeline(val state: int, val maxThreads: int, val staticShared: int, val layout: MetalArgsLayout)
+
+class MetalBackend(
+    var device: int,
+    var queue: int,
+    // Orders the command buffers: each waits for the value its predecessor signals.
+    var event: int,
+    val deviceName: string,
+    val macosMajor: int,
+    val osVersion: string,
+    // The device's threadgroup memory per threadgroup.
+    val deviceShared: int,
+    val table: MetalAddressTable = MetalAddressTable(),
+    // The command buffer and compute encoder being filled (0 when none is open), and their dispatch counts.
+    var commandBuffer: int = 0,
+    var encoder: int = 0,
+    var encoderDispatches: int = 0,
+    var bufferDispatches: int = 0,
+    // The buffers the open encoder has made resident.
+    val encoderResources: Map<int, bool> = Map(),
+    // Committed command buffers not yet waited for, in commit order (retained).
+    val inFlight: array<int> = [],
+    // Upload staging buffers and released buffers, kept until the work that may read them has finished.
+    val staging: array<int> = [],
+    val deferredReleases: array<int> = [],
+    var eventValue: int = 0,
+    // The first failure of a command buffer reaped before the next wait, which reports it.
+    var failure: string = "",
+    var msl: string = "",
+    var library: int = 0,
+    var libraryError: string = "",
+    val pipelines: Map<string, MetalPipeline> = Map(),
+    var archive: int = 0,
+    var archiveCache: MetalArchiveCache? = null,
+    var archiveDirty: bool = false,
+    var liveBuffers: int = 0
+) : Backend {
+    fun name(): string = "metal"
+    // Metal has no E4M3 hardware; the metal kernel set has no FP8 KV kernels.
+    fun supportsFp8Kv(): bool = false
+
+    // ---- memory ----
+
+    trusted fun allocate(bytes: int): DeviceBuffer? {
+        metalAllocationError = ""
+        val limit = if (this.device == 0) 0 else msg(this.device, "maxBufferLength")
+        if (bytes < 1 || bytes > limit) {
+            metalAllocationError = if (this.device == 0) "the Metal backend is closed" else if (bytes < 1)
+                "Metal allocation size must be positive ($bytes bytes)" else "a Metal buffer holds at most $limit bytes, not $bytes"
+            metalError = metalAllocationError
+            return null
+        }
+        val buffer = msg2(this.device, "newBufferWithLength:options:", bytes, METAL_BUFFER_OPTIONS)
+        if (buffer == 0) {
+            metalAllocationError = "newBufferWithLength failed while allocating $bytes bytes"
+            metalError = metalAllocationError
+            return null
+        }
+        this.adopt(buffer, bytes, 0, bytes)
+    }
+
+    // Host memory as a DeviceBuffer without a copy (a model file's mapping): the whole pages around it, wrapped with
+    // newBufferWithBytesNoCopy (no deallocator: the memory stays the caller's and must outlive the buffer). Null when
+    // Metal cannot wrap it; the caller then allocates and copies.
+    trusted fun wrapHostMemory(address: int, bytes: int): DeviceBuffer? {
+        if (this.device == 0 || address == 0 || bytes < 1) return null
+        val region = metalNoCopyRegion(address, bytes, METAL_PAGE_BYTES)
+        val buffer = msg4(this.device, "newBufferWithBytesNoCopy:length:options:deallocator:", region.start, region.length,
+            METAL_BUFFER_OPTIONS, 0)
+        if (buffer == 0) return null
+        this.adopt(buffer, region.length, region.offset, bytes)
+    }
+
+    // Enters a new MTLBuffer (+1) in the address table; its DeviceBuffer starts `offset` bytes in.
+    trusted fun adopt(buffer: int, length: int, offset: int, bytes: int): DeviceBuffer? {
+        val address = msg(buffer, "gpuAddress")
+        if (address == 0 || !this.table.add(MetalBufferEntry(address, length, buffer, msg(buffer, "contents"), address + offset))) {
+            objcRelease(buffer)
+            metalAllocationError = "Metal gave a $length-byte buffer at GPU address $address, which overlaps a live one"
+            metalError = metalAllocationError
+            return null
+        }
+        this.liveBuffers += 1
+        DeviceBuffer(this, address + offset, bytes)
+    }
+
+    fun release(handle: int, bytes: int): void {
+        val entry = this.table.remove(handle)
+        if (entry == null) return
+        this.liveBuffers -= 1
+        // Queued or running work may still reach the buffer; it goes once that work is done.
+        if (this.commandBuffer == 0 && this.inFlight.size == 0) objcRelease(entry.object)
+        else this.deferredReleases.append(entry.object)
+        return
+    }
+
+    fun freeMemory(): int {
+        if (this.device == 0) return 0
+        val free = msg(this.device, "recommendedMaxWorkingSetSize") - msg(this.device, "currentAllocatedSize")
+        if (free > 0) free else 0
+    }
+
+    // ---- copies ----
+
+    fun copyRangeValid(buffer: DeviceBuffer, offset: int, hostAddress: int, bytes: int): bool {
+        if (buffer.owner != this || offset < 0 || bytes < 0 || offset > buffer.bytes || bytes > buffer.bytes - offset ||
+            (hostAddress == 0 && bytes != 0)) return metalFail("Metal copy range or buffer owner is invalid")
+        true
+    }
+
+    fun copyEntry(at: int, bytes: int): MetalBufferEntry? {
+        val entry = this.table.findRange(at, bytes)
+        if (entry == null) metalError = "Metal copy of $bytes bytes at GPU address $at is in no live buffer"
+        entry
+    }
+
+    trusted fun upload(destination: DeviceBuffer, offset: int, hostAddress: int, bytes: int): bool {
+        if (!this.copyRangeValid(destination, offset, hostAddress, bytes)) return false
+        if (bytes == 0) return true
+        val at = destination.handle + offset
+        val entry = this.copyEntry(at, bytes) ?? return false
+        if (!this.settled()) return this.uploadQueued(entry, at, hostAddress, bytes)
+        if (!this.drain()) return false
+        ablaUnsafeCopyMemory(entry.hostAddress(at), hostAddress, bytes)
+        true
+    }
+
+    // An upload behind queued work, which may still read the old bytes: newBufferWithBytes copies the source now (so
+    // the caller's memory is free on return), and a blit in its own command buffer, after the queued ones, puts it in
+    // place.
+    trusted fun uploadQueued(entry: MetalBufferEntry, at: int, hostAddress: int, bytes: int): bool {
+        val source = msg3(this.device, "newBufferWithBytes:length:options:", hostAddress, bytes, METAL_BUFFER_OPTIONS)
+        if (source == 0) return metalFail("Metal could not stage a $bytes-byte upload")
+        this.staging.append(source)
+        this.commit()
+        if (!this.openCommandBuffer()) return false
+        val pool = autoreleasePush()
+        val blit = msg(this.commandBuffer, "blitCommandEncoder")
+        if (blit != 0) {
+            msg5(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:", source, 0, entry.object, at - entry.address, bytes)
+            msg(blit, "endEncoding")
+        }
+        autoreleasePop(pool)
+        this.commit()
+        blit != 0 || metalFail("Metal could not open a blit encoder")
+    }
+
+    trusted fun uploadBatch(destination: DeviceBuffer, slices: array<HostUpload>): bool {
+        for (slice in slices) if (!this.copyRangeValid(destination, slice.offset, slice.address, slice.bytes)) return false
+        if (!this.settled()) return uploadBatchSync(this, destination, slices)
+        if (!this.drain()) return false
+        for (slice in slices) {
+            if (slice.bytes == 0) continue
+            val at = destination.handle + slice.offset
+            val entry = this.copyEntry(at, slice.bytes) ?? return false
+            ablaUnsafeCopyMemory(entry.hostAddress(at), slice.address, slice.bytes)
+        }
+        true
+    }
+
+    trusted fun download(source: DeviceBuffer, offset: int, hostAddress: int, bytes: int): bool {
+        if (!this.copyRangeValid(source, offset, hostAddress, bytes)) return false
+        if (!this.drain()) return false
+        if (bytes == 0) return true
+        val at = source.handle + offset
+        val entry = this.copyEntry(at, bytes) ?? return false
+        ablaUnsafeCopyMemory(hostAddress, entry.hostAddress(at), bytes)
+        true
+    }
+
+    // ---- command buffers ----
+
+    // Whether no queued or running work remains (finished command buffers not yet waited for are fine: drain is
+    // immediate then).
+    fun settled(): bool =
+        this.commandBuffer == 0 &&
+            (this.inFlight.size == 0 || msg(this.inFlight[this.inFlight.size - 1], "status") >= METAL_STATUS_COMPLETED)
+
+    fun openCommandBuffer(): bool {
+        if (this.commandBuffer != 0) return true
+        if (this.queue == 0) return metalFail("the Metal backend is closed")
+        val pool = autoreleasePush()
+        // Unretained references: the table and the deferred releases keep every buffer alive while work may use it.
+        this.commandBuffer = objcRetain(msg(this.queue, "commandBufferWithUnretainedReferences"))
+        if (this.commandBuffer != 0 && this.eventValue > 0)
+            msg2(this.commandBuffer, "encodeWaitForEvent:value:", this.event, this.eventValue)
+        autoreleasePop(pool)
+        this.bufferDispatches = 0
+        this.commandBuffer != 0 || metalFail("Metal could not create a command buffer")
+    }
+
+    fun openEncoder(): bool {
+        if (this.encoder != 0) return true
+        if (!this.openCommandBuffer()) return false
+        val pool = autoreleasePush()
+        this.encoder = objcRetain(msg1(this.commandBuffer, "computeCommandEncoderWithDispatchType:", METAL_DISPATCH_CONCURRENT))
+        autoreleasePop(pool)
+        this.encoderResources.clear()
+        this.encoderDispatches = 0
+        this.encoder != 0 || metalFail("Metal could not create a compute encoder")
+    }
+
+    fun closeEncoder(): void {
+        if (this.encoder == 0) return
+        msg(this.encoder, "endEncoding")
+        objcRelease(this.encoder)
+        this.encoder = 0
+        return
+    }
+
+    fun commit(): void {
+        if (this.commandBuffer == 0) return
+        this.closeEncoder()
+        this.eventValue += 1
+        msg2(this.commandBuffer, "encodeSignalEvent:value:", this.event, this.eventValue)
+        msg(this.commandBuffer, "commit")
+        this.inFlight.append(this.commandBuffer)
+        this.commandBuffer = 0
+        // A queue has a bounded number of command buffers; finished ones are let go without waiting for the rest.
+        while (this.inFlight.size > 0 && msg(this.inFlight[0], "status") >= METAL_STATUS_COMPLETED) this.finish(this.inFlight.takeAt(0))
+        return
+    }
+
+    // Releases a finished command buffer, keeping its failure (the first one) for the next wait.
+    fun finish(buffer: int): void {
+        if (this.failure == "" && msg(buffer, "status") != METAL_STATUS_COMPLETED) {
+            val pool = autoreleasePush()
+            val error = msg(buffer, "error")
+            val code = if (error == 0) 0 else msg(error, "code")
+            // MTLCommandBufferErrorPageFault: a kernel reached memory outside every resident buffer.
+            val hint = if (code == 3) " (a page fault: an address outside every resident buffer)" else ""
+            this.failure = "a Metal command buffer failed with error $code$hint: ${nsErrorText(error)}"
+            autoreleasePop(pool)
+        }
+        objcRelease(buffer)
+        return
+    }
+
+    // Commits the queued work and waits for all of it; false with the first failed command buffer's error.
+    fun drain(): bool {
+        this.commit()
+        for (buffer in this.inFlight) {
+            msg(buffer, "waitUntilCompleted")
+            this.finish(buffer)
+        }
+        this.inFlight.clear()
+        val ok = this.failure == ""
+        if (!ok) metalError = this.failure
+        this.failure = ""
+        for (buffer in this.staging) objcRelease(buffer)
+        this.staging.clear()
+        for (buffer in this.deferredReleases) objcRelease(buffer)
+        this.deferredReleases.clear()
+        ok
+    }
+
+    fun synchronize(): bool {
+        val ok = this.drain()
+        this.saveArchive()
+        ok
+    }
+
+    // ---- launches ----
+
+    trusted fun launch(kernel: string, args: KernelArgs, problem: array<int>): bool {
+        val debug = metalDebug
+        if (debug.always && debug.skipSingle != "" && debug.skipSingle == kernel) return true
+        if (debug.always && debug.skipKernels.size > 0) {
+            for (skipped in debug.skipKernels) if (skipped == kernel) return true
+        }
+        val checked = metalLaunchCheck(kernel, args, problem)
+        val spec = checked.spec
+        val geometry = checked.geometry
+        if (spec == null || geometry == null) return metalFail(checked.error)
+        val pipeline = this.pipeline(spec) ?? return false
+        val packed = metalPackArgs(pipeline.layout, metalKernelWords(spec, args))
+        if (packed.error != "") return metalFail(packed.error)
+        val used = metalReferencedObjects(this.table, spec, args)
+        if (used.error != "") return metalFail(used.error)
+        val dispatch = metalDispatchCheck(kernel, geometry, pipeline.maxThreads, pipeline.staticShared, this.deviceShared,
+            pipeline.layout.dynamicShared, packed.bytes.size)
+        if (dispatch.error != "") return metalFail(dispatch.error)
+        var started = 0
+        if (debug.timeKernels) {
+            if (!this.drain()) return false
+            started = monotonicNanoseconds()
+        }
+        if (!this.openEncoder()) return false
+        this.encode(pipeline, packed, used, dispatch)
+        if (debug.timeKernels) {
+            val ok = this.drain()
+            debug.kernelNanos.set(kernel, (debug.kernelNanos.get(kernel) ?? 0) + (monotonicNanoseconds() - started))
+            if (!ok) return false
+        } else if (this.bufferDispatches >= METAL_DISPATCHES_PER_COMMAND_BUFFER) this.commit()
+        if (debug.always) debug.launchCounts.set(kernel, (debug.launchCounts.get(kernel) ?? 0) + 1)
+        true
+    }
+
+    trusted fun encode(pipeline: MetalPipeline, packed: MetalPackedArgs, used: MetalResidency, dispatch: MetalDispatch): void {
+        val encoder = this.encoder
+        // A concurrent encoder overlaps dispatches that no barrier separates; launches run in order.
+        if (this.encoderDispatches > 0) msg1(encoder, "memoryBarrierWithScope:", METAL_BARRIER_BUFFERS)
+        for (object in used.objects) {
+            if (this.encoderResources.has(object)) continue
+            msg2(encoder, "useResource:usage:", object, METAL_USAGE_READ_WRITE)
+            this.encoderResources.set(object, true)
+        }
+        msg1(encoder, "setComputePipelineState:", pipeline.state)
+        // The struct, then the dynamic threadgroup memory's byte count; setBytes copies both at encode time.
+        val size = packed.bytes.size
+        val bytes = nativeByteBuffer(size + 4)
+        for (index in 0 until size) bytes.store(index, packed.bytes[index])
+        for (k in 0 until 4) bytes.store(size + k, (dispatch.dynamicBytes >> (8 * k)) & 255)
+        val base = nativePointerAddress(bytes.address)
+        msg3(encoder, "setBytes:length:atIndex:", base, size, 0)
+        if (dispatch.threadgroupMemory > 0) {
+            msg2(encoder, "setThreadgroupMemoryLength:atIndex:", dispatch.threadgroupMemory, 0)
+            msg3(encoder, "setBytes:length:atIndex:", base + size, 4, 1)
+        }
+        msgSizes2(encoder, "dispatchThreadgroups:threadsPerThreadgroup:", dispatch.gridX, dispatch.gridY, 1,
+            dispatch.threads, 1, 1)
+        bytes.close()
+        this.encoderDispatches += 1
+        this.bufferDispatches += 1
+        return
+    }
+
+    // ---- pipelines ----
+
+    // The pipeline of `spec`'s entry, made on its first launch.
+    trusted fun pipeline(spec: MetalKernelSpec): MetalPipeline? {
+        val known = this.pipelines.get(spec.entry)
+        if (known != null) return known
+        if (!this.ensureLibrary()) return null
+        val layout = metalArgsLayout(this.msl, spec.entry)
+        val mismatch = metalArgsLayoutCheck(layout, spec)
+        if (mismatch != "") {
+            metalError = mismatch
+            return null
+        }
+        val pool = autoreleasePush()
+        val name = nsString(spec.entry)
+        val function = msg1(this.library, "newFunctionWithName:", name)
+        objcRelease(name)
+        val state = if (function == 0) 0 else this.newPipelineState(spec.entry, function)
+        objcRelease(function)
+        autoreleasePop(pool)
+        if (function == 0) {
+            metalError = "the Metal kernels have no kernel ${spec.entry} (launch name ${spec.name})"
+            return null
+        }
+        if (state == 0) return null
+        val made = MetalPipeline(state, msg(state, "maxTotalThreadsPerThreadgroup"), msg(state, "staticThreadgroupMemoryLength"), layout)
+        this.pipelines.set(spec.entry, made)
+        made
+    }
+
+    // A pipeline from the cache archive when it has the function's binary, else compiled and added to the archive.
+    trusted fun newPipelineState(entry: string, function: int): int {
+        val descriptor = objcNew("MTLComputePipelineDescriptor")
+        msg1(descriptor, "setComputeFunction:", function)
+        val error = nativeI64Cell(0)
+        val errorAt = nativePointerAddress(error.address)
+        var state = 0
+        if (this.archive != 0) {
+            val list = nativeByteBuffer(8)
+            list.storeI64(0, this.archive)
+            msg1(descriptor, "setBinaryArchives:", msg2(objcClass("NSArray"), "arrayWithObjects:count:",
+                nativePointerAddress(list.address), 1))
+            list.close()
+            state = msg4(this.device, "newComputePipelineStateWithDescriptor:options:reflection:error:", descriptor,
+                METAL_PIPELINE_FAIL_ON_ARCHIVE_MISS, 0, errorAt)
+        }
+        if (state == 0) {
+            error.store(0)
+            state = msg4(this.device, "newComputePipelineStateWithDescriptor:options:reflection:error:", descriptor, 0, 0, errorAt)
+            if (state != 0 && this.archive != 0) {
+                val added = nativeI64Cell(0)
+                if ((msg2(this.archive, "addComputePipelineFunctionsWithDescriptor:error:", descriptor,
+                    nativePointerAddress(added.address)) & 255) != 0) this.archiveDirty = true
+            }
+        }
+        if (state == 0) metalError = "Metal could not make the pipeline of $entry: ${nsErrorText(error.load())}"
+        objcRelease(descriptor)
+        state
+    }
+
+    // The one library of the program's kernels (kernelMsl()), compiled on the first launch.
+    trusted fun ensureLibrary(): bool {
+        if (this.library != 0) return true
+        if (this.libraryError != "") return metalFail(this.libraryError)
+        this.msl = kernelMsl()
+        if (this.msl == "") {
+            this.libraryError = "this program has no Metal kernels (kernelMsl() is empty)"
+            return metalFail(this.libraryError)
+        }
+        val version = metalLanguageVersion(this.macosMajor)
+        val pool = autoreleasePush()
+        val options = objcNew("MTLCompileOptions")
+        msg1(options, "setLanguageVersion:", version)
+        // Fast math (reassociation, flushed denormals, approximate exp) would move results away from the CUDA set's;
+        // the default differs between OS versions and sources, so it is always set.
+        if (metalUsesMathMode(this.macosMajor)) {
+            msg1(options, "setMathMode:", 0) // MTLMathModeSafe
+            msg1(options, "setMathFloatingPointFunctions:", 1) // MTLMathFloatingPointFunctionsPrecise
+        } else msg1(options, "setFastMathEnabled:", 0)
+        val source = nsString(this.msl)
+        val error = nativeI64Cell(0)
+        this.library = msg3(this.device, "newLibraryWithSource:options:error:", source, options, nativePointerAddress(error.address))
+        if (this.library == 0)
+            this.libraryError = "Metal could not compile the kernels as MSL ${version >> 16}.${version & 65535}: ${nsErrorText(error.load())}"
+        objcRelease(source)
+        objcRelease(options)
+        autoreleasePop(pool)
+        if (this.library == 0) return metalFail(this.libraryError)
+        this.openArchive()
+        true
+    }
+
+    // The cache archive for this source, device and OS: loaded when valid, else started empty. Without a cache
+    // directory there is none and every run compiles its pipelines.
+    trusted fun openArchive(): void {
+        val directory = metalCacheDirectory(processEnvironmentOr("XDG_CACHE_HOME", ""), processEnvironmentOr("HOME", ""))
+        if (directory == "" || !path(directory).createDirectories(0o700)) return
+        val cache = MetalArchiveCache(directory, metalCacheKey(this.msl, this.deviceName, this.osVersion))
+        val pool = autoreleasePush()
+        var archive = if (cache.verify()) this.newArchive(cache.archivePath()) else 0
+        // One Metal cannot read is rebuilt.
+        if (archive == 0) {
+            cache.discard()
+            archive = this.newArchive("")
+        }
+        autoreleasePop(pool)
+        this.archive = archive
+        if (archive != 0) this.archiveCache = cache
+        return
+    }
+
+    trusted fun newArchive(file: string): int {
+        val descriptor = objcNew("MTLBinaryArchiveDescriptor")
+        if (file != "") {
+            val name = nsString(file)
+            msg1(descriptor, "setUrl:", msg1(objcClass("NSURL"), "fileURLWithPath:", name))
+            objcRelease(name)
+        }
+        val error = nativeI64Cell(0)
+        val archive = msg2(this.device, "newBinaryArchiveWithDescriptor:error:", descriptor, nativePointerAddress(error.address))
+        objcRelease(descriptor)
+        archive
+    }
+
+    // Writes the archive when pipelines were added since the last write. A cache that cannot be written only costs a
+    // later run its compile time.
+    trusted fun saveArchive(): void {
+        val cache = this.archiveCache
+        if (cache == null || this.archive == 0 || !this.archiveDirty) return
+        this.archiveDirty = false
+        val temporary = cache.temporaryPath(monotonicNanoseconds())
+        val pool = autoreleasePush()
+        val name = nsString(temporary)
+        val error = nativeI64Cell(0)
+        val saved = (msg2(this.archive, "serializeToURL:error:", msg1(objcClass("NSURL"), "fileURLWithPath:", name),
+            nativePointerAddress(error.address)) & 255) != 0
+        objcRelease(name)
+        autoreleasePop(pool)
+        if (!saved || !cache.commit(temporary)) path(temporary).remove()
+        return
+    }
+
+    // ---- recordings ----
+
+    fun beginRecording(): bool = metalFail("the Metal backend cannot record launches yet")
+    fun endRecording(): Recording? {
+        metalError = "no recording in progress"
+        null
+    }
+    fun replay(recording: Recording): bool = metalFail("the Metal backend cannot replay recordings yet")
+    // Branches only matter inside a recording.
+    fun fork(count: int): bool = true
+    fun branch(index: int): bool = true
+    fun join(): bool = true
+    fun releaseRecording(handle: int): void {
+        return
+    }
+
+    // Waits for the queued work and releases the device; false while DeviceBuffers are still live.
+    fun close(): bool {
+        if (this.device == 0) return true
+        if (this.liveBuffers != 0) return metalFail("the Metal backend still owns ${this.liveBuffers} device buffers")
+        val ok = this.drain()
+        this.saveArchive()
+        for (pipeline in this.pipelines.values()) objcRelease(pipeline.state)
+        this.pipelines.clear()
+        objcRelease(this.archive)
+        objcRelease(this.library)
+        objcRelease(this.event)
+        objcRelease(this.queue)
+        objcRelease(this.device)
+        this.archive = 0
+        this.library = 0
+        this.event = 0
+        this.queue = 0
+        this.device = 0
+        ok
+    }
+}
+
+// The backend on device `ordinal` (only 0, the system default), or null with metalLastError() saying why.
+fun metalBackend(ordinal: int): MetalBackend? {
+    if (ordinal != 0) {
+        metalError = "Metal has one device here, the system default (0), not $ordinal"
+        return null
+    }
+    val loaded = objcLoad()
+    if (loaded != "") {
+        metalError = "Metal is not available: $loaded"
+        return null
+    }
+    val device = metalDefaultDevice()
+    if (device == 0) {
+        metalError = "no Metal device (MTLCreateSystemDefaultDevice and MTLCopyAllDevices found none)"
+        return null
+    }
+    val pool = autoreleasePush()
+    val name = nsText(msg(device, "name"))
+    val refusal = metalDeviceRefusal(name, msgBool1(device, "supportsFamily:", METAL_FAMILY_METAL3),
+        msgBool1(device, "supportsFamily:", METAL_FAMILY_APPLE7), msg(device, "argumentBuffersSupport"))
+    val processInfo = msg(objcClass("NSProcessInfo"), "processInfo")
+    val osVersion = nsText(msg(processInfo, "operatingSystemVersionString"))
+    val major = if (metalOsAtLeast(processInfo, 15)) 15 else if (metalOsAtLeast(processInfo, 14)) 14 else 13
+    autoreleasePop(pool)
+    if (refusal != "") {
+        objcRelease(device)
+        metalError = refusal
+        return null
+    }
+    val queue = msg(device, "newCommandQueue")
+    val event = msg(device, "newEvent")
+    if (queue == 0 || event == 0) {
+        objcRelease(event)
+        objcRelease(queue)
+        objcRelease(device)
+        metalError = "Metal could not create a command queue on $name"
+        return null
+    }
+    MetalBackend(device, queue, event, name, major, osVersion, msg(device, "maxThreadgroupMemoryLength"))
+}
+
+// NSOperatingSystemVersion is three NSIntegers (24 bytes), so it goes as the address of a copy.
+private trusted fun metalOsAtLeast(processInfo: int, major: int): bool {
+    val version = nativeByteBuffer(24)
+    version.storeI64(0, major)
+    version.storeI64(8, 0)
+    version.storeI64(16, 0)
+    val ok = (msg1(processInfo, "isOperatingSystemAtLeastVersion:", nativePointerAddress(version.address)) & 255) != 0
+    version.close()
+    ok
+}
+
+// The system default device (+1), or the first of all devices: a process that has not loaded CoreGraphics may get no
+// default device.
+private fun metalDefaultDevice(): int {
+    val create = metalFunction("MTLCreateSystemDefaultDevice")
+    val device = if (create == 0) 0 else cCall0(create)
+    if (device != 0) return device
+    val copyAll = metalFunction("MTLCopyAllDevices")
+    if (copyAll == 0) return 0
+    val devices = cCall0(copyAll)
+    if (devices == 0) return 0
+    val first = if (msg(devices, "count") > 0) objcRetain(msg1(devices, "objectAtIndex:", 0)) else 0
+    objcRelease(devices)
+    first
+}

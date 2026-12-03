@@ -1,0 +1,103 @@
+// MetalBackend's choices that need no device: which devices it refuses, how it compiles kernelMsl(), whether a launch
+// fits its pipeline, and the on-disk pipeline cache (an MTLBinaryArchive per kernel source, device and OS).
+import "abla/crypto"
+import "abla/fs"
+import "../kernels/metal/registry.ab"
+
+val METAL_MAX_SET_BYTES = 4096
+
+// Why the backend cannot use a device, "" when it can: kernels reach buffers through GPU addresses written into their
+// argument structs, which needs Metal 3 (gpuAddress) and tier 2 argument buffers, and use SIMD-group reductions and
+// matrices, which need an Apple7 (M1) or later GPU.
+fun metalDeviceRefusal(name: string, metal3: bool, apple7: bool, argumentBuffersTier: int): string {
+    if (!metal3)
+        return "the Metal device $name does not support Metal 3 (GPU addresses in argument structs); abla-grad needs an Apple silicon Mac with macOS 13 or later"
+    if (argumentBuffersTier < 1) return "the Metal device $name has tier 1 argument buffers; abla-grad needs tier 2 (Apple silicon)"
+    if (!apple7) return "the Metal device $name is not an Apple7 (M1) or later GPU; abla-grad needs Apple silicon"
+    ""
+}
+
+// The MSL version kernelMsl() is compiled at: the newest the OS has up to 3.2 (bfloat tiles need 3.1, kernelFence's
+// device-scope fence 3.2), so a kernel needing a newer OS fails to compile with the compiler's reason.
+fun metalLanguageVersion(macosMajor: int): int =
+    if (macosMajor >= 15) 196610 else if (macosMajor == 14) 196609 else 196608
+
+// macOS 15 replaced fastMathEnabled with mathMode and mathFloatingPointFunctions.
+fun metalUsesMathMode(macosMajor: int): bool = macosMajor >= 15
+
+// A launch's size as the encoder takes it: `threadgroupMemory` is the length bound at threadgroup index 0 (a multiple of
+// 16; 0 when the kernel takes none) and `dynamicBytes` the count the kernel reads at buffer index 1.
+class MetalDispatch(val gridX: int, val gridY: int, val threads: int, val threadgroupMemory: int, val dynamicBytes: int,
+    val error: string = "")
+
+private fun metalDispatchRefused(error: string): MetalDispatch = MetalDispatch(0, 0, 0, 0, 0, error)
+
+fun metalDispatchCheck(kernel: string, geometry: MetalKernelGeometry, maxThreads: int, staticShared: int, deviceShared: int,
+    takesDynamic: bool, argumentBytes: int): MetalDispatch {
+    if (geometry.threads > maxThreads)
+        return metalDispatchRefused("kernel $kernel runs ${geometry.threads} threads a threadgroup, its Metal pipeline allows $maxThreads")
+    val dynamic = geometry.dynamicSharedBytes
+    if (dynamic > 0 && !takesDynamic)
+        return metalDispatchRefused("kernel $kernel gets $dynamic bytes of dynamic threadgroup memory but its Metal kernel takes none")
+    // A threadgroup argument is bound with a nonzero multiple of 16 bytes, even when the launch uses none of it.
+    val length = if (!takesDynamic) 0 else if (dynamic < 16) 16 else (dynamic + 15) / 16 * 16
+    if (staticShared + length > deviceShared)
+        return metalDispatchRefused("kernel $kernel needs $staticShared static and $length dynamic bytes of threadgroup memory, the device has $deviceShared")
+    if (argumentBytes >= METAL_MAX_SET_BYTES)
+        return metalDispatchRefused("kernel $kernel has a $argumentBytes-byte argument struct, setBytes takes under $METAL_MAX_SET_BYTES")
+    MetalDispatch(geometry.gridX, geometry.gridY, geometry.threads, length, dynamic)
+}
+
+// ---- the pipeline cache ----
+
+// The archive's identity: the MSL it was compiled from, the device and the OS build (a new OS or driver may not load
+// an older archive's binaries).
+fun metalCacheKey(msl: string, device: string, os: string): string =
+    hexEncode(sha256("metal-pipelines-v1:$device:$os:${hexEncode(sha256(msl))}"))
+
+// $XDG_CACHE_HOME/abla-grad when it is absolute, else ~/Library/Caches/abla-grad; "" when neither is known.
+fun metalCacheDirectory(xdgCacheHome: string, home: string): string {
+    if (xdgCacheHome != "" && xdgCacheHome[0] == 47) return "$xdgCacheHome/abla-grad/metal-v1"
+    if (home != "" && home[0] == 47) return "$home/Library/Caches/abla-grad/metal-v1"
+    ""
+}
+
+// One archive and its check file (the key and the archive's SHA-256). Metal writes the archive itself
+// (serializeToURL), so it goes to a temporary file that commit moves into place; the check file, written atomically
+// after it, is what makes the pair valid. Anything that does not match (a torn write, another key, a missing half) is
+// removed and the archive is rebuilt.
+class MetalArchiveCache(val directory: string, val key: string) {
+    fun archivePath(): string = "${this.directory}/${this.key}.binarchive"
+    fun checkPath(): string = "${this.directory}/${this.key}.check"
+    fun temporaryPath(unique: int): string = "${this.archivePath()}.tmp-$unique"
+
+    fun checkText(digest: string): string = "abla-grad-metal-archive-v1\n${this.key}\n$digest\n"
+
+    // Whether the archive on disk is valid; an invalid one is removed.
+    fun verify(): bool {
+        val archive = path(this.archivePath())
+        if (archive.exists() && path(this.checkPath()).readText() == this.checkText(hexEncode(sha256(archive.readText()))))
+            return true
+        this.discard()
+        false
+    }
+
+    fun discard(): void {
+        path(this.archivePath()).remove()
+        path(this.checkPath()).remove()
+        return
+    }
+
+    // Moves the archive Metal serialized to `temporary` into place and records its digest.
+    fun commit(temporary: string): bool {
+        val written = path(temporary)
+        if (!written.exists()) return false
+        val digest = hexEncode(sha256(written.readText()))
+        path(this.checkPath()).remove()
+        if (!written.moveTo(path(this.archivePath()))) {
+            written.remove()
+            return false
+        }
+        path(this.checkPath()).writeTextAtomic(this.checkText(digest), 0o600)
+    }
+}

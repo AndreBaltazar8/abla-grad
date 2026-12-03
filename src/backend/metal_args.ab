@@ -1,0 +1,109 @@
+// The argument struct of a metal kernel set entry as kernelMsl() declares it, `struct <entry>_args`, and its bytes for
+// one launch. MetalBackend passes the struct with setBytes at buffer index 0, so the host layout must be the C layout
+// Metal gives the struct: fields in source order, each aligned to its own size, the size rounded to the widest field.
+// The field types come from the MSL text, not from the launch's argument kinds: an Abla `int` parameter is a `long`
+// there even where the registry passes it as a u32.
+import "abla/text"
+import "backend.ab"
+import "../kernels/metal/registry.ab"
+
+class MetalArgsField(val name: string, val offset: int, val bytes: int, val pointer: bool)
+
+// `dynamicShared`: the kernel takes dynamic threadgroup memory (`abla_dyn` at threadgroup index 0, its byte count at
+// buffer index 1). `error` is "" for a usable layout.
+class MetalArgsLayout(val entry: string, val fields: array<MetalArgsField>, val bytes: int, val dynamicShared: bool,
+    val error: string = "")
+
+class MetalPackedArgs(val bytes: array<int>, val error: string = "")
+
+// The bytes of a scalar or pointer field type, 0 for a type no launch argument fills (vectors, tiles).
+fun metalFieldBytes(type: string): int {
+    if (type.endsWith("*")) return 8
+    if (type == "long" || type == "unsigned long" || type == "ulong") return 8
+    if (type == "int" || type == "uint" || type == "unsigned int" || type == "float") return 4
+    if (type == "short" || type == "ushort" || type == "half") return 2
+    if (type == "char" || type == "uchar" || type == "bool") return 1
+    0
+}
+
+private fun metalArgsRefused(entry: string, error: string): MetalArgsLayout = MetalArgsLayout(entry, [], 0, false, error)
+
+fun metalArgsLayout(msl: string, entry: string): MetalArgsLayout {
+    val header = "struct ${entry}_args {\n"
+    val start = msl.indexOf(header)
+    if (start < 0) return metalArgsRefused(entry, "the Metal kernels have no argument struct for $entry")
+    val bodyStart = start + header.size
+    val end = msl.indexOf("};", bodyStart)
+    if (end < 0) return metalArgsRefused(entry, "the argument struct of $entry is not closed")
+    val fields: array<MetalArgsField> = []
+    var offset = 0
+    var widest = 1
+    for (line in msl.slice(bodyStart, end).split("\n")) {
+        val text = line.trim()
+        if (text == "") continue
+        if (!text.endsWith(";")) return metalArgsRefused(entry, "the argument struct of $entry has the line \"$text\"")
+        val declaration = text.slice(0, text.size - 1).trim()
+        val space = declaration.lastIndexOf(" ")
+        if (space <= 0) return metalArgsRefused(entry, "the argument struct of $entry has the line \"$text\"")
+        var type = declaration.slice(0, space).trim()
+        var name = declaration.slice(space + 1, declaration.size)
+        if (name.startsWith("*")) {
+            type = "$type*"
+            name = name.slice(1, name.size)
+        }
+        val bytes = metalFieldBytes(type)
+        if (bytes == 0) return metalArgsRefused(entry, "$entry's argument $name has the type $type, which no launch argument fills")
+        offset = (offset + bytes - 1) / bytes * bytes
+        fields.append(MetalArgsField(name, offset, bytes, type.endsWith("*")))
+        offset += bytes
+        if (bytes > widest) widest = bytes
+    }
+    // An empty struct is one byte in C++.
+    val size = if (fields.size == 0) 1 else (offset + widest - 1) / widest * widest
+    MetalArgsLayout(entry, fields, size, metalTakesDynamicShared(msl, entry))
+}
+
+// Whether `kernel void <entry>(...)` takes the dynamic threadgroup memory's byte count.
+fun metalTakesDynamicShared(msl: string, entry: string): bool {
+    val start = msl.indexOf("kernel void $entry(")
+    if (start < 0) return false
+    val end = msl.indexOf(") {", start)
+    if (end < 0) return false
+    msl.slice(start, end).contains("abla_dyn_bytes")
+}
+
+// The struct `layout` filled with the launch's words (metalKernelWords: one a field), little-endian, padding zero. A
+// field narrower than its word takes the word's low bytes; the launch checks have already kept u32 and i32 in range.
+fun metalPackArgs(layout: MetalArgsLayout, words: array<int>): MetalPackedArgs {
+    if (layout.error != "") return MetalPackedArgs([], layout.error)
+    if (words.size != layout.fields.size)
+        return MetalPackedArgs([], "${layout.entry} takes ${layout.fields.size} argument fields, the launch gives ${words.size}")
+    val bytes: array<int> = []
+    for (i in 0 until layout.bytes) bytes.append(0)
+    for (index in 0 until words.size) {
+        val field = layout.fields[index]
+        val word = words[index]
+        for (k in 0 until field.bytes) bytes[field.offset + k] = (word >> (8 * k)) & 255
+    }
+    MetalPackedArgs(bytes)
+}
+
+// "" when the struct has the fields the launch name's arguments expand to (metalKernelWords): a pointer and its count
+// for each pointer argument, a scalar for each other one.
+fun metalArgsLayoutCheck(layout: MetalArgsLayout, spec: MetalKernelSpec): string {
+    if (layout.error != "") return layout.error
+    val pointers: array<bool> = []
+    for (kind in spec.argumentKinds) {
+        pointers.append(kind == KERNEL_ARG_POINTER)
+        if (kind == KERNEL_ARG_POINTER) pointers.append(false)
+    }
+    if (pointers.size != layout.fields.size)
+        return "${layout.entry} takes ${layout.fields.size} argument fields, launch ${spec.name} gives ${pointers.size}"
+    for (index in 0 until pointers.size) {
+        val field = layout.fields[index]
+        val count = index > 0 && pointers[index - 1]
+        if (field.pointer != pointers[index] || (count && field.bytes != 8))
+            return "the struct of ${layout.entry} does not match the arguments of launch ${spec.name} at field ${field.name}"
+    }
+    ""
+}

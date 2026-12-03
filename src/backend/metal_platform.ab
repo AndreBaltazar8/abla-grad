@@ -1,61 +1,43 @@
-// The macOS platform: the system's Metal device running the metal kernel set (src/kernels/metal), the standard
-// library's SHA-256 for cache hashes and file mappings through libSystem (src/gguf/mapping_macos.ab). Only the macOS
-// entry (macos/main.ab) imports it.
+// The macOS platform: the system's Metal device running the metal kernel set (src/kernels/metal) through MetalBackend
+// (metal.ab), the standard library's SHA-256 for cache hashes and file mappings through libSystem
+// (src/gguf/mapping_macos.ab). Only the macOS entry (macos/main.ab) imports it.
 import "backend.ab"
 import "kernel_set.ab"
+import "metal.ab"
 import "platform.ab"
-import "macos/objc.ab"
 import "../gguf/mapping.ab"
 import "../gguf/mapping_macos.ab"
 
-private val metalKernelDebug = KernelDebug()
-
-class MetalPlatform(var error: string = "", var allocationError: string = "") : Platform {
+class MetalPlatform : Platform {
     fun name(): string = "Metal"
     fun kernelSet(): string = KERNEL_SET_METAL
-    fun createBackend(ordinal: int): Backend? {
-        this.error = metalBackendMissing(ordinal)
-        null
+    fun createBackend(ordinal: int): Backend? = metalBackend(ordinal)
+    fun closeBackend(backend: Backend): bool {
+        val metal = backend as? MetalBackend
+        if (metal == null) return false
+        metal.close()
     }
-    fun closeBackend(backend: Backend): bool = false
-    fun lastError(): string = this.error
-    fun lastAllocationError(): string = this.allocationError
+    fun lastError(): string = metalLastError()
+    fun lastAllocationError(): string = metalLastAllocationError()
     fun clearAllocationError(): void {
-        this.allocationError = ""
+        metalClearAllocationError()
     }
     fun debugSkipKernel(name: string): void {
-        metalKernelDebug.skipKernels.append(name)
+        metalKernelDebug().skipKernels.append(name)
     }
     fun debugSetAlways(on: bool): void {
-        metalKernelDebug.always = on
+        metalKernelDebug().always = on
     }
     fun debugSetSkipSingle(name: string): void {
-        metalKernelDebug.skipSingle = name
+        metalKernelDebug().skipSingle = name
     }
     fun debugSetTimeKernels(on: bool): void {
-        metalKernelDebug.timeKernels = on
+        metalKernelDebug().timeKernels = on
     }
-    fun debugLaunchCounts(): Map<string, int> = kernelCountsCopy(metalKernelDebug.launchCounts)
-    fun debugKernelNanos(): Map<string, int> = kernelCountsCopy(metalKernelDebug.kernelNanos)
+    fun debugLaunchCounts(): Map<string, int> = kernelCountsCopy(metalKernelDebug().launchCounts)
+    fun debugKernelNanos(): Map<string, int> = kernelCountsCopy(metalKernelDebug().kernelNanos)
     trusted fun sha256Memory(address: int, size: int): string? = portableSha256Memory(address, size)
     fun fileMapper(): FileMapper = macosFileMapper()
-}
-
-// Why there is no backend for device `ordinal` yet: the device exists (or not), but MetalBackend is not part of
-// the build.
-private trusted fun metalBackendMissing(ordinal: int): string {
-    if (ordinal != 0) return "Metal has one device here, the system default (0), not $ordinal"
-    val loaded = objcLoad()
-    if (loaded != "") return "Metal is not available: $loaded"
-    val create = metalFunction("MTLCreateSystemDefaultDevice")
-    if (create == 0) return "Metal is not available: no MTLCreateSystemDefaultDevice"
-    val pool = autoreleasePush()
-    val device = cCall0(create)
-    val deviceName = if (device == 0) "" else nsText(msg(device, "name"))
-    objcRelease(device)
-    autoreleasePop(pool)
-    if (device == 0) return "no Metal device (MTLCreateSystemDefaultDevice returned nil)"
-    "Metal backend not built yet (device $deviceName)"
 }
 
 fun metalPlatform(): Platform = MetalPlatform()

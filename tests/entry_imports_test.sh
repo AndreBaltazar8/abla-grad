@@ -53,9 +53,10 @@ for forbidden in abla/kernel/cuda abla/sys/linux; do
 done
 grep -qxF "$root/src/app.ab" "$work/macos.files" || fail "macos/main.ab does not reach src/app.ab"
 grep -qxF "$root/src/backend/macos/objc.ab" "$work/macos.files" || fail "macos/main.ab does not reach the Objective-C bridge"
+grep -qxF "$root/src/backend/metal.ab" "$work/macos.files" || fail "macos/main.ab does not reach MetalBackend"
 
 closure src/main.ab "$work/linux"
-for forbidden in macos/main.ab src/backend/metal_platform.ab src/backend/macos/objc.ab src/gguf/mapping_macos.ab; do
+for forbidden in macos/main.ab src/backend/metal_platform.ab src/backend/metal.ab src/backend/macos/objc.ab src/gguf/mapping_macos.ab; do
     grep -qxF "$root/$forbidden" "$work/linux.files" && fail "src/main.ab reaches $forbidden"
 done
 grep -qxF "$root/src/backend/cuda.ab" "$work/linux.files" || fail "src/main.ab does not reach the CUDA backend"
