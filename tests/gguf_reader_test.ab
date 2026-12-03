@@ -7,6 +7,7 @@ import "abla/float"
 import "abla/io"
 import "abla/process"
 import "abla/unsafe/memory/raw"
+import "../src/gguf/mapping_linux.ab"
 
 private fun ByteBuffer.le(value: int, width: int): void {
     for (i in 0 until width) this.appendByteValue((value >> (8 * i)) & 255)
@@ -166,6 +167,7 @@ private fun validateFixture(filePath: string): bool {
 }
 
 fun main: int {
+    ggufUseFileMapper(linuxFileMapper())
     val filePath = processArgument(0)
     if (!layoutCheck()) {
         println("quant layout check failed")

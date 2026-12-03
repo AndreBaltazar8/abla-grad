@@ -1,7 +1,10 @@
 import "../src/cli/tokenize.ab"
 import "abla/process"
+import "../src/gguf/reader.ab"
+import "../src/gguf/mapping_linux.ab"
 
 fun main: int {
+    ggufUseFileMapper(linuxFileMapper())
     val args: array<string> = []
     for (i in 0 until processArgumentCount()) args.append(processArgument(i))
     cmdTokenize(args)

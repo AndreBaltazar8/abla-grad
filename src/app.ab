@@ -2,6 +2,7 @@
 import "abla/io"
 import "abla/process/arguments"
 import "backend/platform.ab"
+import "gguf/reader.ab"
 import "cli/compare.ab"
 import "cli/info.ab"
 import "cli/logits.ab"
@@ -19,6 +20,7 @@ import "cli/decode_bench.ab"
 // Commands: compare, info; tokenize and logits arrive with the tokenizer (ablac-90) and the model graph.
 fun appMain(platform: Platform): int {
     platformUseForCaches(platform)
+    ggufUseFileMapper(platform.fileMapper())
     val args: array<string> = []
     for (index in 1 until processArgumentCount()) args.append(processArgument(index))
     val command = if (processArgumentCount() > 0) processArgument(0) else ""

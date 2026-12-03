@@ -3,8 +3,10 @@ import "abla/io"
 import "abla/process/arguments"
 import "../src/gguf/reader.ab"
 import "../src/model/inkling_config.ab"
+import "../src/gguf/mapping_linux.ab"
 
 fun main: int {
+    ggufUseFileMapper(linuxFileMapper())
     val file = ggufOpen(processArgument(0))
     if (file == null) {
         println("inkling config test: cannot open the model: ${ggufLastError()}")

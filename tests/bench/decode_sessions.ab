@@ -11,6 +11,7 @@ import "../../src/gguf/reader.ab"
 import "../../src/model/inkling.ab"
 import "../../src/model/inkling_config.ab"
 import "../../src/model/decode_batch.ab"
+import "../../src/gguf/mapping_linux.ab"
 
 private fun seedLane(var backend: Backend, model: InklingModel, lane: int): bool {
     if (!model.reset(backend)) return false
@@ -72,6 +73,7 @@ private fun measure(var backend: Backend, var model: InklingModel, count: int, l
 }
 
 fun main: int {
+    ggufUseFileMapper(linuxFileMapper())
     if (processArgumentCount() < 3 || processArgumentCount() > 4) return 2
     val count = processArgument(1).parseInt() ?? 0
     val lanes = processArgument(2).parseInt() ?? 0

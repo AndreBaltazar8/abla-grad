@@ -16,6 +16,7 @@ import "../src/model/dspark.ab"
 import "../src/model/inkling.ab"
 import "../src/model/inkling_config.ab"
 import "kernels/support.ab"
+import "../src/gguf/mapping_linux.ab"
 
 private fun failure(text: string): int {
     eprintln(text)
@@ -59,6 +60,7 @@ private fun cost(var backend: Backend, target: InklingModel, direct: DsparkDraft
 }
 
 fun main: int {
+    ggufUseFileMapper(linuxFileMapper())
     val argc = processArgumentCount()
     if (argc != 3 && (argc != 4 || processArgument(3) != "--cost"))
         return failure("usage: dspark_step_test TARGET DRAFT PROMPT.ids [--cost]")

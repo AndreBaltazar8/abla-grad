@@ -13,6 +13,7 @@ import "../src/model/inkling_config.ab"
 import "../src/model/inkling_prefill.ab"
 import "../src/ops.ab"
 import "kernels/support.ab"
+import "../src/gguf/mapping_linux.ab"
 
 private fun fail(reason: string): int {
     eprintln("dspark resume: $reason")
@@ -45,6 +46,7 @@ private fun captureCycle(var backend: Backend, target: InklingModel, drafter: Ds
 }
 
 fun main: int {
+    ggufUseFileMapper(linuxFileMapper())
     if (processArgumentCount() != 3) return fail("usage: dspark_resume_test TARGET DRAFT PROMPT.ids")
     val ids = readIds(processArgument(2)) ?? return fail("reading the prompt IDs failed")
     if (ids.size == 0) return fail("empty prompt")

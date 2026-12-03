@@ -1,0 +1,20 @@
+// How a program maps files into memory read-only. The GGUF reader maps model files through the mapper the program
+// installs (ggufUseFileMapper in reader.ab): Linux programs install the system-call one (mapping_linux.ab), the macOS
+// entry the libSystem one (mapping_macos.ab), each entry through its Platform.
+
+val FILE_MAPPING_OPEN = "open"
+val FILE_MAPPING_STAT = "stat"
+val FILE_MAPPING_KIND = "kind"
+val FILE_MAPPING_MAP = "map"
+
+// A read-only private mapping of a whole file at `address`, or the step that failed (`failed`, one of the
+// FILE_MAPPING_* steps; address 0) with the OS error number when there is one.
+class FileMapping(val address: int, val size: int, val failed: string = "", val errno: int = 0)
+
+interface FileMapper {
+    // Maps the regular file at `path` (no NUL bytes) read-only. Anything but a regular file of at least `minimum`
+    // bytes fails at FILE_MAPPING_KIND.
+    fun map(path: string, minimum: int): FileMapping
+    // Releases exactly a range `map` returned.
+    fun unmap(address: int, size: int): void
+}

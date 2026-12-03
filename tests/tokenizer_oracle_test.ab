@@ -10,6 +10,7 @@ import "abla/fs"
 import "abla/io"
 import "abla/process"
 import "abla/text"
+import "../src/gguf/mapping_linux.ab"
 
 private fun oracleTokenizer(filePath: string): Tokenizer? {
     if (filePath.endsWith(".json")) return tokenizerFromJson(filePath)
@@ -53,6 +54,7 @@ private fun idsText(ids: array<int>): string {
 }
 
 fun main: int {
+    ggufUseFileMapper(linuxFileMapper())
     if (processArgumentCount() != 2) {
         println("usage: tokenizer_oracle_test <tokenizer.json|model.gguf> <oracle.tsv>")
         return 2

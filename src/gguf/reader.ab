@@ -1,8 +1,7 @@
 import "quant.ab"
+import "mapping.ab"
 import "../backend/platform.ab"
 import "abla/float"
-import "abla/crypto"
-import "abla/sys/linux"
 import "abla/text"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
@@ -12,6 +11,12 @@ private val ggufMaxInt = 9223372036854775807
 private val ggufMaxIndexBytes = 268435456
 private val ggufMaxEntries = 1048576
 private var ggufError = ""
+private var ggufFileMapper: FileMapper? = null
+
+// From now on, ggufOpen maps files through `mapper` (each program's entry installs its OS's; ggufOpen fails without one).
+fun ggufUseFileMapper(mapper: FileMapper): void {
+    ggufFileMapper = mapper
+}
 
 // Returns the diagnostic from the last ggufOpen on the calling application.
 fun ggufLastError(): string = ggufError
@@ -155,14 +160,8 @@ private fun ggufReadTensor(var cursor: GgufCursor, alignment: int): GgufTensorIn
 private fun ggufPadding(offset: int, alignment: int): int =
     (alignment - offset % alignment) % alignment
 
-// Release exactly the range returned by ggufOpen's successful mmap. The caller
-// either owns the live mapping or is cleaning up a parse failure before publishing it.
-private trusted fun ggufUnmap(address: int, size: int): void {
-    val ignored = linuxSyscall2(11, address, size)
-}
-
-// Only the reader can construct a mapping from a raw address and length.
-private class GgufMapping(val address: int, val size: int, var closed: bool = false)
+// Only the reader can construct a mapping from a raw address and length. `mapper` made it and releases it.
+private class GgufMapping(val mapper: FileMapper, val address: int, val size: int, var closed: bool = false)
 
 // Owns a read-only mapping. The underlying file must remain unchanged until
 // close. Keep the file alive through every upload from tensorAddress.
@@ -176,7 +175,7 @@ resource class GgufFile(
     // Releases the mapping. Calling close again is harmless.
     fun close(): void {
         if (this.ggufMapping.closed) return
-        ggufUnmap(this.ggufMapping.address, this.ggufMapping.size)
+        this.ggufMapping.mapper.unmap(this.ggufMapping.address, this.ggufMapping.size)
         this.ggufMapping.closed = true
     }
 
@@ -189,21 +188,10 @@ resource class GgufFile(
     // Returns the metadata keys in file order.
     // The embedded tokenizer is part of the header. Hash it without reading
     // tensor payloads or depending on timestamps, file names, or inode IDs.
-    trusted fun headerSha256(): string? {
+    fun headerSha256(): string? {
         if (this.ggufMapping.closed) return null
-        val accelerated = cacheSha256Memory(this.ggufMapping.address, this.ggufDataStart)
-        if (accelerated != null) return accelerated
-        val digest = sha256Stream()
-        var offset = 0
-        while (offset < this.ggufDataStart) {
-            val remaining = this.ggufDataStart - offset
-            val size = if (remaining < 1048576) remaining else 1048576
-            val chunk = nativeByteBuffer(size + 1)
-            ablaUnsafeCopyMemory(nativePointerAddress(chunk.address), this.ggufMapping.address + offset, size)
-            digest.update(chunk.adoptString(size))
-            offset += size
-        }
-        digest.finish()
+        cacheSha256Memory(this.ggufMapping.address, this.ggufDataStart) ??
+            portableSha256Memory(this.ggufMapping.address, this.ggufDataStart)
     }
 
     fun metadataKeys(): array<string> {
@@ -328,7 +316,7 @@ private fun ggufFail(message: string): GgufFile? {
     null
 }
 
-private fun ggufParse(address: int, size: int): GgufFile? {
+private fun ggufParse(mapper: FileMapper, address: int, size: int): GgufFile? {
     val cursor = GgufCursor(address, if (size < ggufMaxIndexBytes) size else ggufMaxIndexBytes)
     if (cursor.bits(4) != 1179993927) return ggufFail("bad GGUF magic")
     val version = cursor.bits(4)
@@ -388,38 +376,25 @@ private fun ggufParse(address: int, size: int): GgufFile? {
         if (pad > ggufMaxInt - end) return ggufFail("GGUF data padding overflows")
         next = end + pad
     }
-    GgufFile(GgufMapping(address, size), version, dataStart, fields, keys, tensors, names)
+    GgufFile(GgufMapping(mapper, address, size), version, dataStart, fields, keys, tensors, names)
 }
 
-// Opens a regular x86-64 Linux GGUF using a read-only private mapping.
-// Supports little-endian v2/v3 and the formats in quant.ab.
-trusted fun ggufOpen(path: string): GgufFile? {
+// Opens a regular little-endian GGUF (v2/v3, the formats in quant.ab) through a read-only private mapping made by the
+// installed FileMapper.
+fun ggufOpen(path: string): GgufFile? {
     ggufError = ""
     for (i in 0 until path.size) {
         if (path[i] == 0) return ggufFail("GGUF path contains NUL")
     }
-    // openat(AT_FDCWD, path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
-    val fd = linuxSyscall4(257, -100, nativeCStringAddress(path), 526336, 0)
-    if (fd < 0) return ggufFail("could not open GGUF '$path' (errno ${-fd})")
-    val status = nativeByteBuffer(144)
-    val measured = linuxSyscall2(5, fd, nativePointerAddress(status.address))
-    if (measured < 0) {
-        status.close()
-        linuxSyscall1(3, fd)
-        return ggufFail("could not stat GGUF (errno ${-measured})")
-    }
-    val mode = status.load(24) + status.load(25) * 256
-    val size = status.loadI64(48)
-    status.close()
-    if ((mode & 61440) != 32768 || size < 24) {
-        linuxSyscall1(3, fd)
-        return ggufFail("GGUF must be a readable regular file with a complete header")
-    }
-    // mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0)
-    val address = linuxSyscall6(9, 0, size, 1, 2, fd, 0)
-    linuxSyscall1(3, fd)
-    if (address < 0) return ggufFail("could not mmap GGUF '$path' ($size bytes, errno ${-address})")
-    val model = ggufParse(address, size)
-    if (model == null) ggufUnmap(address, size)
+    val mapper = ggufFileMapper
+    if (mapper == null) return ggufFail("no file mapper installed to open GGUF '$path' (ggufUseFileMapper)")
+    val mapping = mapper.map(path, 24)
+    if (mapping.failed == FILE_MAPPING_OPEN) return ggufFail("could not open GGUF '$path' (errno ${mapping.errno})")
+    if (mapping.failed == FILE_MAPPING_STAT) return ggufFail("could not stat GGUF (errno ${mapping.errno})")
+    if (mapping.failed == FILE_MAPPING_KIND) return ggufFail("GGUF must be a readable regular file with a complete header")
+    if (mapping.failed != "")
+        return ggufFail("could not mmap GGUF '$path' (${mapping.size} bytes, errno ${mapping.errno})")
+    val model = ggufParse(mapper, mapping.address, mapping.size)
+    if (model == null) mapper.unmap(mapping.address, mapping.size)
     model
 }

@@ -1,15 +1,24 @@
 // The platform layer without a device: cache hashes go through the installed platform and fall back to the standard
-// library, the Linux platform's AF_ALG hash gives the standard library's digests, and its debug switches persist.
+// library, the Linux platform's AF_ALG hash and the macOS platform's standard-library hash (portableSha256Memory) give
+// the same digests for the same memory and GGUF headers, the GGUF reader maps files only through an installed mapper,
+// and the debug switches persist. Usage: platform_test <scratch.gguf>
+import "abla/bytes"
 import "abla/crypto"
+import "abla/fs"
 import "abla/io"
+import "abla/process"
 import "abla/text"
 import "abla/unsafe/memory"
 import "../src/backend/backend.ab"
 import "../src/backend/kernel_set.ab"
 import "../src/backend/platform.ab"
 import "../src/backend/cuda_platform.ab"
+import "../src/gguf/mapping.ab"
+import "../src/gguf/mapping_linux.ab"
+import "../src/gguf/reader.ab"
 
-class FakePlatform(var hashes: int = 0, var answer: string? = null) : Platform {
+// `portable` answers like the macOS platform (MetalPlatform.sha256Memory is portableSha256Memory).
+class FakePlatform(var hashes: int = 0, var answer: string? = null, val portable: bool = false) : Platform {
     fun name(): string = "fake"
     fun kernelSet(): string = "cuda"
     fun createBackend(ordinal: int): Backend? = null
@@ -28,10 +37,12 @@ class FakePlatform(var hashes: int = 0, var answer: string? = null) : Platform {
     }
     fun debugLaunchCounts(): Map<string, int> = Map()
     fun debugKernelNanos(): Map<string, int> = Map()
-    fun sha256Memory(address: int, size: int): string? {
+    trusted fun sha256Memory(address: int, size: int): string? {
         this.hashes += 1
+        if (this.portable) return portableSha256Memory(address, size)
         this.answer
     }
+    fun fileMapper(): FileMapper = linuxFileMapper()
 }
 
 fun fail(message: string): int {
@@ -48,25 +59,106 @@ fun repeated(piece: string, count: int): string {
 trusted fun linuxDigest(platform: Platform, bytes: string): string? =
     platform.sha256Memory(nativeStringDataAddress(bytes), bytes.size)
 
+trusted fun portableDigest(bytes: string): string = portableSha256Memory(nativeStringDataAddress(bytes), bytes.size)
+
+fun ByteBuffer.le(value: int, width: int): void {
+    for (i in 0 until width) this.appendByteValue((value >> (8 * i)) & 255)
+}
+
+// A GGUF v3 with no tensors and one string field of `size` bytes: its header (what headerSha256 hashes) is the file.
+fun headerOnlyGguf(size: int): string {
+    val key = "tokenizer.ggml.model"
+    val b = bytes("GGUF")
+    b.le(3, 4)
+    b.le(0, 8)
+    b.le(1, 8)
+    b.le(key.size, 8)
+    b.appendText(key)
+    b.le(8, 4)
+    b.le(size, 8)
+    b.appendText(repeated("x", size))
+    b.toText()
+}
+
+// The header digest of the GGUF at `path` with `platform` installed for cache hashes.
+fun headerDigest(path: string, platform: Platform): string? {
+    platformUseForCaches(platform)
+    val file = ggufOpen(path)
+    if (file == null) return null
+    val digest = file.headerSha256()
+    file.close()
+    digest
+}
+
+// The Linux mapper's answers for a missing file, a directory, a short file and a GGUF, and ggufOpen without a mapper.
+fun mappingChecks(scratch: string): string {
+    if (ggufOpen(scratch) != null || !ggufLastError().contains("no file mapper installed")) return "ggufOpen without a mapper did not fail"
+    ggufUseFileMapper(linuxFileMapper())
+    val mapper = linuxFileMapper()
+    val missing = mapper.map("$scratch.missing", 24)
+    if (missing.failed != FILE_MAPPING_OPEN || missing.errno != 2 || missing.address != 0) return "a missing file mapped (${missing.failed}, errno ${missing.errno})"
+    val directory = mapper.map("/", 24)
+    if (directory.failed != FILE_MAPPING_KIND) return "a directory mapped (${directory.failed})"
+    if (!path(scratch).writeText("GGUF short")) return "could not write $scratch"
+    val short = mapper.map(scratch, 24)
+    if (short.failed != FILE_MAPPING_KIND || short.size != 10) return "a 10-byte file passed a 24-byte minimum (${short.failed})"
+    if (ggufOpen(scratch) != null || ggufLastError() != "GGUF must be a readable regular file with a complete header")
+        return "ggufOpen of a short file says: ${ggufLastError()}"
+    if (ggufOpen("$scratch.missing") != null || ggufLastError() != "could not open GGUF '$scratch.missing' (errno 2)")
+        return "ggufOpen of a missing file says: ${ggufLastError()}"
+    val whole = mapper.map(scratch, 4)
+    if (whole.failed != "" || whole.address == 0 || whole.size != 10) return "a 10-byte file did not map (${whole.failed})"
+    mapper.unmap(whole.address, whole.size)
+    ""
+}
+
 fun main: int {
-    // 3 MiB plus a tail crosses the AF_ALG path's 1 MiB send chunks.
-    val inputs = ["", "abc", repeated("abla-grad cache key ", 52429 * 3) + "tail"]
+    val scratch = processArgument(0)
+    if (scratch == "") return fail("usage: platform_test <scratch.gguf>")
+    val mapping = mappingChecks(scratch)
+    if (mapping != "") return fail(mapping)
+    // 3 MiB plus a tail crosses the AF_ALG path's and portableSha256Memory's 1 MiB chunks.
+    val inputs = ["", "abc", repeated("abla-grad cache key ", 52429 * 3) + "tail", repeated("y", 1048576)]
     for (input in inputs) {
         if (cacheSha256(input) != sha256(input)) return fail("cacheSha256 without a platform differs from sha256 (${input.size} bytes)")
+        if (portableDigest(input) != sha256(input)) return fail("portableSha256Memory differs from sha256 (${input.size} bytes)")
     }
     val linux = cudaPlatform()
     if (linux.name() != "CUDA") return fail("the Linux platform is named ${linux.name()}")
     if (linux.kernelSet() != kernelSetFromEnvironment().name)
         return fail("the Linux platform runs the kernel set ${linux.kernelSet()}, not ABLA_GRAD_KERNELS's")
+    var compared = 0
     for (input in inputs) {
         val digest = linuxDigest(linux, input)
         // A kernel without AF_ALG hashing answers null, and the callers fall back to the standard library.
         if (digest != null && digest != sha256(input)) return fail("AF_ALG digest of ${input.size} bytes differs from sha256")
+        if (digest != null && digest != portableDigest(input)) return fail("AF_ALG and macOS-path digests of ${input.size} bytes differ")
+        if (digest != null) compared += 1
     }
     platformUseForCaches(linux)
     for (input in inputs) {
         if (cacheSha256(input) != sha256(input)) return fail("cacheSha256 through the Linux platform differs (${input.size} bytes)")
     }
+    val macos = FakePlatform(0, null, true)
+    platformUseForCaches(macos)
+    for (input in inputs) {
+        if (cacheSha256(input) != sha256(input)) return fail("cacheSha256 through the macOS path differs (${input.size} bytes)")
+    }
+    if (macos.hashes != inputs.size) return fail("the macOS path hashed ${macos.hashes} of ${inputs.size} inputs")
+
+    // GGUF header keys (the tokenizer cache's), one under and one over the 1 MiB chunk size.
+    for (size in [1000, 2621440]) {
+        val gguf = headerOnlyGguf(size)
+        if (!path(scratch).writeText(gguf)) return fail("could not write $scratch")
+        val throughLinux = headerDigest(scratch, linux)
+        val throughMacos = headerDigest(scratch, FakePlatform(0, null, true))
+        val withoutPlatform = headerDigest(scratch, FakePlatform())
+        if (throughLinux == null || throughMacos == null || withoutPlatform == null) return fail("GGUF fixture: ${ggufLastError()}")
+        if (throughLinux != sha256(gguf) || throughMacos != throughLinux || withoutPlatform != throughLinux)
+            return fail("GGUF header digests of a ${gguf.size}-byte header differ between the Linux and macOS paths")
+        if (linuxDigest(linux, gguf) != null) compared += 1
+    }
+    println("platform test: $compared AF_ALG digests equal the macOS path's")
 
     val fake = FakePlatform()
     platformUseForCaches(fake)

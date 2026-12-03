@@ -11,8 +11,10 @@ import "abla/integer"
 import "abla/io"
 import "abla/process/arguments"
 import "abla/text"
+import "../src/gguf/mapping_linux.ab"
 
 fun main: int {
+    ggufUseFileMapper(linuxFileMapper())
     if (processArgumentCount() < 2 || processArgumentCount() > 3) {
         eprintln("usage: generate_gpu_test MODEL ORACLE_DIR [TOKENIZER_JSON]")
         return 2

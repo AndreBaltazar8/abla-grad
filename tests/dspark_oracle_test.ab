@@ -14,6 +14,7 @@ import "../src/model/dump.ab"
 import "../src/model/inkling.ab"
 import "../src/model/inkling_config.ab"
 import "kernels/device_test_support.ab"
+import "../src/gguf/mapping_linux.ab"
 
 private fun readIds(path: string): array<int>? {
     val text = Path(path).readTextResult()
@@ -46,6 +47,7 @@ private fun hostProposals(var backend: Backend, target: InklingModel, file: Gguf
 }
 
 trusted fun main: int {
+    ggufUseFileMapper(linuxFileMapper())
     val argc = processArgumentCount()
     if (argc != 4 && argc != 6 && argc != 7)
         return fail("usage: dspark_oracle_test TARGET DRAFT PROMPT.ids ANCHOR [FIRST SECOND [TAPS.f32]]")

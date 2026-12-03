@@ -14,6 +14,7 @@ import "../src/model/dspark.ab"
 import "../src/model/inkling.ab"
 import "../src/model/inkling_config.ab"
 import "kernels/support.ab"
+import "../src/gguf/mapping_linux.ab"
 
 private fun fail(reason: string): int {
     eprintln("DSpark v2: $reason")
@@ -69,6 +70,7 @@ private fun check(var backend: Backend, target: InklingModel, direct: DsparkDraf
 }
 
 fun main: int {
+    ggufUseFileMapper(linuxFileMapper())
     if (processArgumentCount() != 3) return fail("usage: dspark_step_v2_test TARGET DRAFT PROMPT.ids")
     val ids = readIds(processArgument(2)) ?? return fail("reading prompt IDs failed")
     if (ids.size == 0) return fail("empty prompt")

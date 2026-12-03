@@ -1,0 +1,195 @@
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
+// distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Adapted from abla-forge's native/macos/objc.ab (André Baltazar, MPL-2.0), trimmed to what a compute backend needs: no
+// AppKit, QuartzCore or CoreGraphics, no blocks and no classes made at run time.
+//
+// The Objective-C runtime, Foundation and Metal, reached with no compiled glue. The three images are dlopen'ed by
+// absolute path on first use (objcLoad; since macOS 11 they live in the dyld shared cache, not on disk, and dlopen
+// still finds them), their C functions found with dlsym and called through the compiler's exact-signature indirect
+// calls (`ablaUnsafeCallExact_<result>_<arguments>`). objc_msgSend is one such address, called with each message's
+// own argument shape and never through a variadic prototype: Apple arm64 passes variadic arguments on the stack,
+// where a method does not look for them.
+//
+// arm64 (AAPCS64 with Apple's changes): integers and pointers go in x registers; BOOL and other narrow integers are
+// passed widened (0 or 1 for BOOL), and a BOOL result is only defined in its low 8 bits (msgBool). A struct of up to
+// 16 bytes that is not a homogeneous float aggregate goes in up to two x registers (NSRange: two ints); a larger one,
+// such as MTLSize and MTLOrigin (three NSUInteger, 24 bytes), is copied by the caller and passed as the copy's address,
+// and the callee may change the copy, so every call gets fresh ones (msgSizes2, msg2Size). Struct results of more
+// than 16 bytes come back through x8, which these calls cannot express: read scalar properties instead (a pipeline's
+// maxTotalThreadsPerThreadgroup, not maxThreadsPerThreadgroup). Doubles come back in d0 (msgF).
+//
+// Objects and selectors are plain ints (their addresses); 0 is nil.
+
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+trusted noescape extern:"c" fun dlopen(path: cstring, mode: i32): i64*
+trusted noescape extern:"c" fun dlsym(handle: i64*, symbol: cstring): i64*
+
+trusted noescape extern:"intrinsic" fun ablaUnsafeCallExact_I64(address: int): int
+trusted noescape extern:"intrinsic" fun ablaUnsafeCallExact_I64_I64(address: int, a: int): int
+trusted noescape extern:"intrinsic" fun ablaUnsafeCallExact_Void_I64(address: int, a: int): void
+trusted noescape extern:"intrinsic" fun ablaUnsafeCallExact_I64_I64_I64(address: int, a: int, b: int): int
+trusted noescape extern:"intrinsic" fun ablaUnsafeCallExact_I64_I64_I64_I64(address: int, a: int, b: int, c: int): int
+trusted noescape extern:"intrinsic" fun ablaUnsafeCallExact_I64_I64_I64_I64_I64(address: int, a: int, b: int, c: int, d: int): int
+trusted noescape extern:"intrinsic" fun ablaUnsafeCallExact_I64_I64_I64_I64_I64_I64(address: int, a: int, b: int, c: int, d: int, e: int): int
+trusted noescape extern:"intrinsic" fun ablaUnsafeCallExact_I64_I64_I64_I64_I64_I64_I64(address: int, a: int, b: int, c: int, d: int, e: int, f: int): int
+trusted noescape extern:"intrinsic" fun ablaUnsafeCallExact_I64_I64_I64_I64_I64_I64_I64_I64(address: int, a: int, b: int, c: int, d: int, e: int, f: int, g: int): int
+trusted noescape extern:"intrinsic" fun ablaUnsafeCallExact_I64_I64_I64_I64_I64_I64_I64_I64_I64(address: int, a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int): int
+trusted noescape extern:"intrinsic" fun ablaUnsafeCallExact_F64_I64_I64(address: int, a: int, b: int): f64
+
+val RTLD_NOW = 2
+val OBJC_LIBRARY_PATH = "/usr/lib/libobjc.A.dylib"
+val FOUNDATION_LIBRARY_PATH = "/System/Library/Frameworks/Foundation.framework/Foundation"
+val METAL_LIBRARY_PATH = "/System/Library/Frameworks/Metal.framework/Metal"
+
+// The loaded images and the runtime's entry points; `state` 0 = not tried yet, 1 = loaded, -1 = failed (`error`).
+private class ObjcImages(
+    var state: int = 0, var error: string = "",
+    var libObjc: int = 0, var libFoundation: int = 0, var libMetal: int = 0,
+    var msgSend: int = 0, var getClass: int = 0, var selRegisterName: int = 0, var poolPush: int = 0, var poolPop: int = 0
+)
+
+private val objcImages = ObjcImages()
+private val objcSelectors: Map<string, int> = Map()
+
+private trusted fun objcLibrary(path: string): int = nativePointerAddress(dlopen(path, i32(RTLD_NOW)))
+
+/** A C function's address in `library` (a dlopen handle), 0 if absent. */
+trusted fun cFunction(library: int, name: string): int =
+    nativePointerAddress(dlsym(nativePointerFromAddress(library), name))
+
+/** Loads libobjc, Foundation and Metal once: "" when they are usable, else why not (the same answer every time). */
+fun objcLoad(): string {
+    val images = objcImages
+    if (images.state == 1) return ""
+    if (images.state == -1) return images.error
+    images.state = -1
+    images.libObjc = objcLibrary(OBJC_LIBRARY_PATH)
+    if (images.libObjc == 0) return objcLoadFailed("could not load $OBJC_LIBRARY_PATH")
+    images.libFoundation = objcLibrary(FOUNDATION_LIBRARY_PATH)
+    if (images.libFoundation == 0) return objcLoadFailed("could not load $FOUNDATION_LIBRARY_PATH")
+    images.libMetal = objcLibrary(METAL_LIBRARY_PATH)
+    if (images.libMetal == 0) return objcLoadFailed("could not load $METAL_LIBRARY_PATH")
+    images.msgSend = cFunction(images.libObjc, "objc_msgSend")
+    images.getClass = cFunction(images.libObjc, "objc_getClass")
+    images.selRegisterName = cFunction(images.libObjc, "sel_registerName")
+    images.poolPush = cFunction(images.libObjc, "objc_autoreleasePoolPush")
+    images.poolPop = cFunction(images.libObjc, "objc_autoreleasePoolPop")
+    if (images.msgSend == 0 || images.getClass == 0 || images.selRegisterName == 0 || images.poolPush == 0 ||
+        images.poolPop == 0) return objcLoadFailed("$OBJC_LIBRARY_PATH lacks the Objective-C runtime functions")
+    images.state = 1
+    ""
+}
+
+private fun objcLoadFailed(message: string): string {
+    objcImages.error = message
+    message
+}
+
+/** A C function of Metal.framework (MTLCreateSystemDefaultDevice, MTLCopyAllDevices), 0 if absent. Needs objcLoad. */
+fun metalFunction(name: string): int = if (objcLoad() != "") 0 else cFunction(objcImages.libMetal, name)
+
+/** The selector named `name` (registered once, then cached). Needs objcLoad. */
+trusted fun sel(name: string): int {
+    val known = objcSelectors.get(name)
+    if (known != null) return known
+    val selector = ablaUnsafeCallExact_I64_I64(objcImages.selRegisterName, nativeCStringAddress(name))
+    objcSelectors.set(name, selector)
+    selector
+}
+
+/** The class named `name` (0 if no loaded image defines it). Needs objcLoad. */
+trusted fun objcClass(name: string): int = ablaUnsafeCallExact_I64_I64(objcImages.getClass, nativeCStringAddress(name))
+
+/** Calls a C function taking no arguments and returning an object or integer (MTLCreateSystemDefaultDevice). */
+trusted fun cCall0(function: int): int = ablaUnsafeCallExact_I64(function)
+
+// ── messages, by argument shape (all-integer results also serve void ones) ──
+
+trusted fun msg(target: int, selector: string): int =
+    ablaUnsafeCallExact_I64_I64_I64(objcImages.msgSend, target, sel(selector))
+trusted fun msg1(target: int, selector: string, a: int): int =
+    ablaUnsafeCallExact_I64_I64_I64_I64(objcImages.msgSend, target, sel(selector), a)
+trusted fun msg2(target: int, selector: string, a: int, b: int): int =
+    ablaUnsafeCallExact_I64_I64_I64_I64_I64(objcImages.msgSend, target, sel(selector), a, b)
+trusted fun msg3(target: int, selector: string, a: int, b: int, c: int): int =
+    ablaUnsafeCallExact_I64_I64_I64_I64_I64_I64(objcImages.msgSend, target, sel(selector), a, b, c)
+trusted fun msg4(target: int, selector: string, a: int, b: int, c: int, d: int): int =
+    ablaUnsafeCallExact_I64_I64_I64_I64_I64_I64_I64(objcImages.msgSend, target, sel(selector), a, b, c, d)
+trusted fun msg5(target: int, selector: string, a: int, b: int, c: int, d: int, e: int): int =
+    ablaUnsafeCallExact_I64_I64_I64_I64_I64_I64_I64_I64(objcImages.msgSend, target, sel(selector), a, b, c, d, e)
+trusted fun msg6(target: int, selector: string, a: int, b: int, c: int, d: int, e: int, f: int): int =
+    ablaUnsafeCallExact_I64_I64_I64_I64_I64_I64_I64_I64_I64(objcImages.msgSend, target, sel(selector), a, b, c, d, e, f)
+/** A message returning a double (GPUStartTime, GPUEndTime). */
+trusted fun msgF(target: int, selector: string): f64 =
+    ablaUnsafeCallExact_F64_I64_I64(objcImages.msgSend, target, sel(selector))
+/** A message returning BOOL: only the low 8 bits of w0 are defined. */
+fun msgBool(target: int, selector: string): bool = (msg(target, selector) & 255) != 0
+fun msgBool1(target: int, selector: string, a: int): bool = (msg1(target, selector, a) & 255) != 0
+
+/** A message taking two MTLSize arguments (dispatchThreadgroups:threadsPerThreadgroup:), each passed as the address
+ *  of a fresh 24-byte copy. */
+trusted fun msgSizes2(target: int, selector: string, ax: int, ay: int, az: int, bx: int, by: int, bz: int): void {
+    val copies = nativeByteBuffer(48)
+    copies.storeI64(0, ax)
+    copies.storeI64(8, ay)
+    copies.storeI64(16, az)
+    copies.storeI64(24, bx)
+    copies.storeI64(32, by)
+    copies.storeI64(40, bz)
+    val at = nativePointerAddress(copies.address)
+    msg2(target, selector, at, at + 24)
+    copies.close()
+    return
+}
+
+/** A message taking two integers then one MTLSize by address
+ *  (dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:). */
+trusted fun msg2Size(target: int, selector: string, a: int, b: int, x: int, y: int, z: int): void {
+    val copy = nativeByteBuffer(24)
+    copy.storeI64(0, x)
+    copy.storeI64(8, y)
+    copy.storeI64(16, z)
+    msg3(target, selector, a, b, nativePointerAddress(copy.address))
+    copy.close()
+    return
+}
+
+/** `[[name alloc] init]` (+1: release it). */
+fun objcNew(name: string): int = msg(msg(objcClass(name), "alloc"), "init")
+
+fun objcRelease(target: int): void {
+    if (target != 0) msg(target, "release")
+    return
+}
+
+fun objcRetain(target: int): int = if (target == 0) 0 else msg(target, "retain")
+
+/** Opens an autorelease pool: objects returned autoreleased (command buffers, encoders, errors, most strings) live
+ *  until the matching autoreleasePop. Each unit of work (a decode step, a compile) runs inside one, or they leak. */
+trusted fun autoreleasePush(): int = ablaUnsafeCallExact_I64(objcImages.poolPush)
+
+trusted fun autoreleasePop(pool: int): void {
+    ablaUnsafeCallExact_Void_I64(objcImages.poolPop, pool)
+    return
+}
+
+/** An NSString holding `text` (+1: release it when done). */
+trusted fun nsString(text: string): int {
+    val string = msg(objcClass("NSString"), "alloc")
+    // NSUTF8StringEncoding = 4
+    msg3(string, "initWithBytes:length:encoding:", nativeStringDataAddress(text), text.size, 4)
+}
+
+/** An NSString's UTF-8 text, copied ("" for nil). */
+trusted fun nsText(value: int): string {
+    if (value == 0) return ""
+    val bytes = msg(value, "UTF8String")
+    if (bytes == 0) return ""
+    nativeCString(nativePointerFromAddress(bytes))
+}
+
+/** An NSError's localizedDescription ("" for nil). */
+fun nsErrorText(error: int): string = if (error == 0) "" else nsText(msg(error, "localizedDescription"))

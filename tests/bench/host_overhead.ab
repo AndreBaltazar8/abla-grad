@@ -8,6 +8,7 @@ import "../../src/backend/backend.ab"
 import "../../src/gguf/reader.ab"
 import "../../src/model/inkling.ab"
 import "../../src/model/inkling_config.ab"
+import "../../src/gguf/mapping_linux.ab"
 
 class NullBackend(var launches: int, var next: int) : Backend {
     fun name(): string = "null"
@@ -37,6 +38,7 @@ class NullBackend(var launches: int, var next: int) : Backend {
 }
 
 fun main: int {
+    ggufUseFileMapper(linuxFileMapper())
     val file = ggufOpen(processArgument(0)) ?? return 1
     val config = inklingConfigFrom(file) ?? return 1
     val tokens = if (processArgumentCount() > 1) (processArgument(1).parseInt() ?? 20) else 20

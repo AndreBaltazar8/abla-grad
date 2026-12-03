@@ -9,7 +9,8 @@ test: test-host
 test-host:
 	mkdir -p $(BUILD)
 	$(COMPILER) build tests/backend_interface_test.ab -o $(BUILD)/backend_interface_test --fast --no-cache && $(BUILD)/backend_interface_test
-	$(COMPILER) build tests/platform_test.ab -o $(BUILD)/platform_test --fast --no-cache && $(BUILD)/platform_test
+	$(COMPILER) build tests/platform_test.ab -o $(BUILD)/platform_test --fast --no-cache && $(BUILD)/platform_test $(BUILD)/platform-fixture.gguf
+	tests/entry_imports_test.sh
 	$(COMPILER) build tests/kernel_set_test.ab -o $(BUILD)/kernel_set_test --fast --no-cache && $(BUILD)/kernel_set_test
 	$(COMPILER) build tests/ops_test.ab -o $(BUILD)/ops_test --fast --no-cache && $(BUILD)/ops_test
 	$(COMPILER) build tests/compare_test.ab -o $(BUILD)/compare_test --fast --no-cache && $(BUILD)/compare_test

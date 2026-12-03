@@ -7,6 +7,7 @@ import "abla/process/arguments"
 import "abla/sys/linux"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
+import "../src/gguf/mapping_linux.ab"
 
 private trusted fun firstInexactWord(address: int, bytes: int): int {
     for (i in 0 until bytes / 4) {
@@ -120,6 +121,7 @@ private trusted fun convert(source: string, destination: string): bool {
 }
 
 fun main: int {
+    ggufUseFileMapper(linuxFileMapper())
     if (processArgumentCount() != 2) {
         eprintln("usage: pack-inkling INPUT.gguf NEW-OUTPUT.gguf")
         return 2

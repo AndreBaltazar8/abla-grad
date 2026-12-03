@@ -1,4 +1,9 @@
 import "../src/cli/info.ab"
 import "abla/process"
+import "../src/gguf/reader.ab"
+import "../src/gguf/mapping_linux.ab"
 
-fun main: int = cmdInfo([processArgument(0)])
+fun main: int {
+    ggufUseFileMapper(linuxFileMapper())
+    cmdInfo([processArgument(0)])
+}

@@ -1,9 +1,11 @@
-// The Linux platform: CUDA devices (cuda.ab) running the kernel set ABLA_GRAD_KERNELS selects, and the kernel's AF_ALG
-// socket for cache hashes (cache_hash.ab).
+// The Linux platform: CUDA devices (cuda.ab) running the kernel set ABLA_GRAD_KERNELS selects, the kernel's AF_ALG
+// socket for cache hashes (cache_hash.ab) and file mappings by system call (mapping_linux.ab).
 import "backend.ab"
 import "cuda.ab"
 import "platform.ab"
 import "../cache_hash.ab"
+import "../gguf/mapping.ab"
+import "../gguf/mapping_linux.ab"
 
 class CudaPlatform : Platform {
     fun name(): string = "CUDA"
@@ -35,6 +37,7 @@ class CudaPlatform : Platform {
     fun debugLaunchCounts(): Map<string, int> = kernelCountsCopy(cudaKernelDebug().launchCounts)
     fun debugKernelNanos(): Map<string, int> = kernelCountsCopy(cudaKernelDebug().kernelNanos)
     fun sha256Memory(address: int, size: int): string? = kernelSha256Memory(address, size)
+    fun fileMapper(): FileMapper = linuxFileMapper()
 }
 
 fun cudaPlatform(): Platform = CudaPlatform()

@@ -2,8 +2,10 @@
 // bench commands, and the OS services that differ between targets. Each target's entry passes its platform to appMain
 // (src/app.ab); nothing above src/backend/ names a concrete backend.
 import "backend.ab"
+import "../gguf/mapping.ab"
 import "abla/crypto"
 import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
 
 // Debug switches the bench commands set through their Platform and the backend reads at every launch.
 class KernelDebug(
@@ -53,6 +55,8 @@ interface Platform {
     // SHA-256 of `size` bytes at `address` through an OS service faster than the standard library, or null to use the
     // standard library (same digest). The caller keeps the memory alive until it returns.
     fun sha256Memory(address: int, size: int): string?
+    // How this OS maps model files into memory (appMain installs it for the GGUF reader).
+    fun fileMapper(): FileMapper
 }
 
 fun kernelCountsCopy(counts: Map<string, int>): Map<string, int> {
@@ -73,6 +77,22 @@ fun cacheSha256Memory(address: int, size: int): string? {
     val platform = cachePlatform
     if (platform == null) return null
     platform.sha256Memory(address, size)
+}
+
+// SHA-256 of `size` bytes at `address` with the standard library, read in 1 MiB copies: the digest every
+// Platform.sha256Memory must match, and the macOS platform's own.
+trusted fun portableSha256Memory(address: int, size: int): string {
+    val digest = sha256Stream()
+    var offset = 0
+    while (offset < size) {
+        val remaining = size - offset
+        val count = if (remaining < 1048576) remaining else 1048576
+        val chunk = nativeByteBuffer(count + 1)
+        ablaUnsafeCopyMemory(nativePointerAddress(chunk.address), address + offset, count)
+        digest.update(chunk.adoptString(count))
+        offset += count
+    }
+    digest.finish()
 }
 
 trusted fun cacheSha256(bytes: string): string =

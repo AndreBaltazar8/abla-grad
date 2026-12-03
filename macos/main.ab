@@ -1,0 +1,7 @@
+// The macOS entry: the program (src/app.ab) on the Metal platform. Built from Linux with
+// `ablac build macos/main.ab --target arm64-macos` (services.yaml: macos-build); it must never import the CUDA
+// backend (src/backend/cuda.ab, abla/kernel/cuda) or Linux-only services (abla/sys/linux, src/cache_hash.ab).
+import "../src/app.ab"
+import "../src/backend/metal_platform.ab"
+
+fun main: int = appMain(metalPlatform())

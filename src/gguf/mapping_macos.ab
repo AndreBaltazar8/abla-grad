@@ -1,0 +1,57 @@
+// Read-only file mappings through libSystem (open, fstat, mmap), the macOS entry's mapper. Only the macOS build
+// imports this file: Linux programs have no libSystem to link.
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "mapping.ab"
+
+// open is variadic in C; its third (mode) argument is read only with O_CREAT, so the two fixed ones are all it gets.
+private trusted noescape extern:"c" fun open(path: cstring, flags: i32): i32
+private trusted noescape extern:"c" fun close(descriptor: i32): i32
+private trusted noescape extern:"c" fun fstat(descriptor: i32, status: i64*): i32
+private trusted noescape extern:"c" fun mmap(address: i64*, length: int, protection: i32, flags: i32, descriptor: i32, offset: int): i64*
+private trusted noescape extern:"c" fun munmap(address: i64*, length: int): i32
+private trusted noescape extern:"c" fun __error(): i64*
+
+private val DARWIN_O_NONBLOCK = 4
+private val DARWIN_O_CLOEXEC = 16777216
+
+private trusted fun darwinErrno(): int = ablaUnsafeLoadU32(__error())
+
+private trusted fun darwinMapFile(path: string, minimum: int): FileMapping {
+    val fd = int(open(path, i32(DARWIN_O_NONBLOCK | DARWIN_O_CLOEXEC)))
+    if (fd < 0) return FileMapping(0, 0, FILE_MAPPING_OPEN, darwinErrno())
+    // struct stat on arm64 Darwin: 144 bytes, st_mode (u16) at 4, st_size (i64) at 96.
+    val status = nativeByteBuffer(144)
+    if (int(fstat(i32(fd), status.address)) != 0) {
+        val errno = darwinErrno()
+        status.close()
+        close(i32(fd))
+        return FileMapping(0, 0, FILE_MAPPING_STAT, errno)
+    }
+    val mode = status.load(4) + status.load(5) * 256
+    val size = status.loadI64(96)
+    status.close()
+    if ((mode & 61440) != 32768 || size < minimum) {
+        close(i32(fd))
+        return FileMapping(0, size, FILE_MAPPING_KIND)
+    }
+    // PROT_READ, MAP_PRIVATE
+    val address = nativePointerAddress(mmap(ablaUnsafeNullPointer(), size, i32(1), i32(2), i32(fd), 0))
+    val errno = if (address == -1) darwinErrno() else 0
+    close(i32(fd))
+    if (address == -1) return FileMapping(0, size, FILE_MAPPING_MAP, errno)
+    FileMapping(address, size)
+}
+
+private trusted fun darwinUnmapFile(address: int, size: int): void {
+    val ignored = munmap(nativePointerFromAddress(address), size)
+}
+
+class MacosFileMapper : FileMapper {
+    fun map(path: string, minimum: int): FileMapping = darwinMapFile(path, minimum)
+    fun unmap(address: int, size: int): void {
+        darwinUnmapFile(address, size)
+    }
+}
+
+fun macosFileMapper(): FileMapper = MacosFileMapper()

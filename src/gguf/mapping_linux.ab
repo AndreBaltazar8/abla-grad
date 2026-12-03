@@ -1,0 +1,43 @@
+// Read-only file mappings by Linux system call (openat, fstat, mmap), the mapper of every Linux program.
+import "abla/sys/linux"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "mapping.ab"
+
+private trusted fun linuxMapFile(path: string, minimum: int): FileMapping {
+    // openat(AT_FDCWD, path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+    val fd = linuxSyscall4(257, -100, nativeCStringAddress(path), 526336, 0)
+    if (fd < 0) return FileMapping(0, 0, FILE_MAPPING_OPEN, -fd)
+    val status = nativeByteBuffer(144)
+    val measured = linuxSyscall2(5, fd, nativePointerAddress(status.address))
+    if (measured < 0) {
+        status.close()
+        linuxSyscall1(3, fd)
+        return FileMapping(0, 0, FILE_MAPPING_STAT, -measured)
+    }
+    val mode = status.load(24) + status.load(25) * 256
+    val size = status.loadI64(48)
+    status.close()
+    if ((mode & 61440) != 32768 || size < minimum) {
+        linuxSyscall1(3, fd)
+        return FileMapping(0, size, FILE_MAPPING_KIND)
+    }
+    // mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0)
+    val address = linuxSyscall6(9, 0, size, 1, 2, fd, 0)
+    linuxSyscall1(3, fd)
+    if (address < 0) return FileMapping(0, size, FILE_MAPPING_MAP, -address)
+    FileMapping(address, size)
+}
+
+private trusted fun linuxUnmapFile(address: int, size: int): void {
+    val ignored = linuxSyscall2(11, address, size)
+}
+
+class LinuxFileMapper : FileMapper {
+    fun map(path: string, minimum: int): FileMapping = linuxMapFile(path, minimum)
+    fun unmap(address: int, size: int): void {
+        linuxUnmapFile(address, size)
+    }
+}
+
+fun linuxFileMapper(): FileMapper = LinuxFileMapper()
