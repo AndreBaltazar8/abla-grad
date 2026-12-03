@@ -97,3 +97,9 @@ fun metalNoCopyRegion(address: int, bytes: int, page: int): MetalHostRegion {
     val end = (address + bytes + page - 1) / page * page
     MetalHostRegion(start, end - start, address - start)
 }
+
+// Whether mapHost wraps host memory [address, address + bytes): only a mapping's own start, a page boundary, so the
+// whole pages wrapped are the caller's mapping and no more (its last page is mapped whole), and only what one buffer
+// can hold.
+fun metalMapsHost(address: int, bytes: int, page: int, maxBufferBytes: int): bool =
+    address > 0 && address % page == 0 && bytes > 0 && bytes <= maxBufferBytes

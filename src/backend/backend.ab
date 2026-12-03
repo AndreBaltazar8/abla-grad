@@ -80,6 +80,10 @@ interface Backend {
     // Uploads the slices in order and finishes reading their source memory before returning.
     fun uploadBatch(destination: DeviceBuffer, slices: array<HostUpload>): bool =
         uploadBatchSync(this, destination, slices)
+    // Host memory [address, address + bytes) as device memory without a copy (a model file's read-only mapping), or
+    // null when the device cannot read it in place; the caller then allocates and uploads. Kernels only read it, and
+    // the caller keeps it mapped and unchanged while the buffer lives.
+    fun mapHost(address: int, bytes: int): DeviceBuffer? = null
 
     // Copies back to host memory at `hostAddress`; waits for every queued launch and copy first.
     fun download(source: DeviceBuffer, offset: int, hostAddress: int, bytes: int): bool

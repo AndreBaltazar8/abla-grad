@@ -172,6 +172,12 @@ class MetalBackend(
         this.adopt(buffer, region.length, region.offset, bytes)
     }
 
+    // A model file's mapping read in place (no copy) when it starts on a page boundary, else null and the caller copies.
+    trusted fun mapHost(address: int, bytes: int): DeviceBuffer? {
+        if (this.device == 0 || !metalMapsHost(address, bytes, METAL_PAGE_BYTES, msg(this.device, "maxBufferLength"))) return null
+        this.wrapHostMemory(address, bytes)
+    }
+
     // Enters a new MTLBuffer (+1) in the address table; its DeviceBuffer starts `offset` bytes in.
     trusted fun adopt(buffer: int, length: int, offset: int, bytes: int): DeviceBuffer? {
         val address = msg(buffer, "gpuAddress")

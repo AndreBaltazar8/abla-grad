@@ -62,9 +62,14 @@ fun dsparkLoad(var backend: Backend, file: GgufFile, maxCtx: int, maxProposals: 
         dsparkError = "invalid drafter context or proposal limit"
         return null
     }
-    val plan = planWeights(file, names)
-    val arena = if (plan != null) uploadWeights(backend, file, plan) else null
-    if (plan == null || arena == null) {
+    val planned = planWeights(file, names)
+    if (planned == null) {
+        dsparkError = weightsLastError()
+        return null
+    }
+    var plan = planned
+    val arena = uploadWeights(backend, file, plan)
+    if (arena == null) {
         dsparkError = weightsLastError()
         return null
     }

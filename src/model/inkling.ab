@@ -176,11 +176,12 @@ private fun inklingVisitLayer(c: InklingConfig, visit: int): int {
 // A caller that verifies unusually wide speculative batches can reserve linear caches for rollback.
 fun inklingLoad(var backend: Backend, file: GgufFile, c: InklingConfig, maxCtx: int, maxVerifyRows: int = 5, halfKv: bool = false, quantizeKv: bool = false, globalKvBits: int = 0, forceFp8: bool = false): InklingModel? {
     inklingError = ""
-    val plan = planWeights(file, inklingNames(file, c))
-    if (plan == null) {
+    val planned = planWeights(file, inklingNames(file, c))
+    if (planned == null) {
         inklingError = weightsLastError()
         return null
     }
+    var plan = planned
     val arena = uploadWeights(backend, file, plan)
     if (arena == null) {
         inklingError = weightsLastError()

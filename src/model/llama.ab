@@ -101,8 +101,7 @@ resource class LlamaModel(
 )
 
 fun llamaLoad(var backend: Backend, file: GgufFile, config: LlamaConfig, maxCtx: int): LlamaModel? {
-    val plan = llamaPlan(file, config)
-    if (plan == null) return null
+    var plan = llamaPlan(file, config) ?? return null
     val arena = uploadWeights(backend, file, plan)
     if (arena == null) {
         llamaError = weightsLastError()

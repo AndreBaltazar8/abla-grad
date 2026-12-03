@@ -1,0 +1,279 @@
+// Weights served in place from the model file's mapping: a backend's mapHost (null unless it overrides it) decides
+// between per-tensor views of the wrapped mapping and the copy into an arena, and weightViewOffsets decides whether
+// the mapping can stand in for the arena (stored like the file, inside the mapping, aligned). Usage: weights_test <scratch.gguf>
+import "abla/bytes"
+import "abla/fs"
+import "abla/io"
+import "abla/process"
+import "../src/backend/backend.ab"
+import "../src/gguf/mapping.ab"
+import "../src/gguf/mapping_linux.ab"
+import "../src/gguf/quant.ab"
+import "../src/gguf/reader.ab"
+import "../src/model/weights.ab"
+
+// Copies only: mapHost keeps the interface's default.
+class CopyBackend(val allocations: array<int> = [], val uploads: array<HostUpload> = [], var live: int = 0) : Backend {
+    fun name(): string = "copy"
+    fun supportsFp8Kv(): bool = false
+    fun allocate(bytes: int): DeviceBuffer? {
+        this.allocations.append(bytes)
+        this.live += 1
+        DeviceBuffer(this, 65536, bytes)
+    }
+    fun upload(destination: DeviceBuffer, offset: int, hostAddress: int, bytes: int): bool {
+        this.uploads.append(HostUpload(offset, hostAddress, bytes))
+        true
+    }
+    fun download(source: DeviceBuffer, offset: int, hostAddress: int, bytes: int): bool = true
+    fun launch(kernel: string, args: KernelArgs, problem: array<int>): bool = false
+    fun synchronize(): bool = true
+    fun freeMemory(): int = 0
+    fun beginRecording(): bool = false
+    fun endRecording(): Recording? = null
+    fun replay(recording: Recording): bool = false
+    fun fork(count: int): bool = true
+    fun branch(index: int): bool = true
+    fun join(): bool = true
+    fun releaseRecording(handle: int): void {
+    }
+    fun release(handle: int, bytes: int): void {
+        this.live -= 1
+    }
+}
+
+// Wraps host memory when `maps` is set (as a no-copy device buffer at MAPPED_HANDLE), else refuses like a copy-only
+// backend; `requests` lists every mapHost call as address, bytes.
+val MAPPED_HANDLE = 1048576
+
+class MappingBackend(val maps: bool, val requests: array<int> = [], val allocations: array<int> = [],
+    val uploads: array<HostUpload> = [], var live: int = 0) : Backend {
+    fun name(): string = "mapping"
+    fun supportsFp8Kv(): bool = false
+    fun allocate(bytes: int): DeviceBuffer? {
+        this.allocations.append(bytes)
+        this.live += 1
+        DeviceBuffer(this, 65536, bytes)
+    }
+    fun mapHost(address: int, bytes: int): DeviceBuffer? {
+        this.requests.append(address)
+        this.requests.append(bytes)
+        if (!this.maps) return null
+        this.live += 1
+        DeviceBuffer(this, MAPPED_HANDLE, bytes)
+    }
+    fun upload(destination: DeviceBuffer, offset: int, hostAddress: int, bytes: int): bool {
+        this.uploads.append(HostUpload(offset, hostAddress, bytes))
+        true
+    }
+    fun download(source: DeviceBuffer, offset: int, hostAddress: int, bytes: int): bool = true
+    fun launch(kernel: string, args: KernelArgs, problem: array<int>): bool = false
+    fun synchronize(): bool = true
+    fun freeMemory(): int = 0
+    fun beginRecording(): bool = false
+    fun endRecording(): Recording? = null
+    fun replay(recording: Recording): bool = false
+    fun fork(count: int): bool = true
+    fun branch(index: int): bool = true
+    fun join(): bool = true
+    fun releaseRecording(handle: int): void {
+    }
+    fun release(handle: int, bytes: int): void {
+        this.live -= 1
+    }
+}
+
+// Counts unmaps, to see whether closing a file releases its mapping.
+class CountingMapper(val inner: FileMapper, var unmaps: int = 0) : FileMapper {
+    fun map(path: string, minimum: int): FileMapping = this.inner.map(path, minimum)
+    fun unmap(address: int, size: int): void {
+        this.unmaps += 1
+        this.inner.unmap(address, size)
+    }
+}
+
+fun fail(message: string): int {
+    println("weights test FAILED: $message")
+    1
+}
+
+fun ByteBuffer.le(value: int, width: int): void {
+    for (i in 0 until width) this.appendByteValue((value >> (8 * i)) & 255)
+}
+
+fun ByteBuffer.ggufText(text: string): void {
+    this.le(text.size, 8)
+    this.appendText(text)
+}
+
+fun ByteBuffer.padTo(alignment: int): void {
+    while (this.size() % alignment != 0) this.le(0, 1)
+}
+
+fun ByteBuffer.f32Tensor(name: string, elements: int, offset: int): void {
+    this.ggufText(name)
+    this.le(2, 4)
+    this.le(elements, 8)
+    this.le(1, 8)
+    this.le(GGML_TYPE_F32, 4)
+    this.le(offset, 8)
+}
+
+// A GGUF v3 with general.alignment `alignment` and two f32 tensors, w0 (`first` elements) and w1 (`second`).
+fun fixture(alignment: int, first: int, second: int): string {
+    val b = bytes("GGUF")
+    b.le(3, 4)
+    b.le(2, 8)
+    b.le(1, 8)
+    b.ggufText("general.alignment")
+    b.le(4, 4)
+    b.le(alignment, 4)
+    val secondOffset = (first * 4 + alignment - 1) / alignment * alignment
+    b.f32Tensor("w0", first, 0)
+    b.f32Tensor("w1", second, secondOffset)
+    b.padTo(alignment)
+    for (i in 0 until first) b.le(i, 4)
+    b.padTo(alignment)
+    for (i in 0 until second) b.le(100 + i, 4)
+    b.toText()
+}
+
+fun opened(scratch: string, gguf: string): GgufFile? {
+    if (!path(scratch).writeText(gguf)) return null
+    ggufOpen(scratch)
+}
+
+fun sameInts(got: array<int>, expected: array<int>): bool {
+    if (got.size != expected.size) return false
+    for (i in 0 until got.size) if (got[i] != expected[i]) return false
+    true
+}
+
+fun f32Plan(offsets: array<int>, bytes: array<int>, total: int): ArenaPlan {
+    val refs: Map<string, WeightRef> = Map()
+    val names: array<string> = []
+    for (i in 0 until offsets.size) {
+        refs.set("t$i", WeightRef(offsets[i], bytes[i], GGML_TYPE_F32, 1, bytes[i] / 4))
+        names.append("t$i")
+    }
+    ArenaPlan(refs, names, total)
+}
+
+// The view decision on its own: offsets in plan order, and null for every reason the arena is still needed.
+fun viewDecisions(): string {
+    val base = 4096 * 7
+    val plan = f32Plan([0, 256], [64, 12], 512)
+    val stored = [MappedTensor(base + 96, 64, GGML_TYPE_F32), MappedTensor(base + 160, 12, GGML_TYPE_F32)]
+    val offsets = weightViewOffsets(base, 4096, plan, stored)
+    if (offsets == null || !sameInts(offsets, [96, 160])) return "two aligned tensors do not get their offsets in the mapping"
+    if (weightViewOffsets(base, 4096, plan, [MappedTensor(base + 96, 64, GGML_TYPE_F32), MappedTensor(base + 176, 12, GGML_TYPE_F32)]) != null)
+        return "a tensor 16 bytes off a $WEIGHT_VIEW_ALIGN-byte boundary is viewed"
+    if (weightViewOffsets(base, 172, plan, stored) == null) return "a tensor ending exactly at the mapping's end is refused"
+    if (weightViewOffsets(base, 171, plan, stored) != null) return "a tensor running past the mapping's end is viewed"
+    if (weightViewOffsets(base + 128, 4096, plan, stored) != null) return "a tensor before the mapping's start is viewed"
+    if (weightViewOffsets(base, 4096, plan, [MappedTensor(0, 64, GGML_TYPE_F32), stored[1]]) != null) return "a tensor at address 0 is viewed"
+    if (weightViewOffsets(0, 4096, plan, stored) != null) return "a mapping at address 0 is viewed"
+    if (weightViewOffsets(base, 4096, plan, [stored[0]]) != null) return "a plan with a tensor missing from the file is viewed"
+    if (weightViewOffsets(base, 4096, f32Plan([], [], 0), []) != null) return "an empty plan is viewed"
+    // A re-quantized tensor (Q8_0 in the file, Q6_K in the arena) is converted on the device, so it needs the arena.
+    val requant: Map<string, WeightRef> = Map()
+    requant.set("t0", WeightRef(0, 210, GGML_TYPE_Q6_K, 1, 256))
+    if (weightViewOffsets(base, 4096, ArenaPlan(requant, ["t0"], 256), [MappedTensor(base + 96, 272, GGML_TYPE_Q8_0)]) != null)
+        return "a re-quantized tensor is viewed"
+    val resized: Map<string, WeightRef> = Map()
+    resized.set("t0", WeightRef(0, 32, GGML_TYPE_F32, 1, 8))
+    if (weightViewOffsets(base, 4096, ArenaPlan(resized, ["t0"], 256), [MappedTensor(base + 96, 64, GGML_TYPE_F32)]) != null)
+        return "a tensor stored at another size than the file's is viewed"
+    ""
+}
+
+// A backend without mapHost copies into an arena exactly as before: one allocation of the plan's total, one upload
+// per tensor at its arena offset from its file address, and the plan untouched.
+fun copyPath(scratch: string, mapper: CountingMapper): string {
+    if (CopyBackend().mapHost(65536, 65536) != null) return "the default mapHost is not null"
+    val file = opened(scratch, fixture(32, 8, 3)) ?? return "fixture: ${ggufLastError()}"
+    var plan = planWeights(file, ["w0", "w1"]) ?? return "plan: ${weightsLastError()}"
+    val w0 = file.tensor("w0") ?? return "w0 missing"
+    val w1 = file.tensor("w1") ?? return "w1 missing"
+    var backend = CopyBackend()
+    val arena = uploadWeights(backend, file, plan) ?? return "the copy path failed: ${weightsLastError()}"
+    if (!sameInts(backend.allocations, [512]) || arena.handle != 65536 || arena.bytes != 512)
+        return "the copy path allocated ${backend.allocations.size} arenas, not one of 512 bytes"
+    if (backend.uploads.size != 2 || backend.uploads[0].offset != 0 || backend.uploads[0].address != file.tensorAddress(w0) ||
+        backend.uploads[0].bytes != 32 || backend.uploads[1].offset != 256 || backend.uploads[1].address != file.tensorAddress(w1) ||
+        backend.uploads[1].bytes != 12) return "the copy path uploaded the wrong slices"
+    if (weightOf(plan, "w0").offset != 0 || weightOf(plan, "w1").offset != 256) return "the copy path moved the plan's offsets"
+    val before = mapper.unmaps
+    file.close()
+    if (mapper.unmaps != before + 1) return "closing a copied file did not unmap it"
+    ""
+}
+
+// A backend that wraps the mapping gets one mapHost call for the whole mapping, allocates and copies nothing, and the
+// plan's offsets become the tensors' offsets in the mapping, so each kernel argument is a view of the wrapped buffer
+// whose extent runs to the mapping's end. Closing the file then keeps the mapping, which the device still reads.
+fun mappedPath(scratch: string, mapper: CountingMapper): string {
+    val file = opened(scratch, fixture(32, 8, 3)) ?? return "fixture: ${ggufLastError()}"
+    var plan = planWeights(file, ["w0", "w1"]) ?? return "plan: ${weightsLastError()}"
+    val w0 = file.tensor("w0") ?? return "w0 missing"
+    val w1 = file.tensor("w1") ?? return "w1 missing"
+    val base = file.mappedAddress()
+    val size = file.mappedBytes()
+    if (base == 0 || base % 4096 != 0 || size != fixture(32, 8, 3).size) return "the file's mapping is reported as $base + $size"
+    var backend = MappingBackend(true)
+    val arena = uploadWeights(backend, file, plan) ?? return "the mapped path failed: ${weightsLastError()}"
+    if (!sameInts(backend.requests, [base, size])) return "mapHost was asked for ${backend.requests.size / 2} regions, not the whole mapping"
+    if (backend.allocations.size != 0 || backend.uploads.size != 0) return "the mapped path still allocated or copied"
+    if (arena.handle != MAPPED_HANDLE || arena.bytes != size) return "the weights are not the mapped buffer"
+    val first = file.tensorAddress(w0) - base
+    val second = file.tensorAddress(w1) - base
+    val r0 = weightOf(plan, "w0")
+    val r1 = weightOf(plan, "w1")
+    if (r0.offset != first || r1.offset != second) return "the plan's offsets are ${r0.offset}, ${r1.offset}, not the mapping's $first, $second"
+    if (r0.bytes != 32 || r0.type != GGML_TYPE_F32 || r0.cols != 8 || r0.rows != 1 || r1.bytes != 12 || r1.cols != 3)
+        return "the views changed a tensor's size, type or shape"
+    val args = kernelArgs().pointer(arena, r0.offset).pointer(arena, r1.offset)
+    if (!sameInts(args.words, [MAPPED_HANDLE + first, MAPPED_HANDLE + second]) || !sameInts(args.extents, [size - first, size - second]))
+        return "a view's kernel argument is not inside the mapped buffer"
+    val before = mapper.unmaps
+    file.close()
+    if (mapper.unmaps != before) return "closing the file unmapped memory the mapped weights still use"
+    ""
+}
+
+// The mapped path is not taken when the mapping cannot serve the plan (misaligned tensors: mapHost is not even asked)
+// or when the backend's mapHost returns null; both fall back to the arena copy.
+fun fallbacks(scratch: string): string {
+    val misaligned = opened(scratch, fixture(8, 2, 3)) ?? return "misaligned fixture: ${ggufLastError()}"
+    var plan = planWeights(misaligned, ["w0", "w1"]) ?? return "plan: ${weightsLastError()}"
+    var backend = MappingBackend(true)
+    val arena = uploadWeights(backend, misaligned, plan) ?? return "the misaligned fallback failed: ${weightsLastError()}"
+    if (backend.requests.size != 0) return "mapHost was asked to wrap a mapping with misaligned tensors"
+    if (!sameInts(backend.allocations, [512]) || backend.uploads.size != 2 || weightOf(plan, "w1").offset != 256)
+        return "misaligned tensors did not fall back to the arena copy"
+    misaligned.close()
+
+    val file = opened(scratch, fixture(32, 8, 3)) ?? return "fixture: ${ggufLastError()}"
+    var refusedPlan = planWeights(file, ["w0", "w1"]) ?? return "plan: ${weightsLastError()}"
+    var refusing = MappingBackend(false)
+    val copied = uploadWeights(refusing, file, refusedPlan) ?? return "the refused fallback failed: ${weightsLastError()}"
+    if (refusing.requests.size != 2) return "mapHost was not asked once for the aligned mapping"
+    if (!sameInts(refusing.allocations, [512]) || refusing.uploads.size != 2 || weightOf(refusedPlan, "w0").offset != 0 ||
+        weightOf(refusedPlan, "w1").offset != 256 || copied.handle != 65536)
+        return "a null mapHost did not fall back to the arena copy"
+    file.close()
+    ""
+}
+
+fun main: int {
+    val scratch = processArgument(0)
+    if (scratch == "") return fail("usage: weights_test <scratch.gguf>")
+    val mapper = CountingMapper(linuxFileMapper())
+    ggufUseFileMapper(mapper)
+    for (check in [viewDecisions(), copyPath(scratch, mapper), mappedPath(scratch, mapper), fallbacks(scratch)]) {
+        if (check != "") return fail(check)
+    }
+    path(scratch).remove()
+    println("weights test passed")
+    0
+}

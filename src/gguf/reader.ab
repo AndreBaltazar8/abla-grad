@@ -163,6 +163,9 @@ private fun ggufPadding(offset: int, alignment: int): int =
 // Only the reader can construct a mapping from a raw address and length. `mapper` made it and releases it.
 private class GgufMapping(val mapper: FileMapper, val address: int, val size: int, var closed: bool = false)
 
+// The addresses of mappings that close leaves in place (GgufFile.keepMapped).
+private var ggufKeptMappings: Map<int, bool> = Map()
+
 // Owns a read-only mapping. The underlying file must remain unchanged until
 // close. Keep the file alive through every upload from tensorAddress.
 resource class GgufFile(
@@ -172,11 +175,21 @@ resource class GgufFile(
 ) {
     fun drop(): void { this.close() }
 
-    // Releases the mapping. Calling close again is harmless.
+    // Releases the mapping (unless keepMapped was called). Calling close again is harmless.
     fun close(): void {
         if (this.ggufMapping.closed) return
-        this.ggufMapping.mapper.unmap(this.ggufMapping.address, this.ggufMapping.size)
+        if (!ggufKeptMappings.has(this.ggufMapping.address)) this.ggufMapping.mapper.unmap(this.ggufMapping.address, this.ggufMapping.size)
         this.ggufMapping.closed = true
+    }
+
+    // The whole read-only mapping (its start is page-aligned), for a device that reads tensors in place; 0 after close.
+    fun mappedAddress(): int = if (this.ggufMapping.closed) 0 else this.ggufMapping.address
+    fun mappedBytes(): int = if (this.ggufMapping.closed) 0 else this.ggufMapping.size
+
+    // Keeps the mapping after close, for device memory wrapped around it (Backend.mapHost) that may outlive this
+    // file. The mapping then lasts as long as the process.
+    fun keepMapped(): void {
+        if (!this.ggufMapping.closed) ggufKeptMappings.set(this.ggufMapping.address, true)
     }
 
     // GGUF wire version.

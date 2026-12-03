@@ -205,6 +205,12 @@ fun regions(): string {
     if (across.start != 3 * page || across.length != 2 * page || across.offset != page - 8) return "a tensor across pages wraps wrongly"
     val exact = metalNoCopyRegion(5 * page, 2 * page, page)
     if (exact.start != 5 * page || exact.length != 2 * page || exact.offset != 0) return "a page-aligned tensor wraps wrongly"
+    val limit = 64 * page
+    if (!metalMapsHost(5 * page, 2 * page + 100, page, limit)) return "a page-aligned mapping is not wrapped"
+    if (!metalMapsHost(5 * page, limit, page, limit)) return "a mapping of the largest buffer is not wrapped"
+    if (metalMapsHost(5 * page + 4096, page, page, limit)) return "a mapping starting inside a 16 KB page is wrapped"
+    if (metalMapsHost(5 * page, limit + 1, page, limit)) return "a mapping larger than a Metal buffer is wrapped"
+    if (metalMapsHost(0, page, page, limit) || metalMapsHost(5 * page, 0, page, limit)) return "a null or empty mapping is wrapped"
     ""
 }
 

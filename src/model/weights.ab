@@ -1,4 +1,5 @@
-// A model's weights in one device arena, in their stored quantization: a plan (tensor name -> offset/shape/type) and the upload.
+// A model's weights in one device buffer, in their stored quantization: a plan (tensor name -> offset/shape/type) and the
+// upload, either into an arena or, when the backend can read the model file's mapping in place, as views of it.
 import "../backend/backend.ab"
 import "../gguf/reader.ab"
 import "../gguf/quant.ab"
@@ -20,7 +21,7 @@ fun weightKind(type: int): string = when (type) {
     else -> ""
 }
 
-// A tensor in the arena: byte offset, stored size, ggml type, and shape: `cols` = elements per row (dims[0]), `rows` = the product of the other dims.
+// A tensor in the weights buffer: byte offset, stored size, ggml type, and shape: `cols` = elements per row (dims[0]), `rows` = the product of the other dims.
 class WeightRef(val offset: int, val bytes: int, val type: int, val rows: int, val cols: int)
 
 // Debug/experiment: store the attention projections (Q8_0 in the GGUF) as Q6_K, converted on the device at load (docs/speed.md; decode-bench --q6k).
@@ -58,8 +59,60 @@ fun planWeights(file: GgufFile, names: array<string>): ArenaPlan? {
 
 fun weightOf(plan: ArenaPlan, name: string): WeightRef = plan.refs.get(name) ?? WeightRef(0, 0, 0, 0, 0)
 
-/** Allocates the arena and copies every planned tensor from the mapped file. */
-fun uploadWeights(var backend: Backend, file: GgufFile, plan: ArenaPlan): DeviceBuffer? {
+// The alignment a tensor's address needs to be read in place: the GGUF default, above the 16 bytes the launch checks
+// and vector loads ask of a weight pointer (the arena aligns to 256).
+val WEIGHT_VIEW_ALIGN = 32
+
+// A planned tensor as the file stores it: its host address in the mapping, bytes and ggml type.
+class MappedTensor(val address: int, val bytes: int, val type: int)
+
+/**
+ * Each planned tensor's offset (in plan order) in the mapping at `base` of `size` bytes, read as one device buffer, or
+ * null when the mapping cannot stand in for the arena: a tensor kept differently from the file (re-quantized), not
+ * inside the mapping, or not WEIGHT_VIEW_ALIGN-aligned.
+ */
+fun weightViewOffsets(base: int, size: int, plan: ArenaPlan, tensors: array<MappedTensor>): array<int>? {
+    if (base <= 0 || size <= 0 || plan.names.size == 0 || tensors.size != plan.names.size) return null
+    val offsets: array<int> = []
+    for (index in 0 until plan.names.size) {
+        val ref = plan.refs.get(plan.names[index]) ?? return null
+        val tensor = tensors[index]
+        if (ref.type != tensor.type || ref.bytes != tensor.bytes || tensor.address % WEIGHT_VIEW_ALIGN != 0) return null
+        val offset = tensor.address - base
+        if (tensor.address == 0 || offset < 0 || tensor.bytes > size - offset) return null
+        offsets.append(offset)
+    }
+    offsets
+}
+
+// The file's mapping as the weights buffer, when the backend wraps it without a copy; the plan's offsets then become
+// the tensors' offsets in the mapping, and the file keeps its mapping past close. Null leaves the plan as it was.
+private fun mapWeights(var backend: Backend, file: GgufFile, var plan: ArenaPlan): DeviceBuffer? {
+    val base = file.mappedAddress()
+    val size = file.mappedBytes()
+    val tensors: array<MappedTensor> = []
+    for (name in plan.names) {
+        val info = file.tensor(name) ?? return null
+        tensors.append(MappedTensor(file.tensorAddress(info), info.bytes, info.type))
+    }
+    val offsets = weightViewOffsets(base, size, plan, tensors) ?? return null
+    val mapped = backend.mapHost(base, size) ?? return null
+    for (index in 0 until plan.names.size) {
+        val name = plan.names[index]
+        val ref = weightOf(plan, name)
+        plan.refs.set(name, WeightRef(offsets[index], ref.bytes, ref.type, ref.rows, ref.cols))
+    }
+    file.keepMapped()
+    mapped
+}
+
+/**
+ * The weights on the device: views of the file's mapping when the backend reads it in place (mapHost), else an
+ * allocated arena with every planned tensor copied from the mapped file.
+ */
+fun uploadWeights(var backend: Backend, file: GgufFile, var plan: ArenaPlan): DeviceBuffer? {
+    val mapped = mapWeights(backend, file, plan)
+    if (mapped != null) return mapped
     val arena = allocateBuffer(backend, plan.total, "weight arena", { message -> weightsError = message }) ?? return null
     val uploads: array<HostUpload> = []
     for (name in plan.names) {
