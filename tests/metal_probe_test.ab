@@ -1,0 +1,115 @@
+// The Metal probe's check (macos/probe/probe_add.ab) without a Mac: on a backend that runs add in host memory it
+// passes launched directly and from a recording, and it fails, saying why, when a sum is wrong, when the element past
+// the end is written, and when the backend cannot record.
+import "abla/float"
+import "abla/io"
+import "abla/text"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "../src/backend/backend.ab"
+import "../macos/probe/probe_add.ab"
+
+// add in host memory: a DeviceBuffer's handle is its host address. `fault` breaks it: "wrong" adds 1 to element 7,
+// "overrun" also writes the element past the end, "norecord" refuses recordings.
+class HostAddBackend(val fault: string = "", val memory: array<NativeByteBuffer> = [], var recording: bool = false,
+    val recorded: array<KernelArgs> = [], val launches: array<array<KernelArgs>> = []) : Backend {
+    fun name(): string = "host add"
+    fun supportsFp8Kv(): bool = false
+    trusted fun allocate(bytes: int): DeviceBuffer? {
+        val buffer = nativeByteBuffer(bytes)
+        val address = nativePointerAddress(buffer.address)
+        this.memory.append(move(buffer))
+        DeviceBuffer(this, address, bytes)
+    }
+    trusted fun upload(destination: DeviceBuffer, offset: int, hostAddress: int, bytes: int): bool {
+        ablaUnsafeCopyMemory(destination.handle + offset, hostAddress, bytes)
+        true
+    }
+    trusted fun download(source: DeviceBuffer, offset: int, hostAddress: int, bytes: int): bool {
+        ablaUnsafeCopyMemory(hostAddress, source.handle + offset, bytes)
+        true
+    }
+    fun launch(kernel: string, args: KernelArgs, problem: array<int>): bool {
+        if (kernel != "add" || args.words.size != 4 || problem.size != 1 || problem[0] != args.words[3]) return false
+        if (this.recording) this.recorded.append(args) else this.add(args)
+        true
+    }
+    trusted fun add(args: KernelArgs): void {
+        val n = args.words[3]
+        val end = if (this.fault == "overrun") n + 1 else n
+        for (i in 0 until end) {
+            val sum = load(args.words[0], i) + load(args.words[1], i)
+            store(args.words[2], i, if (this.fault == "wrong" && i == 7) sum + 1.0 else sum)
+        }
+        return
+    }
+    fun synchronize(): bool = true
+    fun freeMemory(): int = 0
+    fun beginRecording(): bool {
+        if (this.fault == "norecord" || this.recording) return false
+        this.recording = true
+        this.recorded.clear()
+        true
+    }
+    fun endRecording(): Recording? {
+        this.recording = false
+        val launches: array<KernelArgs> = []
+        for (args in this.recorded) launches.append(args)
+        this.launches.append(launches)
+        Recording(this, this.launches.size - 1, launches.size)
+    }
+    fun replay(recording: Recording): bool {
+        for (args in this.launches[recording.handle]) this.add(args)
+        true
+    }
+    fun fork(count: int): bool = true
+    fun branch(index: int): bool = true
+    fun join(): bool = true
+    fun releaseRecording(handle: int): void {
+    }
+    fun release(handle: int, bytes: int): void {
+    }
+}
+
+trusted fun load(address: int, i: int): f32 = f32FromBits(u32(ablaUnsafeLoadU32(nativePointerFromAddress(address + 4 * i))))
+
+trusted fun store(address: int, i: int, value: f32): void =
+    ablaUnsafeStoreU32(nativePointerFromAddress(address + 4 * i), int(f32ToBits(value)))
+
+fun fail(message: string): int {
+    println("metal probe test FAILED: $message")
+    1
+}
+
+fun expectPass(label: string, check: ProbeCheck): string = if (check.passed && check.detail == "") "" else "$label failed: ${check.detail}"
+
+fun expectFail(label: string, check: ProbeCheck, detail: string): string {
+    if (check.passed) return "$label passed"
+    if (!check.detail.contains(detail)) return "$label said '${check.detail}', not '$detail'"
+    ""
+}
+
+fun probeOn(fault: string, recorded: bool): ProbeCheck {
+    var backend: Backend = HostAddBackend(fault)
+    probeAdd(backend, recorded)
+}
+
+fun main: int {
+    val checks = [
+        expectPass("direct", probeOn("", false)),
+        expectPass("recorded", probeOn("", true)),
+        expectFail("a wrong sum", probeOn("wrong", false), "1 of 1000 sums are wrong (first at 7: "),
+        expectFail("a wrong recorded sum", probeOn("wrong", true), "1 of 1000 sums are wrong (first at 7: "),
+        expectFail("a store past the end", probeOn("overrun", false), "the element past the end was overwritten"),
+        expectPass("direct without recordings", probeOn("norecord", false)),
+        expectFail("no recordings", probeOn("norecord", true), "could not begin a recording"),
+        expectFail("a short read", ProbeCheck(probeCompare([]) == "", probeCompare([])), "read back 0 values, expected 1001")
+    ]
+    for (problem in checks) if (problem != "") return fail(problem)
+    // Every input and sum is exact in f32, so equality is the right comparison.
+    for (i in 0 until PROBE_ELEMENTS) {
+        if (f32ToF64(probeSum(i)) != f32ToF64(probeA(i)) + f32ToF64(probeB(i))) return fail("the sum at $i is not exact in f32")
+    }
+    println("metal probe test passed (${checks.size} cases)")
+    0
+}

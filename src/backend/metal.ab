@@ -780,6 +780,38 @@ class MetalBackend(
     }
 }
 
+// What abla-grad needs to know about a Metal device and the OS before using it: the device's name, whether it has
+// Metal 3 and is an Apple7 or later GPU, its argument buffers tier (MTLArgumentBuffersTier: 0 is tier 1, 1 tier 2),
+// the OS version text and its major version as metalLanguageVersion takes it (13, 14 or 15 and later). `error` says
+// why there is no device.
+class MetalDeviceFacts(val name: string, val metal3: bool, val apple7: bool, val argumentBuffersTier: int,
+    val osVersion: string, val macosMajor: int, val error: string = "")
+
+private val METAL_NO_DEVICE = "no Metal device (MTLCreateSystemDefaultDevice and MTLCopyAllDevices found none)"
+
+private fun metalReadFacts(device: int): MetalDeviceFacts {
+    val pool = autoreleasePush()
+    val processInfo = msg(objcClass("NSProcessInfo"), "processInfo")
+    val facts = MetalDeviceFacts(nsText(msg(device, "name")), msgBool1(device, "supportsFamily:", METAL_FAMILY_METAL3),
+        msgBool1(device, "supportsFamily:", METAL_FAMILY_APPLE7), msg(device, "argumentBuffersSupport"),
+        nsText(msg(processInfo, "operatingSystemVersionString")),
+        if (metalOsAtLeast(processInfo, 15)) 15 else if (metalOsAtLeast(processInfo, 14)) 14 else 13)
+    autoreleasePop(pool)
+    facts
+}
+
+// The system default device's facts without making a backend (the probe reports them even for a device the backend
+// refuses).
+fun metalDeviceFacts(): MetalDeviceFacts {
+    val loaded = objcLoad()
+    if (loaded != "") return MetalDeviceFacts("", false, false, 0, "", 0, "Metal is not available: $loaded")
+    val device = metalDefaultDevice()
+    if (device == 0) return MetalDeviceFacts("", false, false, 0, "", 0, METAL_NO_DEVICE)
+    val facts = metalReadFacts(device)
+    objcRelease(device)
+    facts
+}
+
 // The backend on device `ordinal` (only 0, the system default), or null with metalLastError() saying why.
 fun metalBackend(ordinal: int): MetalBackend? {
     if (ordinal != 0) {
@@ -793,17 +825,12 @@ fun metalBackend(ordinal: int): MetalBackend? {
     }
     val device = metalDefaultDevice()
     if (device == 0) {
-        metalError = "no Metal device (MTLCreateSystemDefaultDevice and MTLCopyAllDevices found none)"
+        metalError = METAL_NO_DEVICE
         return null
     }
-    val pool = autoreleasePush()
-    val name = nsText(msg(device, "name"))
-    val refusal = metalDeviceRefusal(name, msgBool1(device, "supportsFamily:", METAL_FAMILY_METAL3),
-        msgBool1(device, "supportsFamily:", METAL_FAMILY_APPLE7), msg(device, "argumentBuffersSupport"))
-    val processInfo = msg(objcClass("NSProcessInfo"), "processInfo")
-    val osVersion = nsText(msg(processInfo, "operatingSystemVersionString"))
-    val major = if (metalOsAtLeast(processInfo, 15)) 15 else if (metalOsAtLeast(processInfo, 14)) 14 else 13
-    autoreleasePop(pool)
+    val facts = metalReadFacts(device)
+    val name = facts.name
+    val refusal = metalDeviceRefusal(name, facts.metal3, facts.apple7, facts.argumentBuffersTier)
     if (refusal != "") {
         objcRelease(device)
         metalError = refusal
@@ -818,7 +845,7 @@ fun metalBackend(ordinal: int): MetalBackend? {
         metalError = "Metal could not create a command queue on $name"
         return null
     }
-    MetalBackend(device, queue, event, name, major, osVersion, msg(device, "maxThreadgroupMemoryLength"),
+    MetalBackend(device, queue, event, name, facts.macosMajor, facts.osVersion, msg(device, "maxThreadgroupMemoryLength"),
         indirectEnabled = processEnvironmentOr("ABLA_GRAD_METAL_ICB", "1") != "0")
 }
 

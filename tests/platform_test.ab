@@ -18,9 +18,10 @@ import "../src/gguf/mapping_linux.ab"
 import "../src/gguf/reader.ab"
 
 // `portable` answers like the macOS platform (MetalPlatform.sha256Memory is portableSha256Memory).
-class FakePlatform(var hashes: int = 0, var answer: string? = null, val portable: bool = false) : Platform {
+// `set` "" stands for an invalid kernel-set setting.
+class FakePlatform(var hashes: int = 0, var answer: string? = null, val portable: bool = false, val set: string = "cuda") : Platform {
     fun name(): string = "fake"
-    fun kernelSet(): string = "cuda"
+    fun kernelSet(): string = this.set
     fun createBackend(ordinal: int): Backend? = null
     fun closeBackend(backend: Backend): bool = false
     fun lastError(): string = "no fake device"
@@ -166,6 +167,12 @@ fun main: int {
     fake.answer = "fixed"
     if (cacheSha256("abc") != "fixed" || fake.hashes != 2) return fail("cacheSha256 did not use the installed platform")
     if (fake.lastDiagnostic() != "no fake device") return fail("lastDiagnostic without an allocation failure is ${fake.lastDiagnostic()}")
+    // A missing device keeps the commands' wording; a bad setting is not reported as a missing device.
+    if (backendUnavailableMessage(fake) != "no fake device: no fake device")
+        return fail("a failed device is reported as '${backendUnavailableMessage(fake)}'")
+    val misconfigured = FakePlatform(0, null, false, "")
+    if (backendUnavailableMessage(misconfigured) != "backend unavailable: no fake device")
+        return fail("an invalid kernel-set setting is reported as '${backendUnavailableMessage(misconfigured)}'")
 
     if (linux.debugLaunchCounts().size != 0 || linux.debugKernelNanos().size != 0) return fail("the debug counters do not start empty")
     val counts: Map<string, int> = Map()

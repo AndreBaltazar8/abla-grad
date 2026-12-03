@@ -60,6 +60,12 @@ interface Platform {
     fun fileMapper(): FileMapper
 }
 
+// What a command says after createBackend failed: "no <name> device: <error>" when the device is missing or failed,
+// but "backend unavailable: <error>" when the platform's kernel-set setting is invalid, which is not about a device.
+fun backendUnavailableMessage(platform: Platform): string =
+    if (platform.kernelSet() == "") "backend unavailable: ${platform.lastError()}"
+    else "no ${platform.name()} device: ${platform.lastError()}"
+
 fun kernelCountsCopy(counts: Map<string, int>): Map<string, int> {
     val copy: Map<string, int> = Map()
     for (name in counts.keys()) copy.set(name, counts.get(name) ?? 0)

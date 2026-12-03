@@ -1,7 +1,8 @@
 #!/bin/sh
-# The import closures of the two entries stay apart: the macOS entry (macos/main.ab) reaches no CUDA backend
-# (src/backend/cuda.ab, abla/kernel/cuda) and no Linux-only service (abla/sys/linux, src/cache_hash.ab), and the
-# Linux entry (src/main.ab) reaches none of the macOS-only files. Usage: tests/entry_imports_test.sh
+# The import closures of the entries stay apart: the macOS entries (macos/main.ab and the Metal probe,
+# macos/probe/main.ab) reach no CUDA backend (src/backend/cuda.ab, abla/kernel/cuda) and no Linux-only service
+# (abla/sys/linux, src/cache_hash.ab), and the Linux entry (src/main.ab) reaches none of the macOS-only files.
+# Usage: tests/entry_imports_test.sh
 set -eu
 cd "$(dirname "$0")/.."
 root=$(pwd -P)
@@ -44,22 +45,30 @@ fail() {
     failed=1
 }
 
+# $1 (a macOS entry, closure in $2) reaches MetalBackend and nothing Linux-only.
+macos_only() {
+    for forbidden in src/backend/cuda.ab src/backend/cuda_platform.ab src/cache_hash.ab src/gguf/mapping_linux.ab; do
+        grep -qxF "$root/$forbidden" "$2.files" && fail "$1 reaches $forbidden"
+    done
+    for forbidden in abla/kernel/cuda abla/sys/linux; do
+        grep -qxF "$forbidden" "$2.stdlib" && fail "a file $1 reaches imports $forbidden"
+    done
+    grep -qxF "$root/src/backend/macos/objc.ab" "$2.files" || fail "$1 does not reach the Objective-C bridge"
+    grep -qxF "$root/src/backend/metal.ab" "$2.files" || fail "$1 does not reach MetalBackend"
+}
+
 closure macos/main.ab "$work/macos"
-for forbidden in src/backend/cuda.ab src/backend/cuda_platform.ab src/cache_hash.ab src/gguf/mapping_linux.ab; do
-    grep -qxF "$root/$forbidden" "$work/macos.files" && fail "macos/main.ab reaches $forbidden"
-done
-for forbidden in abla/kernel/cuda abla/sys/linux; do
-    grep -qxF "$forbidden" "$work/macos.stdlib" && fail "a file macos/main.ab reaches imports $forbidden"
-done
+macos_only macos/main.ab "$work/macos"
 grep -qxF "$root/src/app.ab" "$work/macos.files" || fail "macos/main.ab does not reach src/app.ab"
-grep -qxF "$root/src/backend/macos/objc.ab" "$work/macos.files" || fail "macos/main.ab does not reach the Objective-C bridge"
-grep -qxF "$root/src/backend/metal.ab" "$work/macos.files" || fail "macos/main.ab does not reach MetalBackend"
+
+closure macos/probe/main.ab "$work/probe"
+macos_only macos/probe/main.ab "$work/probe"
 
 closure src/main.ab "$work/linux"
-for forbidden in macos/main.ab src/backend/metal_platform.ab src/backend/metal.ab src/backend/macos/objc.ab src/gguf/mapping_macos.ab; do
+for forbidden in macos/main.ab macos/probe/main.ab macos/probe/probe_add.ab src/backend/metal_platform.ab src/backend/metal.ab src/backend/macos/objc.ab src/gguf/mapping_macos.ab; do
     grep -qxF "$root/$forbidden" "$work/linux.files" && fail "src/main.ab reaches $forbidden"
 done
 grep -qxF "$root/src/backend/cuda.ab" "$work/linux.files" || fail "src/main.ab does not reach the CUDA backend"
 
 [ "$failed" = 0 ] || exit 1
-echo "entry imports test passed: macOS entry $(wc -l < "$work/macos.files") files, Linux entry $(wc -l < "$work/linux.files") files"
+echo "entry imports test passed: macOS entry $(wc -l < "$work/macos.files") files, Metal probe $(wc -l < "$work/probe.files") files, Linux entry $(wc -l < "$work/linux.files") files"

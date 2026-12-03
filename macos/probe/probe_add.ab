@@ -1,0 +1,103 @@
+// The Metal probe's check, on any Backend: the metal kernel set's add (metal_add) over known inputs, launched directly
+// and replayed from a recording, each result compared exactly with the host's sums. The inputs are halves and
+// quarters, so every sum is exact in f32 and any difference is a wrong result, not rounding.
+import "abla/float"
+import "abla/float/text"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "../../src/backend/backend.ab"
+
+// Not a multiple of the 256-thread threadgroup: the last group's threads past the end must store nothing.
+val PROBE_ELEMENTS = 1000
+// What the output holds before the launch; the element past the end must still hold it after.
+val PROBE_SENTINEL: f32 = -7.0
+
+fun probeA(i: int): f32 = f32FromInt(i) / 2.0
+fun probeB(i: int): f32 = f32FromInt(PROBE_ELEMENTS - i) / 4.0
+fun probeSum(i: int): f32 = probeA(i) + probeB(i)
+
+// One check's outcome; `detail` says what went wrong ("" when it passed).
+class ProbeCheck(val passed: bool, val detail: string)
+
+fun probeFailed(detail: string): ProbeCheck = ProbeCheck(false, detail)
+
+// What is wrong with `out` (the PROBE_ELEMENTS sums and the sentinel past them), "" when nothing is.
+fun probeCompare(out: array<f32>): string {
+    if (out.size != PROBE_ELEMENTS + 1) return "read back ${out.size} values, expected ${PROBE_ELEMENTS + 1}"
+    var wrong = 0
+    var first = -1
+    for (i in 0 until PROBE_ELEMENTS) {
+        if (out[i] != probeSum(i)) {
+            if (first < 0) first = i
+            wrong += 1
+        }
+    }
+    if (wrong > 0) return "$wrong of $PROBE_ELEMENTS sums are wrong (first at $first: ${out[first]}, expected ${probeSum(first)})"
+    if (out[PROBE_ELEMENTS] != PROBE_SENTINEL) return "the element past the end was overwritten (${out[PROBE_ELEMENTS]})"
+    ""
+}
+
+trusted fun probeUpload(var backend: Backend, values: array<f32>): DeviceBuffer? {
+    val host = nativeByteBuffer(values.size * 4)
+    val address = nativePointerAddress(host.address)
+    for (i in 0 until values.size) ablaUnsafeStoreU32(nativePointerFromAddress(address + 4 * i), int(f32ToBits(values[i])))
+    val buffer = backend.allocate(values.size * 4)
+    if (buffer == null) {
+        host.close()
+        return null
+    }
+    val ok = backend.upload(buffer, 0, address, values.size * 4)
+    host.close()
+    if (!ok) return null
+    buffer
+}
+
+trusted fun probeDownload(var backend: Backend, buffer: DeviceBuffer, count: int): array<f32>? {
+    val host = nativeByteBuffer(count * 4)
+    val address = nativePointerAddress(host.address)
+    if (!backend.download(buffer, 0, address, count * 4)) {
+        host.close()
+        return null
+    }
+    val out: array<f32> = []
+    for (i in 0 until count) out.append(f32FromBits(u32(ablaUnsafeLoadU32(nativePointerFromAddress(address + 4 * i)))))
+    host.close()
+    out
+}
+
+// The launch captured in a recording, replayed once and waited for; "" when all of it worked.
+fun probeReplay(var backend: Backend, args: KernelArgs, n: int): string {
+    if (!backend.beginRecording()) return "could not begin a recording"
+    val launched = backend.launch("add", args, [n])
+    val recording = backend.endRecording()
+    if (recording == null) return "could not record the launch"
+    if (!launched) return "the recorded launch failed"
+    if (!backend.replay(recording)) return "the replay failed"
+    if (!backend.synchronize()) return "the replay did not finish"
+    ""
+}
+
+// add over PROBE_ELEMENTS elements on `backend`: launched directly, or (`recorded`) from a recording.
+fun probeAdd(var backend: Backend, recorded: bool): ProbeCheck {
+    val n = PROBE_ELEMENTS
+    val a: array<f32> = []
+    val b: array<f32> = []
+    val initial: array<f32> = []
+    for (i in 0 until n) {
+        a.append(probeA(i))
+        b.append(probeB(i))
+        initial.append(PROBE_SENTINEL)
+    }
+    initial.append(PROBE_SENTINEL)
+    val da = probeUpload(backend, a) ?? return probeFailed("could not upload the inputs")
+    val db = probeUpload(backend, b) ?? return probeFailed("could not upload the inputs")
+    val dout = probeUpload(backend, initial) ?? return probeFailed("could not upload the output's sentinels")
+    val args = kernelArgs().pointer(da).pointer(db).pointer(dout).u32(n)
+    if (recorded) {
+        val failure = probeReplay(backend, args, n)
+        if (failure != "") return probeFailed(failure)
+    } else if (!backend.launch("add", args, [n])) return probeFailed("the launch failed")
+    val out = probeDownload(backend, dout, n + 1) ?? return probeFailed("could not read the result back")
+    val wrong = probeCompare(out)
+    ProbeCheck(wrong == "", wrong)
+}

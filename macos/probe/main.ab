@@ -1,0 +1,63 @@
+// The Metal probe, the first program to run on a Mac: it reports the system's Metal device, compiles the metal kernel
+// set's MSL (kernelMsl()) into a library and runs metal_add through MetalBackend on known inputs, launched directly
+// and replayed from a recording (probe_add.ab), then prints PASS (exit 0) or FAIL (exit 1). Cross-built from Linux
+// with the branch compiler (services.yaml: macos-probe-build). Like macos/main.ab it never imports the CUDA backend.
+import "abla/io"
+import "abla/text"
+import "../../src/backend/metal.ab"
+import "../../src/backend/metal_pipeline.ab"
+import "probe_add.ab"
+
+fun yesNo(value: bool): string = if (value) "yes" else "no"
+
+fun stepFailed(step: string, error: string): bool {
+    println("$step: FAIL: $error")
+    false
+}
+
+// The `// abla-kernel <name> <kinds>` manifest lines of kernelMsl()'s text, one a kernel.
+fun mslKernelCount(msl: string): int {
+    var count = 0
+    for (line in msl.split("\n")) if (line.startsWith("// abla-kernel ")) count += 1
+    count
+}
+
+fun report(label: string, check: ProbeCheck): bool {
+    if (check.passed) {
+        println("$label: PASS")
+        return true
+    }
+    val error = metalLastError()
+    println(if (error == "") "$label: FAIL: ${check.detail}" else "$label: FAIL: ${check.detail} ($error)")
+    false
+}
+
+fun probeBackend(): bool {
+    var backend = metalBackend(0) ?? return stepFailed("backend", metalLastError())
+    println("backend: created")
+    val version = metalLanguageVersion(backend.macosMajor)
+    if (!backend.ensureLibrary()) return stepFailed("MSL library", metalLastError())
+    println("MSL library: compiled ${mslKernelCount(backend.msl)} kernels as MSL ${version >> 16}.${version & 65535} (${backend.msl.size} bytes of source)")
+    val direct = report("metal_add, $PROBE_ELEMENTS elements", probeAdd(backend, false))
+    val replayed = report("metal_add from a recording", probeAdd(backend, true))
+    val closed = backend.close() || stepFailed("closing the backend", metalLastError())
+    direct && replayed && closed
+}
+
+fun main: int {
+    println("abla-grad Metal probe")
+    val facts = metalDeviceFacts()
+    if (facts.error != "") {
+        stepFailed("device", facts.error)
+        println("FAIL")
+        return 1
+    }
+    println("device: ${facts.name}")
+    println("OS: ${facts.osVersion}")
+    println("Metal 3: ${yesNo(facts.metal3)}")
+    println("Apple7 or later GPU: ${yesNo(facts.apple7)}")
+    println("argument buffers: tier ${facts.argumentBuffersTier + 1}")
+    val passed = probeBackend()
+    println(if (passed) "PASS" else "FAIL")
+    if (passed) 0 else 1
+}
