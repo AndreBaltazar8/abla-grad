@@ -1,0 +1,24 @@
+// The elementwise kernels of the metal kernel set (registry.ab): one thread an element, 256 to a threadgroup. Same
+// math as the CUDA set's (src/kernels/elementwise.ab), within f32 rounding of exp.
+import "abla/kernel"
+
+// The launch names of the kernels below (their entries are metal_<name>).
+val metalAddKernel = "add"
+val metalSiluMulKernel = "silu_mul"
+
+// out[i] = a[i] + b[i] for i < n.
+@kernel
+fun metal_add(a: KernelF32Buffer, b: KernelF32Buffer, out: KernelF32Buffer, n: int) {
+    val i = kernelGlobalId()
+    if (i < n) out.store(i, a.load(i) + b.load(i))
+}
+
+// out[i] = silu(gate[i]) * up[i] for i < n; out may be gate or up.
+@kernel
+fun metal_silu_mul(gate: KernelF32Buffer, up: KernelF32Buffer, out: KernelF32Buffer, n: int) {
+    val i = kernelGlobalId()
+    if (i < n) {
+        val g = gate.load(i)
+        out.store(i, g / (f32(1.0) + kernelExp(-g)) * up.load(i))
+    }
+}

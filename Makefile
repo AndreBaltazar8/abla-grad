@@ -10,6 +10,7 @@ test-host:
 	mkdir -p $(BUILD)
 	$(COMPILER) build tests/backend_interface_test.ab -o $(BUILD)/backend_interface_test --fast --no-cache && $(BUILD)/backend_interface_test
 	$(COMPILER) build tests/platform_test.ab -o $(BUILD)/platform_test --fast --no-cache && $(BUILD)/platform_test
+	$(COMPILER) build tests/kernel_set_test.ab -o $(BUILD)/kernel_set_test --fast --no-cache && $(BUILD)/kernel_set_test
 	$(COMPILER) build tests/ops_test.ab -o $(BUILD)/ops_test --fast --no-cache && $(BUILD)/ops_test
 	$(COMPILER) build tests/compare_test.ab -o $(BUILD)/compare_test --fast --no-cache && $(BUILD)/compare_test
 	tests/compare_cli_test.sh $(COMPILER)
@@ -32,3 +33,13 @@ test-gpu:
 		name=$$(basename $$test .ab); \
 		$(COMPILER) build $$test -o $(BUILD)/$$name --fast --no-cache && $(BUILD)/$$name || exit 1; \
 	done
+
+# The kernel tests that cover the metal kernel set (tests/kernels/metal-tests.txt), with ABLA_GRAD_KERNELS=metal: the
+# Metal kernels compiled to PTX on the CUDA device. Run in `nix-shell shell.nix`.
+.PHONY: test-gpu-metal
+test-gpu-metal:
+	mkdir -p $(BUILD)
+	count=0; for name in $$(sed 's/#.*//' tests/kernels/metal-tests.txt); do \
+		$(COMPILER) build tests/kernels/$$name.ab -o $(BUILD)/$$name --fast --no-cache && ABLA_GRAD_KERNELS=metal $(BUILD)/$$name || exit 1; \
+		count=$$((count + 1)); \
+	done; echo "metal kernel set: $$count kernel tests passed"

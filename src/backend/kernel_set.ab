@@ -1,0 +1,20 @@
+// Which kernel set a CUDA backend launches, from ABLA_GRAD_KERNELS: "cuda" (the default), the CUDA registry in
+// cuda.ab; or "metal", the Metal kernel set (src/kernels/metal/registry.ab) compiled to PTX, so the Metal kernels run
+// the same tests and gates on a CUDA device as on Apple GPUs.
+import "abla/process/environment"
+
+val KERNEL_SET_VARIABLE = "ABLA_GRAD_KERNELS"
+val KERNEL_SET_CUDA = "cuda"
+val KERNEL_SET_METAL = "metal"
+
+// The selected set's name, or "" with `error` saying what is wrong with the setting.
+class KernelSetChoice(val name: string, val error: string = "")
+
+// Unset (or empty) selects the cuda set; any value but the two names is an error, not a fallback.
+fun kernelSetParse(value: string): KernelSetChoice {
+    if (value == "" || value == KERNEL_SET_CUDA) return KernelSetChoice(KERNEL_SET_CUDA)
+    if (value == KERNEL_SET_METAL) return KernelSetChoice(KERNEL_SET_METAL)
+    KernelSetChoice("", "$KERNEL_SET_VARIABLE must be $KERNEL_SET_CUDA or $KERNEL_SET_METAL (got $value)")
+}
+
+fun kernelSetFromEnvironment(): KernelSetChoice = kernelSetParse(processEnvironmentOr(KERNEL_SET_VARIABLE, ""))

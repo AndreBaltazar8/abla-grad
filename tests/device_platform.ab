@@ -1,7 +1,19 @@
-// The platform the device tests and benches run on.
+// The platform the device tests and benches run on, and the kernel set they test.
+import "../src/backend/kernel_set.ab"
 import "../src/backend/platform.ab"
 import "../src/backend/cuda_platform.ab"
+import "../src/kernels/metal/registry.ab"
 
 private val devicePlatform = cudaPlatform()
 
 fun testPlatform(): Platform = devicePlatform
+
+// Whether the kernel set under test has `kernel`. The cuda set has every launch name; the metal set has those its
+// registry lists so far, and a test leaves out (and names) the kernels it lacks. Only tests listed in
+// tests/kernels/metal-tests.txt run with the metal set (make test-gpu-metal).
+fun testSetHas(kernel: string): bool = testPlatform().kernelSet() != KERNEL_SET_METAL || metalKernelSpec(kernel) != null
+
+// Bit-exact checks against the CUDA kernels' own summation order (an Abla kernel against the CUDA C one, nvcc's
+// contractions) hold for the cuda set only: with any other set a test checks those results against its FP64 reference
+// with tolerance instead.
+fun testCudaOrder(): bool = testPlatform().kernelSet() == KERNEL_SET_CUDA

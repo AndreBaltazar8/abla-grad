@@ -1,6 +1,8 @@
 import "../kernels/kv_layout.ab"
 import "backend.ab"
+import "kernel_set.ab"
 import "platform.ab"
+import "../kernels/metal/registry.ab"
 import "../kernels/matvec_f32.ab"
 import "../kernels/elementwise.ab"
 import "../kernels/inkling_small.ab"
@@ -62,6 +64,7 @@ private trusted noescape extern:"c" fun cuMemcpyDtoH_v2(destination: i64*, sourc
 private trusted noescape extern:"c" fun cuModuleLoadData(module: i64*, data: i64*): i32
 private trusted noescape extern:"c" fun cuModuleUnload(module: i64*): i32
 private trusted noescape extern:"c" fun cuModuleGetFunction(function: i64*, module: i64*, name: cstring): i32
+private trusted noescape extern:"c" fun cuFuncSetAttribute(function: i64*, attribute: i32, value: i32): i32
 private trusted noescape extern:"c" fun cuLaunchKernel(
     function: i64*, gridX: u32, gridY: u32, gridZ: u32,
     blockX: u32, blockY: u32, blockZ: u32, sharedBytes: u32,
@@ -93,6 +96,17 @@ fun cudaLastError(): string = cudaError
 fun cudaLastAllocationError(): string = cudaAllocationError
 fun cudaLastDiagnostic(): string = if (cudaAllocationError != "") cudaAllocationError else cudaError
 fun cudaClearAllocationError(): void { cudaAllocationError = "" }
+
+private var cudaKernelChoice: KernelSetChoice? = null
+
+// The kernel set from ABLA_GRAD_KERNELS, read once per process (its first backend's), so every backend runs the same set.
+fun cudaKernelSet(): KernelSetChoice {
+    val known = cudaKernelChoice
+    if (known != null) return known
+    val choice = kernelSetFromEnvironment()
+    cudaKernelChoice = choice
+    choice
+}
 
 private fun cudaStatus(status: i32, call: string, outOfMemory: i32 = 2): bool {
     if (status == 0) return true
@@ -1188,10 +1202,12 @@ class CudaBackend(
     var forked: int = 0,
     var currentBranch: int = 0,
     val modules: array<CudaModule> = [],
-    val imageCache: CudaImageCache? = null
+    val imageCache: CudaImageCache? = null,
+    // Launches come from the metal kernel set (ABLA_GRAD_KERNELS=metal), which has no FP8 KV kernels.
+    val metalKernels: bool = false
 ) : Backend {
     fun name(): string = "cuda"
-    fun supportsFp8Kv(): bool = this.architecture == "compute_89"
+    fun supportsFp8Kv(): bool = !this.metalKernels && this.architecture == "compute_89"
 
     trusted fun pushContext(): bool {
         if (this.context == 0) {
@@ -1487,46 +1503,47 @@ class CudaBackend(
         loaded
     }
 
-    trusted fun loadImage(spec: CudaKernelSpec, image: CudaImage): CudaFunction? {
+    trusted fun loadImage(name: string, source: string, abla: bool, image: CudaImage): CudaFunction? {
         val module = nativePointerCell(nativeNullPointer())
         val data = if (image.cubin) nativeStringDataAddress(image.bytes) else nativeCStringAddress(image.bytes)
         if (!cudaStatus(cuModuleLoadData(module.address, nativePointerFromAddress(data)), "cuModuleLoadData")) return null
         val handle = module.load()
-        val loaded = this.bindFunction(spec.name, handle)
+        val loaded = this.bindFunction(name, handle)
         if (loaded == null) {
             cuModuleUnload(handle)
             return null
         }
-        this.modules.append(CudaModule(spec.source, spec.abla, nativePointerAddress(handle)))
+        this.modules.append(CudaModule(source, abla, nativePointerAddress(handle)))
         loaded
     }
 
-    trusted fun loadKernel(spec: CudaKernelSpec): CudaFunction? {
-        for (function in this.functions) if (function.name == spec.name) return function
+    // Entry point `name` of the CUDA C `source`, or of kernelPtx() for an Abla kernel (`abla`).
+    trusted fun loadKernel(name: string, source: string, abla: bool): CudaFunction? {
+        for (function in this.functions) if (function.name == name) return function
         // NVRTC compiles all entry points in a source. Resolve later symbols
         // from that same module instead of compiling and loading it again.
         // Compiler-emitted Abla kernels likewise share kernelPtx().
         for (module in this.modules) {
-            if (module.abla == spec.abla && (spec.abla || module.source == spec.source)) {
-                return this.bindFunction(spec.name, nativePointerFromAddress(module.handle))
+            if (module.abla == abla && (abla || module.source == source)) {
+                return this.bindFunction(name, nativePointerFromAddress(module.handle))
             }
         }
-        val source = if (spec.abla) kernelPtx() else spec.source
+        val text = if (abla) kernelPtx() else source
         val cache = this.imageCache
-        val key = if (cache != null) cache.key(source, spec.abla) else ""
+        val key = if (cache != null) cache.key(text, abla) else ""
         if (cache != null) {
             val previous = cache.read(key)
             if (previous != null) {
-                val cached = this.loadImage(spec, previous)
+                val cached = this.loadImage(name, source, abla, previous)
                 if (cached != null) return cached
                 cudaClearAllocationError()
             }
         }
-        val ptx = if (spec.abla) source else cudaCompilePtx(source, "${spec.name}.cu", this.architecture) ?? return null
+        val ptx = if (abla) text else cudaCompilePtx(text, "${name}.cu", this.architecture) ?? return null
         if (cache != null) {
-            val cubin = cudaLinkPtx(spec.name, ptx)
+            val cubin = cudaLinkPtx(name, ptx)
             if (cubin != null) {
-                val linked = this.loadImage(spec, cubin)
+                val linked = this.loadImage(name, source, abla, cubin)
                 if (linked != null) {
                     cache.write(key, cubin)
                     return linked
@@ -1537,7 +1554,7 @@ class CudaBackend(
         // Some PTX images can be loaded directly even when the linker cannot
         // turn them into a standalone cubin.
         val image = CudaImage(ptx)
-        val loaded = this.loadImage(spec, image) ?? return null
+        val loaded = this.loadImage(name, source, abla, image) ?? return null
         if (cache != null) cache.write(key, image)
         loaded
     }
@@ -1548,21 +1565,47 @@ class CudaBackend(
         if ((this.recording || debug.always) && debug.skipKernels.size > 0) {
             for (skipped in debug.skipKernels) if (skipped == kernel) return true
         }
+        if (this.metalKernels) return this.launchMetal(kernel, args, problem)
         val spec = cudaKernelSpec(kernel)
         if (spec == null || !cudaLaunchShape(spec, args, problem)) {
             cudaError = "unknown CUDA kernel or invalid launch shape or arguments"
             return false
         }
+        val words = if (spec.abla) cudaAblaKernelWords(spec, args) else args.words
+        this.run(kernel, spec.name, spec.source, spec.abla, words,
+            (problem[0] + spec.itemsPerBlock - 1) / spec.itemsPerBlock, if (spec.problemDimensions == 2) problem[1] else 1,
+            spec.blockX, 0)
+    }
+
+    // A launch from the metal kernel set: the Metal kernel's entry in kernelPtx(), its spec's argument expansion and
+    // launch size. A name the set lacks fails here; it never runs the CUDA set's kernel of that name.
+    trusted fun launchMetal(kernel: string, args: KernelArgs, problem: array<int>): bool {
+        val checked = metalLaunchCheck(kernel, args, problem)
+        val spec = checked.spec
+        val geometry = checked.geometry
+        if (spec == null || geometry == null) {
+            cudaError = checked.error
+            return false
+        }
+        this.run(kernel, spec.entry, "", true, metalKernelWords(spec, args), geometry.gridX, geometry.gridY,
+            geometry.threads, geometry.dynamicSharedBytes)
+    }
+
+    // Queues entry `entry` (loadKernel) under launch name `kernel` with its parameter words, on the current branch's stream.
+    trusted fun run(kernel: string, entry: string, source: string, abla: bool, words: array<int>, gridX: int, gridY: int,
+        blockX: int, sharedBytes: int): bool {
+        val debug = cudaDebug
         if (!this.pushContext()) return false
         if (!this.ensureStream()) {
             this.popContext()
             return false
         }
-        val function = this.loadKernel(spec)
+        val function = this.loadKernel(entry, source, abla)
         var ok = false
-        if (function != null) {
+        // Dynamic shared memory past the default 48 KB needs the function's opt-in (attribute 8, the maximum).
+        if (function != null && (sharedBytes <= 49152 ||
+            cudaStatus(cuFuncSetAttribute(nativePointerFromAddress(function.handle), 8, i32(sharedBytes)), "cuFuncSetAttribute"))) {
             // The driver consumes the parameter bytes during cuLaunchKernel.
-            val words = if (spec.abla) cudaAblaKernelWords(spec, args) else args.words
             val values = nativeByteBuffer(words.size * 8)
             val pointers = nativeByteBuffer(words.size * 8)
             val base = nativePointerAddress(values.address)
@@ -1570,15 +1613,13 @@ class CudaBackend(
                 values.storeI64(index * 8, words[index])
                 pointers.storePointer(index * 8, nativePointerFromAddress(base + index * 8))
             }
-            val gridX = u32((problem[0] + spec.itemsPerBlock - 1) / spec.itemsPerBlock)
-            val gridY = u32(if (spec.problemDimensions == 2) problem[1] else 1)
             var timed = 0
             if (debug.timeKernels) {
                 cuStreamSynchronize(nativePointerFromAddress(this.stream))
                 timed = monotonicNanoseconds()
             }
             ok = cudaStatus(cuLaunchKernel(nativePointerFromAddress(function.handle),
-                gridX, gridY, 1, u32(spec.blockX), 1, 1, 0,
+                u32(gridX), u32(gridY), 1, u32(blockX), 1, 1, u32(sharedBytes),
                 nativePointerFromAddress(if (this.currentBranch == 0) this.stream else this.sideStreams[this.currentBranch - 1]),
                 pointers.address, nativeNullPointer()), "cuLaunchKernel")
             if (debug.timeKernels) {
@@ -1656,6 +1697,11 @@ private fun cudaLaunchShape(spec: CudaKernelSpec, args: KernelArgs, problem: arr
 }
 
 trusted fun cudaBackend(ordinal: i32 = 0): CudaBackend? {
+    val kernels = cudaKernelSet()
+    if (kernels.error != "") {
+        cudaError = kernels.error
+        return null
+    }
     val device = nativeI64Cell(0)
     val major = nativeI64Cell(0)
     val minor = nativeI64Cell(0)
@@ -1671,6 +1717,7 @@ trusted fun cudaBackend(ordinal: i32 = 0): CudaBackend? {
         return null
     }
     val architecture = "compute_${major.load()}${minor.load()}"
-    val backend = CudaBackend(address, architecture, imageCache = cudaImageCache(architecture))
+    val backend = CudaBackend(address, architecture, imageCache = cudaImageCache(architecture),
+        metalKernels = kernels.name == KERNEL_SET_METAL)
     backend
 }

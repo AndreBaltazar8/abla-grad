@@ -5,11 +5,13 @@ import "abla/io"
 import "abla/text"
 import "abla/unsafe/memory"
 import "../src/backend/backend.ab"
+import "../src/backend/kernel_set.ab"
 import "../src/backend/platform.ab"
 import "../src/backend/cuda_platform.ab"
 
 class FakePlatform(var hashes: int = 0, var answer: string? = null) : Platform {
     fun name(): string = "fake"
+    fun kernelSet(): string = "cuda"
     fun createBackend(ordinal: int): Backend? = null
     fun closeBackend(backend: Backend): bool = false
     fun lastError(): string = "no fake device"
@@ -54,6 +56,8 @@ fun main: int {
     }
     val linux = cudaPlatform()
     if (linux.name() != "CUDA") return fail("the Linux platform is named ${linux.name()}")
+    if (linux.kernelSet() != kernelSetFromEnvironment().name)
+        return fail("the Linux platform runs the kernel set ${linux.kernelSet()}, not ABLA_GRAD_KERNELS's")
     for (input in inputs) {
         val digest = linuxDigest(linux, input)
         // A kernel without AF_ALG hashing answers null, and the callers fall back to the standard library.

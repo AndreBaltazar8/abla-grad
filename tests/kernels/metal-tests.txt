@@ -1,0 +1,5 @@
+# The kernel tests (tests/kernels/<name>.ab) that run with the metal kernel set: make test-gpu-metal runs each with
+# ABLA_GRAD_KERNELS=metal. A test listed here checks every kernel the metal registry (src/kernels/metal/registry.ab)
+# has and names those it lacks (testSetHas). Bit-exact checks against the CUDA kernels' own order run only with the cuda
+# set (testCudaOrder); with the metal set the same results are checked against the FP64 references with tolerance.
+elementwise_test

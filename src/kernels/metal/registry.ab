@@ -1,0 +1,118 @@
+// The metal kernel set: Abla `@kernel`s tuned for Apple GPUs (32-wide SIMD groups, threadgroup memory) under the CUDA
+// registry's launch names, argument order and kinds, and `problem` meaning (src/backend/cuda.ab), so the model layer
+// launches them unchanged. MetalBackend runs them from kernelMsl(); CudaBackend runs them from kernelPtx() with
+// ABLA_GRAD_KERNELS=metal (src/backend/kernel_set.ab). Both expand the arguments and size the launch from the specs
+// here. A launch name missing from this registry is an error, never a fall back to another set.
+import "../../backend/backend.ab"
+import "elementwise.ab"
+
+// One launch's size: gridX x gridY threadgroups of `threads` threads, with `dynamicSharedBytes` of dynamic threadgroup
+// memory.
+class MetalKernelGeometry(val gridX: int, val gridY: int, val threads: int, val dynamicSharedBytes: int = 0)
+
+class MetalKernelSpec(
+    // The launch name, as in the CUDA registry.
+    val name: string,
+    // The Abla kernel's name, which is its PTX entry and its MSL `kernel void` (metal_<name>, apart from the CUDA set's
+    // Abla kernels in the same module).
+    val entry: string,
+    val argumentKinds: array<int>,
+    // The invariants the CUDA registry checks for this name, which the model layer relies on.
+    val validate: (KernelArgs, array<int>) -> bool,
+    // The launch size for a problem that passed the checks.
+    val geometry: (array<int>) -> MetalKernelGeometry,
+    val problemDimensions: int = 1,
+    // The one pointer argument that may be null (u64 0, an empty buffer to the kernel), or -1.
+    val nullablePointer: int = -1,
+    // The bytes of one element of each pointer argument by position (0 or missing: 4), for its element count.
+    val elementBytes: array<int> = []
+)
+
+fun metalKernel(name: string, argumentKinds: array<int>, validate: (KernelArgs, array<int>) -> bool,
+    geometry: (array<int>) -> MetalKernelGeometry, problemDimensions: int = 1, nullablePointer: int = -1,
+    elementBytes: array<int> = []): MetalKernelSpec =
+    MetalKernelSpec(name, "metal_$name", argumentKinds, validate, geometry, problemDimensions, nullablePointer, elementBytes)
+
+// ---- geometry ----
+
+// ceil(problem[0] / itemsPerGroup) groups of `threads` (by problem[1] for a 2D problem).
+fun metalGroups(problem: array<int>, itemsPerGroup: int, threads: int, dynamicSharedBytes: int = 0): MetalKernelGeometry =
+    MetalKernelGeometry((problem[0] + itemsPerGroup - 1) / itemsPerGroup, if (problem.size == 2) problem[1] else 1, threads,
+        dynamicSharedBytes)
+
+// One thread an element, 256 to a group.
+fun metalElementwiseGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 256, 256)
+
+// ---- validators (the CUDA registry's, by argument position) ----
+
+fun metalCountIsLast3(args: KernelArgs, problem: array<int>): bool = args.words[3] == problem[0]
+
+// ---- the registry ----
+
+private val metalArgsBinary = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
+
+val metalKernelSpecs = [
+    // elementwise.ab
+    metalKernel(metalAddKernel, metalArgsBinary, metalCountIsLast3, metalElementwiseGeometry),
+    metalKernel(metalSiluMulKernel, metalArgsBinary, metalCountIsLast3, metalElementwiseGeometry)
+]
+
+fun metalKernelSpec(name: string): MetalKernelSpec? {
+    for (spec in metalKernelSpecs) if (spec.name == name) return spec
+    null
+}
+
+fun metalMissingKernelMessage(name: string): string = "the metal kernel set has no kernel $name"
+
+// The checks every launch passes before its spec's validator (the CUDA backend's cudaLaunchShape): the problem's rank
+// and range, one argument of the spec's kind for each parameter, non-null pointers except the nullable one, u32 and
+// i32 values in range.
+fun metalLaunchShape(spec: MetalKernelSpec, args: KernelArgs, problem: array<int>): bool {
+    if (problem.size != spec.problemDimensions || problem[0] < 1 || problem[0] > 4294967295 ||
+        args.words.size != spec.argumentKinds.size || args.kinds.size != spec.argumentKinds.size ||
+        args.extents.size != spec.argumentKinds.size) return false
+    if (spec.problemDimensions == 2 && (problem[1] < 1 || problem[1] > 65535)) return false
+    for (index in 0 until spec.argumentKinds.size) {
+        val kind = spec.argumentKinds[index]
+        val actual = args.kinds[index]
+        val word = args.words[index]
+        val nullPointer = index == spec.nullablePointer && actual == KERNEL_ARG_U64 && word == 0
+        if ((!nullPointer && (actual != kind || (kind == KERNEL_ARG_POINTER && word == 0))) ||
+            (kind == KERNEL_ARG_U32 && (word < 0 || word > 4294967295)) ||
+            (kind == KERNEL_ARG_I32 && (word < -2147483648 || word > 2147483647))) return false
+    }
+    spec.validate(args, problem)
+}
+
+// A launch size both targets accept: Metal's 1024 threads a threadgroup and CUDA's grid limits.
+fun metalGeometryFits(geometry: MetalKernelGeometry): bool =
+    geometry.gridX >= 1 && geometry.gridX <= 2147483647 && geometry.gridY >= 1 && geometry.gridY <= 65535 &&
+        geometry.threads >= 1 && geometry.threads <= 1024 && geometry.dynamicSharedBytes >= 0
+
+// The kernel's parameter words in its order: a pointer becomes its address and its element count (elementBytes), a
+// null pointer (0, 0), anything else its one word. This is the PTX parameter list and the order of the MSL argument
+// struct's fields.
+fun metalKernelWords(spec: MetalKernelSpec, args: KernelArgs): array<int> {
+    val words: array<int> = []
+    for (index in 0 until args.words.size) {
+        words.append(args.words[index])
+        if (spec.argumentKinds[index] == KERNEL_ARG_POINTER) {
+            val element = if (index < spec.elementBytes.size && spec.elementBytes[index] > 0) spec.elementBytes[index] else 4
+            words.append(if (args.kinds[index] == KERNEL_ARG_POINTER) args.extents[index] / element else 0)
+        }
+    }
+    words
+}
+
+// A launch looked up and checked: its spec and size, or null ones with `error` naming the kernel and the set.
+class MetalLaunchCheck(val spec: MetalKernelSpec?, val geometry: MetalKernelGeometry?, val error: string)
+
+fun metalLaunchCheck(kernel: string, args: KernelArgs, problem: array<int>): MetalLaunchCheck {
+    val spec = metalKernelSpec(kernel) ?? return MetalLaunchCheck(null, null, metalMissingKernelMessage(kernel))
+    if (!metalLaunchShape(spec, args, problem))
+        return MetalLaunchCheck(null, null, "invalid launch shape or arguments for kernel $kernel of the metal kernel set")
+    val geometry = spec.geometry(problem)
+    if (!metalGeometryFits(geometry))
+        return MetalLaunchCheck(null, null, "kernel $kernel of the metal kernel set has no valid launch size for this problem")
+    MetalLaunchCheck(spec, geometry, "")
+}

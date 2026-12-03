@@ -1,4 +1,5 @@
-// The Linux platform: CUDA devices (cuda.ab) and the kernel's AF_ALG socket for cache hashes (cache_hash.ab).
+// The Linux platform: CUDA devices (cuda.ab) running the kernel set ABLA_GRAD_KERNELS selects, and the kernel's AF_ALG
+// socket for cache hashes (cache_hash.ab).
 import "backend.ab"
 import "cuda.ab"
 import "platform.ab"
@@ -6,6 +7,7 @@ import "../cache_hash.ab"
 
 class CudaPlatform : Platform {
     fun name(): string = "CUDA"
+    fun kernelSet(): string = cudaKernelSet().name
     fun createBackend(ordinal: int): Backend? = cudaBackend(i32(ordinal))
     fun closeBackend(backend: Backend): bool {
         val cuda = backend as? CudaBackend

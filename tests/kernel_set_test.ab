@@ -1,0 +1,126 @@
+// The kernel-set switch without a device: ABLA_GRAD_KERNELS values, the metal registry's launch checks, its
+// (address, count) argument expansion and its diagnostic for a launch name the set lacks.
+import "abla/io"
+import "abla/text"
+import "../src/backend/backend.ab"
+import "../src/backend/kernel_set.ab"
+import "../src/kernels/metal/registry.ab"
+
+fun fail(message: string): int {
+    println("kernel set test FAILED: $message")
+    1
+}
+
+fun sameWords(got: array<int>, expected: array<int>): bool {
+    if (got.size != expected.size) return false
+    for (i in 0 until got.size) if (got[i] != expected[i]) return false
+    true
+}
+
+fun listed(words: array<int>): string {
+    val parts: array<string> = []
+    for (word in words) parts.append("$word")
+    "[" + parts.join(", ") + "]"
+}
+
+fun anyShape(args: KernelArgs, problem: array<int>): bool = true
+
+fun oneGroup(problem: array<int>): MetalKernelGeometry = MetalKernelGeometry(1, 1, 32)
+
+val P = KERNEL_ARG_POINTER
+val U = KERNEL_ARG_U32
+val F = KERNEL_ARG_F32
+val ONE_AND_A_HALF = 0x3fc00000
+
+fun parsing(): string {
+    for (value in ["", "cuda"]) {
+        val choice = kernelSetParse(value)
+        if (choice.name != KERNEL_SET_CUDA || choice.error != "") return "\"$value\" selects ${choice.name} (${choice.error})"
+    }
+    val metal = kernelSetParse("metal")
+    if (metal.name != KERNEL_SET_METAL || metal.error != "") return "metal selects ${metal.name} (${metal.error})"
+    for (value in ["bogus", "CUDA", " metal"]) {
+        val choice = kernelSetParse(value)
+        if (choice.name != "" || choice.error != "ABLA_GRAD_KERNELS must be cuda or metal (got $value)")
+            return "\"$value\" gives ${choice.name} and \"${choice.error}\""
+    }
+    ""
+}
+
+fun expansion(): string {
+    // Element sizes by position: a byte buffer, the default 4 bytes (0), and two-byte elements.
+    val spec = MetalKernelSpec("probe", "metal_probe", [P, P, P, U, F], anyShape, oneGroup, nullablePointer = 1,
+        elementBytes = [1, 0, 2])
+    val args = KernelArgs([P, P, P, U, F], [4096, 8192, 12288, 7, ONE_AND_A_HALF], [100, 64, 30, 0, 0])
+    if (!sameWords(metalKernelWords(spec, args), [4096, 100, 8192, 16, 12288, 15, 7, ONE_AND_A_HALF]))
+        return "pointers do not expand to (address, element count) in order: ${listed(metalKernelWords(spec, args))}"
+    // The nullable pointer passed as u64 0: an empty buffer.
+    val absent = KernelArgs([P, KERNEL_ARG_U64, P, U, F], [4096, 0, 12288, 7, ONE_AND_A_HALF], [100, 0, 30, 0, 0])
+    if (!metalLaunchShape(spec, absent, [3])) return "a null nullable pointer is refused"
+    if (!sameWords(metalKernelWords(spec, absent), [4096, 100, 0, 0, 12288, 15, 7, ONE_AND_A_HALF]))
+        return "a null nullable pointer does not expand to (0, 0): ${listed(metalKernelWords(spec, absent))}"
+    // A KernelBuffers<KernelF32Buffer, 3> parameter takes three pointer arguments: three pairs in source order.
+    val buffers = MetalKernelSpec("buffers", "metal_buffers", [P, P, P, U], anyShape, oneGroup)
+    val three = KernelArgs([P, P, P, U], [256, 512, 768, 9], [40, 80, 120, 0])
+    if (!sameWords(metalKernelWords(buffers, three), [256, 10, 512, 20, 768, 30, 9]))
+        return "a KernelBuffers argument list does not expand in order: ${listed(metalKernelWords(buffers, three))}"
+    ""
+}
+
+fun shapes(): string {
+    val spec = MetalKernelSpec("probe", "metal_probe", [P, P, P, U, F], anyShape, oneGroup, nullablePointer = 1)
+    val good = KernelArgs([P, P, P, U, F], [4096, 8192, 12288, 7, ONE_AND_A_HALF], [100, 64, 30, 0, 0])
+    if (!metalLaunchShape(spec, good, [3])) return "a valid launch is refused"
+    val nullFirst = KernelArgs([P, KERNEL_ARG_U64, P, U, F], [4096, 0, 12288, 7, ONE_AND_A_HALF], [100, 0, 30, 0, 0])
+    val nonNullable = MetalKernelSpec("probe", "metal_probe", [P, P, P, U, F], anyShape, oneGroup, nullablePointer = 0)
+    if (metalLaunchShape(nonNullable, nullFirst, [3])) return "a null pointer outside the nullable index is accepted"
+    val zeroAddress = KernelArgs([P, P, P, U, F], [4096, 0, 12288, 7, ONE_AND_A_HALF], [100, 64, 30, 0, 0])
+    if (metalLaunchShape(nonNullable, zeroAddress, [3])) return "a pointer argument at address 0 is accepted"
+    if (metalLaunchShape(spec, good, [3, 1])) return "a 2D problem for a 1D kernel is accepted"
+    if (metalLaunchShape(spec, good, [0])) return "an empty problem is accepted"
+    val wide = KernelArgs([P, P, P, U, F], [4096, 8192, 12288, 4294967296, ONE_AND_A_HALF], [100, 64, 30, 0, 0])
+    if (metalLaunchShape(spec, wide, [3])) return "a u32 argument out of range is accepted"
+    val wrongKind = KernelArgs([P, P, P, U, U], [4096, 8192, 12288, 7, 1], [100, 64, 30, 0, 0])
+    if (metalLaunchShape(spec, wrongKind, [3])) return "a u32 where the kernel takes an f32 is accepted"
+    val short = KernelArgs([P, P, P, U], [4096, 8192, 12288, 7], [100, 64, 30, 0])
+    if (metalLaunchShape(spec, short, [3])) return "a missing argument is accepted"
+    val planar = MetalKernelSpec("planar", "metal_planar", [U], anyShape, oneGroup, problemDimensions = 2)
+    val count = KernelArgs([U], [1], [0])
+    if (!metalLaunchShape(planar, count, [3, 65535])) return "a 2D launch with 65535 rows is refused"
+    if (metalLaunchShape(planar, count, [3, 65536]) || metalLaunchShape(planar, count, [3, 0]))
+        return "a 2D launch with problem[1] outside 1..65535 is accepted"
+    ""
+}
+
+fun registry(): string {
+    val names: array<string> = []
+    for (spec in metalKernelSpecs) {
+        if (spec.entry != "metal_${spec.name}") return "${spec.name} has the entry ${spec.entry}"
+        for (name in names) if (name == spec.name) return "${spec.name} is registered twice"
+        names.append(spec.name)
+    }
+    for (name in ["add", "silu_mul"]) {
+        val spec = metalKernelSpec(name)
+        if (spec == null) return "the metal set has no $name"
+        if (!sameWords(spec.argumentKinds, [P, P, P, U])) return "$name does not take the CUDA registry's (a, b, out, n)"
+        val args = KernelArgs([P, P, P, U], [4096, 8192, 12288, 1000], [4000, 4000, 4000, 0])
+        val checked = metalLaunchCheck(name, args, [1000])
+        val geometry = checked.geometry
+        if (checked.spec == null || checked.error != "" || geometry == null) return "a valid $name launch is refused: ${checked.error}"
+        if (geometry.gridX != 4 || geometry.gridY != 1 || geometry.threads != 256 || geometry.dynamicSharedBytes != 0)
+            return "$name over 1000 items runs ${geometry.gridX}x${geometry.gridY} groups of ${geometry.threads}"
+        val mismatched = metalLaunchCheck(name, KernelArgs([P, P, P, U], [4096, 8192, 12288, 999], [4000, 4000, 4000, 0]), [1000])
+        if (mismatched.spec != null || mismatched.error != "invalid launch shape or arguments for kernel $name of the metal kernel set")
+            return "$name with n != problem[0] gives \"${mismatched.error}\""
+    }
+    val missing = metalLaunchCheck("rmsnorm", KernelArgs([P, P, P, U, F], [4096, 0, 8192, 16, ONE_AND_A_HALF], [64, 0, 64, 0, 0]), [1])
+    if (missing.spec != null || missing.error != "the metal kernel set has no kernel rmsnorm")
+        return "a launch name the set lacks gives \"${missing.error}\""
+    ""
+}
+
+fun main: int {
+    for (check in [parsing(), expansion(), shapes(), registry()]) if (check != "") return fail(check)
+    println("kernel set test passed (${metalKernelSpecs.size} metal kernels)")
+    0
+}

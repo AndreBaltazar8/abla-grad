@@ -24,6 +24,9 @@ class KernelDebug(
 interface Platform {
     // The backend's name in messages ("CUDA").
     fun name(): string
+    // The kernel set its backends launch: "cuda" or "metal" (src/backend/kernel_set.ab), "" when the setting is invalid
+    // (createBackend then fails saying why).
+    fun kernelSet(): string
     // A backend on device `ordinal`, or null with lastError() saying why.
     fun createBackend(ordinal: int): Backend?
     // Releases a backend made by createBackend; false while it still owns device buffers.
