@@ -6,7 +6,7 @@ import "abla/process/time"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "../../src/fuse/reference.ab"
 import "../../src/kernels/fused_gate_up_situ.ab"
 import "support.ab"
@@ -105,8 +105,8 @@ trusted fun run(var backend: Backend): bool {
 }
 
 fun main: int {
-    var backend = cudaBackend() ?? return 1
+    var backend = testPlatform().createBackend(0) ?? return 1
     if (run(backend)) return 0
-    eprintln("fused gate/up + SiTU: ${cudaLastError()}")
+    eprintln("fused gate/up + SiTU: ${testPlatform().lastError()}")
     1
 }

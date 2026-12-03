@@ -1,0 +1,7 @@
+// The platform the device tests and benches run on.
+import "../src/backend/platform.ab"
+import "../src/backend/cuda_platform.ab"
+
+private val devicePlatform = cudaPlatform()
+
+fun testPlatform(): Platform = devicePlatform

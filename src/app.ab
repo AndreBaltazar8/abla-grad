@@ -1,0 +1,43 @@
+// The program behind every target's entry: parses the command line and runs the command on `platform`.
+import "abla/io"
+import "abla/process/arguments"
+import "backend/platform.ab"
+import "cli/compare.ab"
+import "cli/info.ab"
+import "cli/logits.ab"
+import "cli/tokenize.ab"
+import "cli/compare_tensors.ab"
+import "cli/logits_prefill.ab"
+import "cli/generate.ab"
+import "cli/spec_accept.ab"
+import "cli/spec_bench.ab"
+import "cli/spec_check.ab"
+import "cli/chat_session.ab"
+import "serve/server.ab"
+import "cli/decode_bench.ab"
+
+// Commands: compare, info; tokenize and logits arrive with the tokenizer (ablac-90) and the model graph.
+fun appMain(platform: Platform): int {
+    platformUseForCaches(platform)
+    val args: array<string> = []
+    for (index in 1 until processArgumentCount()) args.append(processArgument(index))
+    val command = if (processArgumentCount() > 0) processArgument(0) else ""
+    if (command == "compare") return cmdCompare(args)
+    if (command == "info") return cmdInfo(args)
+    if (command == "logits") return cmdLogits(platform, args)
+    if (command == "tokenize") return cmdTokenize(args)
+    if (command == "prefill-bench") return cmdPrefillBench(platform, args)
+    if (command == "verify-check") return cmdVerifyCheck(platform, args)
+    if (command == "verify-argmax") return cmdVerifyArgmax(platform, args)
+    if (command == "verify-bench") return cmdVerifyBench(platform, args)
+    if (command == "generate") return cmdGenerate(platform, args)
+    if (command == "spec-accept") return cmdSpecAccept(platform, args)
+    if (command == "spec-bench") return cmdSpecBench(platform, args)
+    if (command == "spec-check") return cmdSpecCheck(platform, args)
+    if (command == "chat") return cmdChat(platform, args)
+    if (command == "serve") return cmdServe(platform, args)
+    if (command == "decode-bench") return cmdDecodeBench(platform, args)
+    if (command == "compare-tensors") return cmdCompareTensors(args)
+    println("abla-grad: commands: compare <oracle.grdl> <ours.grdl> [--tolerances file]\n       abla-grad info <model.gguf>   (tokenize, logits, generate; see README.md)")
+    if (command == "") 0 else 2
+}

@@ -1,5 +1,5 @@
-// Use the Linux hash socket for large local cache keys when it is available.
-import "abla/crypto"
+// The Linux hash socket for large local cache keys, when it is available. Reached through the Linux platform
+// (src/backend/cuda_platform.ab), which the cache code calls through cacheSha256 (src/backend/platform.ab).
 import "abla/sys/linux"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
@@ -41,6 +41,3 @@ trusted fun kernelSha256Memory(address: int, size: int): string? {
     output.close()
     null
 }
-
-trusted fun cacheSha256(bytes: string): string =
-    kernelSha256Memory(nativeStringDataAddress(bytes), bytes.size) ?? sha256(bytes)

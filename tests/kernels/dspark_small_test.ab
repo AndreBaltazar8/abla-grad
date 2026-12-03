@@ -2,7 +2,7 @@ import "abla/io"
 import "abla/float"
 import "abla/math"
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "device_test_support.ab"
 import "support.ab"
 
@@ -56,9 +56,9 @@ private fun checkMarkov(var backend: Backend): bool {
 }
 
 fun main: int {
-    var backend = cudaBackend() ?? return 1
+    var backend = testPlatform().createBackend(0) ?? return 1
     if (!checkMix(backend) || !checkMarkov(backend)) {
-        eprintln("DSpark kernel test failed: ${cudaLastError()}")
+        eprintln("DSpark kernel test failed: ${testPlatform().lastError()}")
         return 1
     }
     println("DSpark tap mix and Markov head match the CPU reference")

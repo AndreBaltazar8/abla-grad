@@ -9,7 +9,7 @@ import "abla/float"
 import "abla/float/text"
 import "abla/process/time"
 import "../backend/backend.ab"
-import "../backend/cuda.ab"
+import "../backend/platform.ab"
 import "../gguf/reader.ab"
 import "../model/inkling.ab"
 import "../model/inkling_config.ab"
@@ -45,7 +45,7 @@ private fun chatHelp(): void {
     println("  /help    this text")
 }
 
-fun cmdChat(args: array<string>): int {
+fun cmdChat(platform: Platform, args: array<string>): int {
     var modelPath = ""
     var tokenizerPath = ""
     var drafterPath = ""
@@ -104,10 +104,10 @@ fun cmdChat(args: array<string>): int {
     val stops = generationStops(file, tokenizer, architecture)
     val idThinking = chatSpecialId(tokenizer, "<|content_thinking|>")
     val idText = chatSpecialId(tokenizer, "<|content_text|>")
-    var backend = cudaBackend() ?? return chatFail(cudaLastError())
+    var backend = platform.createBackend(0) ?? return chatFail(platform.lastError())
     eprintln("chat: loading the model...")
     var model = inklingLoad(backend, file, config, context + SPEC_CONTEXT_SLACK) ?? return chatFail(inklingLastError())
-    if (!model.reset(backend)) return chatFail("could not reset the model (${cudaLastError()})")
+    if (!model.reset(backend)) return chatFail("could not reset the model (${platform.lastError()})")
     var session = specSessionCreate(backend, model, draftFile, SPEC_DEFAULT_PROPOSALS) ?? return chatFail(speculateLastError())
     session.exactWindow = 192
     println("Inkling chat. /help lists the commands; the model, the drafter and the conversation stay loaded between turns.")
@@ -127,7 +127,7 @@ fun cmdChat(args: array<string>): int {
             continue
         }
         if (message == "/reset") {
-            if (!model.reset(backend)) return chatFail("could not reset the model (${cudaLastError()})")
+            if (!model.reset(backend)) return chatFail("could not reset the model (${platform.lastError()})")
             session.restart()
             turns = 0
             println("(new conversation)")

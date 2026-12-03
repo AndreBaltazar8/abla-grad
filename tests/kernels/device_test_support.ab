@@ -1,5 +1,5 @@
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "abla/float"
 import "abla/float/text"
 import "abla/io"
@@ -35,15 +35,15 @@ fun testNear(label: string, index: int, actual: f32, expected: f64,
 }
 
 fun runCudaKernelTest(name: string, body: (Backend) -> bool): int {
-    val backend = cudaBackend()
+    val backend = testPlatform().createBackend(0)
     if (backend == null) {
-        eprintln(cudaLastError())
+        eprintln(testPlatform().lastError())
         return 1
     }
     val passed = body(backend)
-    val closed = backend.close()
+    val closed = testPlatform().closeBackend(backend)
     if (!passed || !closed) {
-        eprintln("${name} failed ${cudaLastError()}")
+        eprintln("${name} failed ${testPlatform().lastError()}")
         return 1
     }
     println("${name} matches the CPU reference")

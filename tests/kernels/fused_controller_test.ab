@@ -4,7 +4,7 @@ import "abla/process/time"
 import "abla/process/arguments"
 import "../../src/kernels/fused_controller.ab"
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "../../src/ops.ab"
 import "support.ab"
 
@@ -22,7 +22,7 @@ private fun elapsed(var backend: Backend, graph: Recording): int {
 }
 
 fun main: int {
-    var backend = cudaBackend() ?? return 1
+    var backend = testPlatform().createBackend(0) ?? return 1
     val cur = uploadFloats(backend, testSignal(2304, 13)) ?? return 1
     val msg = uploadFloats(backend, testSignal(2304, 17)) ?? return 1
     val w = uploadFloats(backend, testSignal(64 * 4608, 19)) ?? return 1
@@ -32,7 +32,7 @@ fun main: int {
     val args = kernelArgs().pointer(cur).pointer(msg).pointer(w).pointer(fused)
     if (!reference(backend, cur, msg, w, norms, unfused)) return 1
     if (!backend.launch(inklingControllerNormDown.name, args, inklingControllerNormDown.geometry.problem)) {
-        println(cudaLastError())
+        println(testPlatform().lastError())
         return 1
     }
     val before = downloadFloats(backend, unfused, 64) ?? return 1

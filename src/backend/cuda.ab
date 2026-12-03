@@ -1,5 +1,6 @@
 import "../kernels/kv_layout.ab"
 import "backend.ab"
+import "platform.ab"
 import "../kernels/matvec_f32.ab"
 import "../kernels/elementwise.ab"
 import "../kernels/inkling_small.ab"
@@ -80,18 +81,10 @@ private trusted noescape extern:"c" fun nvrtcDestroyProgram(program: i64*): i32
 
 private var cudaError = ""
 private var cudaAllocationError = ""
+// The switches every CudaBackend reads (the CUDA platform hands them to the bench commands).
+private val cudaDebug = KernelDebug()
 
-// Kernel name -> launches recorded so far (debug: decode-bench --launches prints it).
-val cudaLaunchCounts: Map<string, int> = Map()
-
-// Debug (decode-bench --skip a,b): launches of these kernels are left out of a recording, to price their share of the critical path (the output is garbage).
-val cudaSkipKernels: array<string> = []
-// Debug: apply the skip list to every launch (not only recordings) and count every launch (prefill-bench --profile).
-var cudaDebugAlways = false
-var cudaSkipSingle = ""
-// Debug: when set (with cudaDebugAlways), every launch is bracketed by stream synchronizations and its wall time added to cudaKernelNanos[kernel].
-var cudaTimeKernels = false
-val cudaKernelNanos: Map<string, int> = Map()
+fun cudaKernelDebug(): KernelDebug = cudaDebug
 
 fun cudaLastError(): string = cudaError
 
@@ -1550,9 +1543,10 @@ class CudaBackend(
     }
 
     trusted fun launch(kernel: string, args: KernelArgs, problem: array<int>): bool {
-        if (cudaDebugAlways && cudaSkipSingle != "" && cudaSkipSingle == kernel) return true
-        if ((this.recording || cudaDebugAlways) && cudaSkipKernels.size > 0) {
-            for (skipped in cudaSkipKernels) if (skipped == kernel) return true
+        val debug = cudaDebug
+        if (debug.always && debug.skipSingle != "" && debug.skipSingle == kernel) return true
+        if ((this.recording || debug.always) && debug.skipKernels.size > 0) {
+            for (skipped in debug.skipKernels) if (skipped == kernel) return true
         }
         val spec = cudaKernelSpec(kernel)
         if (spec == null || !cudaLaunchShape(spec, args, problem)) {
@@ -1579,7 +1573,7 @@ class CudaBackend(
             val gridX = u32((problem[0] + spec.itemsPerBlock - 1) / spec.itemsPerBlock)
             val gridY = u32(if (spec.problemDimensions == 2) problem[1] else 1)
             var timed = 0
-            if (cudaTimeKernels) {
+            if (debug.timeKernels) {
                 cuStreamSynchronize(nativePointerFromAddress(this.stream))
                 timed = monotonicNanoseconds()
             }
@@ -1587,15 +1581,15 @@ class CudaBackend(
                 gridX, gridY, 1, u32(spec.blockX), 1, 1, 0,
                 nativePointerFromAddress(if (this.currentBranch == 0) this.stream else this.sideStreams[this.currentBranch - 1]),
                 pointers.address, nativeNullPointer()), "cuLaunchKernel")
-            if (cudaTimeKernels) {
+            if (debug.timeKernels) {
                 cuStreamSynchronize(nativePointerFromAddress(this.stream))
-                cudaKernelNanos.set(kernel, (cudaKernelNanos.get(kernel) ?? 0) + (monotonicNanoseconds() - timed))
+                debug.kernelNanos.set(kernel, (debug.kernelNanos.get(kernel) ?? 0) + (monotonicNanoseconds() - timed))
             }
         }
-        if (ok && cudaDebugAlways) cudaLaunchCounts.set(kernel, (cudaLaunchCounts.get(kernel) ?? 0) + 1)
+        if (ok && debug.always) debug.launchCounts.set(kernel, (debug.launchCounts.get(kernel) ?? 0) + 1)
         if (ok && this.recording) {
             this.recordedLaunches += 1
-            cudaLaunchCounts.set(kernel, (cudaLaunchCounts.get(kernel) ?? 0) + 1)
+            debug.launchCounts.set(kernel, (debug.launchCounts.get(kernel) ?? 0) + 1)
         }
         this.popContext()
         ok

@@ -8,7 +8,7 @@ import "abla/integer"
 import "abla/float"
 import "abla/float/text"
 import "../backend/backend.ab"
-import "../backend/cuda.ab"
+import "../backend/platform.ab"
 import "../gguf/reader.ab"
 import "../model/inkling.ab"
 import "../model/inkling_config.ab"
@@ -17,7 +17,7 @@ import "../ops.ab"
 
 private val MARGIN = 1.0
 
-fun cmdSpecCheck(args: array<string>): int {
+fun cmdSpecCheck(platform: Platform, args: array<string>): int {
     var contextLimit = 0
     var count = 128
     var maxProposals = SPEC_DEFAULT_PROPOSALS
@@ -61,7 +61,7 @@ fun cmdSpecCheck(args: array<string>): int {
         return 2
     }
     val config = inklingConfigFrom(file) ?? return 2
-    var backend = cudaBackend() ?? return 2
+    var backend = platform.createBackend(0) ?? return 2
     val minimum = ids.size + count + SPEC_CONTEXT_SLACK
     if (ids.size == 0 || (contextLimit > 0 && contextLimit < minimum)) return 2
     val context = if (contextLimit > 0) contextLimit else minimum

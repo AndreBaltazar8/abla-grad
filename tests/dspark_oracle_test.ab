@@ -6,7 +6,7 @@ import "abla/process"
 import "abla/text"
 import "abla/unsafe/memory/raw"
 import "../src/backend/backend.ab"
-import "../src/backend/cuda.ab"
+import "device_platform.ab"
 import "../src/gguf/reader.ab"
 import "../src/model/dspark.ab"
 import "../src/model/dspark_config.ab"
@@ -57,7 +57,7 @@ trusted fun main: int {
     val targetFile = ggufOpen(processArgument(0)) ?? return fail(ggufLastError())
     val draftFile = ggufOpen(processArgument(1)) ?? return fail(ggufLastError())
     val config = inklingConfigFrom(targetFile) ?? return fail(inklingConfigLastError())
-    var backend = cudaBackend() ?? return fail(cudaLastError())
+    var backend = testPlatform().createBackend(0) ?? return fail(testPlatform().lastError())
     val maxCtx = ids.size + 16
     val target = inklingLoad(backend, targetFile, config, maxCtx) ?? return fail(inklingLastError())
     val draft = dsparkLoad(backend, draftFile, maxCtx) ?? return fail(dsparkLastError())
@@ -67,7 +67,7 @@ trusted fun main: int {
         val taps = readFloatFile(processArgument(6)) ?? return fail("reading oracle taps failed")
         if (taps.size != ids.size * DSPARK_TAP_COUNT * DSPARK_TAP_WIDTH) return fail("invalid oracle tap size")
         val buffer = testFloatBuffer(taps)
-        if (!backend.upload(target.taps, 0, nativePointerAddress(buffer.address), buffer.capacity)) return fail(cudaLastError())
+        if (!backend.upload(target.taps, 0, nativePointerAddress(buffer.address), buffer.capacity)) return fail(testPlatform().lastError())
     } else {
         if (!target.reset(backend)) return fail(inklingLastError())
         target.useStep = true

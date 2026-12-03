@@ -10,7 +10,7 @@ import "abla/text"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 import "../src/backend/backend.ab"
-import "../src/backend/cuda.ab"
+import "device_platform.ab"
 import "../src/gguf/reader.ab"
 import "../src/model/dspark.ab"
 import "../src/model/inkling.ab"
@@ -68,7 +68,7 @@ fun main: int {
     val draftFile = ggufOpen(processArgument(1)) ?? return failure(ggufLastError())
     val cfg = inklingConfigFrom(targetFile) ?? return failure(inklingConfigLastError())
     val ctx = ids.size + 9
-    var backend = cudaBackend() ?? return failure(cudaLastError())
+    var backend = testPlatform().createBackend(0) ?? return failure(testPlatform().lastError())
     var target = inklingLoad(backend, targetFile, cfg, ctx) ?? return failure(inklingLastError())
     val direct = dsparkLoad(backend, draftFile, ctx) ?? return failure(dsparkLastError())
     val graph = dsparkLoad(backend, draftFile, ctx) ?? return failure(dsparkLastError())
@@ -81,29 +81,29 @@ fun main: int {
         val token = if (p < ids.size) ids[p] else extra[p - ids.size]
         if (token < 0 || token >= cfg.nVocab || !target.forward(backend, token, p)) return failure(inklingLastError())
     }
-    val step = backend.allocate(16) ?? return failure(cudaLastError())
-    val spec = uploadWords(backend, [0, 0, 0, 0, 29, 30, 31, 32]) ?? return failure(cudaLastError())
+    val step = backend.allocate(16) ?? return failure(testPlatform().lastError())
+    val spec = uploadWords(backend, [0, 0, 0, 0, 29, 30, 31, 32]) ?? return failure(testPlatform().lastError())
     if (!direct.pushTaps(backend, target.taps, 0, ids.size) || !graph.pushTaps(backend, target.taps, 0, ids.size) ||
         !graph.prepareStep(backend) || !setStep(backend, step, extra[0], ids.size, 0)) return failure("seed: " + dsparkLastError())
-    if (!backend.beginRecording()) return failure(cudaLastError())
+    if (!backend.beginRecording()) return failure(testPlatform().lastError())
     val captured = graph.pushTapsStep(backend, target.taps, step) && graph.proposeStep(backend, target, step, spec)
-    val recording = backend.endRecording() ?? return failure(cudaLastError())
-    if (!captured) return failure("capture failed: " + cudaLastError())
+    val recording = backend.endRecording() ?? return failure(testPlatform().lastError())
+    if (!captured) return failure("capture failed: " + testPlatform().lastError())
 
     // Replay the same graph after accepting zero, one, and two proposals. The target
     // has already written taps for these positions, including the never-committed suffix.
     // A mismatched P/accepted pair must leave the cursor untouched and publish padding.
-    if (!setStep(backend, step, extra[0], ids.size + 1, 2) || !backend.replay(recording)) return failure(cudaLastError())
-    val invalid = downloadWords(backend, spec, 8) ?? return failure(cudaLastError())
+    if (!setStep(backend, step, extra[0], ids.size + 1, 2) || !backend.replay(recording)) return failure(testPlatform().lastError())
+    val invalid = downloadWords(backend, spec, 8) ?? return failure(testPlatform().lastError())
     if (invalid[1] != 0 || invalid[2] != 0 || invalid[3] != 0) return failure("invalid cursor published proposals")
 
     var pos = ids.size
     var accept = 0
     for (round in 0 until 5) {
         val anchor = extra[pos - ids.size]
-        if (!setStep(backend, step, anchor, pos, accept) || !backend.replay(recording)) return failure(cudaLastError())
-        val out = downloadWords(backend, spec, 8) ?? return failure(cudaLastError())
-        val control = downloadWords(backend, step, 4) ?? return failure(cudaLastError())
+        if (!setStep(backend, step, anchor, pos, accept) || !backend.replay(recording)) return failure(testPlatform().lastError())
+        val out = downloadWords(backend, spec, 8) ?? return failure(testPlatform().lastError())
+        val control = downloadWords(backend, step, 4) ?? return failure(testPlatform().lastError())
         val expected = direct.propose(backend, target, pos, anchor)
         if (dsparkLastError() != "" || out[0] != anchor || out[3] != expected.size || control[2] != expected.size ||
             out[4] != 29 || out[5] != 30 || out[6] != 31 || out[7] != 32) return failure("bad spec ABI at P=$pos")
@@ -126,9 +126,9 @@ fun main: int {
         val p = ids.size
         if (!direct.pushTaps(backend, target.taps, 0, p) || !graph.pushTaps(backend, target.taps, 0, p) ||
             !graph.prepareStep(backend) || !setStep(backend, step, anchor, p, 0)) return failure("cost setup failed")
-        if (!backend.beginRecording()) return failure(cudaLastError())
+        if (!backend.beginRecording()) return failure(testPlatform().lastError())
         val draftOnly = graph.proposeStep(backend, target, step, spec)
-        val timed = backend.endRecording() ?? return failure(cudaLastError())
+        val timed = backend.endRecording() ?? return failure(testPlatform().lastError())
         if (!draftOnly || !backend.replay(timed) || !backend.synchronize() ||
             !cost(backend, target, direct, timed, p, anchor)) return failure("cost run failed")
     }

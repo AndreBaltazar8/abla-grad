@@ -1,6 +1,6 @@
 // Throughput of the prefill matmul kernels on shapes Inkling uses (tokens = 512): TFLOPS = 2 * rows * cols * tokens / time.
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "../kernels/device_test_support.ab"
 import "abla/float"
 import "abla/float/text"
@@ -43,13 +43,13 @@ trusted fun benchMatmul(backend: Backend, kind: string, blockElements: int, bloc
 }
 
 fun main: int {
-    val backend = cudaBackend()
+    val backend = testPlatform().createBackend(0)
     if (backend == null) return 1
     var ok = benchMatmul(backend, "q8_0", 32, 34, 3072, 2304, 512)
     ok = ok && benchMatmul(backend, "q8_0", 32, 34, 2304, 3072, 512)
     ok = ok && benchMatmul(backend, "nvfp4", 64, 36, 2304, 2304, 512)
     ok = ok && benchMatmul(backend, "nvfp4", 64, 36, 2304, 1152, 512)
     ok = ok && benchMatmul(backend, "nvfp4", 64, 36, 2304, 2304, 32)
-    if (!ok) eprintln("failed ${cudaLastError()}")
+    if (!ok) eprintln("failed ${testPlatform().lastError()}")
     if (ok) 0 else 1
 }

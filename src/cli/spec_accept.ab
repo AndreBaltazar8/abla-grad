@@ -9,7 +9,7 @@ import "abla/integer"
 import "abla/float"
 import "abla/float/text"
 import "../backend/backend.ab"
-import "../backend/cuda.ab"
+import "../backend/platform.ab"
 import "../gguf/reader.ab"
 import "../model/inkling.ab"
 import "../model/inkling_config.ab"
@@ -18,7 +18,7 @@ import "../ops.ab"
 import "../model/inkling_prefill.ab"
 import "abla/process/time"
 
-fun cmdSpecAccept(args: array<string>): int {
+fun cmdSpecAccept(platform: Platform, args: array<string>): int {
     var count = 128
     var maxCtx = 0
     var cost = false
@@ -81,7 +81,7 @@ fun cmdSpecAccept(args: array<string>): int {
         return 2
     }
     val config = inklingConfigFrom(file) ?? return 2
-    var backend = cudaBackend() ?? return 2
+    var backend = platform.createBackend(0) ?? return 2
     val context = if (maxCtx > 0) maxCtx else ids.size + count + 8
     var model = inklingLoad(backend, file, config, context) ?? return 1
     if (!model.reset(backend)) return 1
@@ -120,7 +120,7 @@ fun cmdSpecAccept(args: array<string>): int {
     }
     for (position in begin until total - 1) {
         if (!model.forward(backend, token, position)) {
-            println("spec-accept: ${inklingLastError()} (${cudaLastError()})")
+            println("spec-accept: ${inklingLastError()} (${platform.lastError()})")
             return 1
         }
         if (!opArgmax(backend, model.scratch, model.so("logits"), config.nVocab, model.step, 0)) return 1

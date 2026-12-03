@@ -5,7 +5,7 @@ import "abla/io"
 import "abla/process"
 import "abla/text"
 import "../src/backend/backend.ab"
-import "../src/backend/cuda.ab"
+import "device_platform.ab"
 import "../src/gguf/reader.ab"
 import "../src/model/dspark.ab"
 import "../src/model/inkling.ab"
@@ -51,13 +51,13 @@ fun main: int {
     val targetFile = ggufOpen(processArgument(0)) ?? return fail(ggufLastError())
     val draftFile = ggufOpen(processArgument(1)) ?? return fail(ggufLastError())
     val config = inklingConfigFrom(targetFile) ?? return fail(inklingConfigLastError())
-    var backend = cudaBackend() ?? return fail(cudaLastError())
+    var backend = testPlatform().createBackend(0) ?? return fail(testPlatform().lastError())
     val ctx = ids.size + 48
     var target = inklingLoad(backend, targetFile, config, ctx) ?? return fail(inklingLastError())
     val drafter = dsparkLoad(backend, draftFile, ctx) ?? return fail(dsparkLastError())
     val reference = dsparkLoad(backend, draftFile, ctx) ?? return fail(dsparkLastError())
     val workspace = prefillWorkspace(backend, config, 3, true, 3) ?? return fail(inklingPrefillLastError())
-    val spec = uploadWords(backend, [0, 0, 0, 0, 0, 0, 0, 0]) ?? return fail(cudaLastError())
+    val spec = uploadWords(backend, [0, 0, 0, 0, 0, 0, 0, 0]) ?? return fail(testPlatform().lastError())
     if (!target.reset(backend) || !target.enableTaps(backend)) return fail(inklingLastError())
     target.useStep = true
     for (position in 0 until ids.size) {
@@ -65,9 +65,9 @@ fun main: int {
             return fail("target prompt step failed: ${inklingLastError()}")
     }
     if (!opArgmax(backend, target.scratch, target.so("logits"), config.nVocab, target.step, 0) ||
-        !opStepAdvance(backend, target.step) || !backend.synchronize()) return fail(cudaLastError())
+        !opStepAdvance(backend, target.step) || !backend.synchronize()) return fail(testPlatform().lastError())
     if (!drafter.resume(backend, target.taps, ids.size)) return fail(dsparkLastError())
-    val cycle = captureCycle(backend, target, drafter, workspace, spec) ?? return fail(cudaLastError())
+    val cycle = captureCycle(backend, target, drafter, workspace, spec) ?? return fail(testPlatform().lastError())
     val plain = target.capture(backend) ?? return fail(inklingLastError())
 
     for (trial in 0 until 2) {
@@ -76,7 +76,7 @@ fun main: int {
         val specReplays = if (trial == 0) 3 else 1
         val plainReplays = if (trial == 0) 5 else 0
         if (!target.replayMany(backend, cycle, specReplays) ||
-            !target.replayMany(backend, plain, plainReplays)) return fail(cudaLastError())
+            !target.replayMany(backend, plain, plainReplays)) return fail(testPlatform().lastError())
         val p = target.readStepWord(backend, 1) ?? return fail(inklingLastError())
         val anchor = target.readStepWord(backend, 0) ?? return fail(inklingLastError())
         if (!drafter.resume(backend, target.taps, p) || !drafter.resume(backend, target.taps, p)) return fail(dsparkLastError())
@@ -85,8 +85,8 @@ fun main: int {
         if (!reference.pushTaps(backend, target.taps, 0, p)) return fail(dsparkLastError())
         val expected = reference.propose(backend, target, p, anchor)
         if (expected.size != 2) return fail("fresh host drafter failed: ${dsparkLastError()}")
-        if (!target.replayMany(backend, cycle, 1)) return fail(cudaLastError())
-        val out = downloadWords(backend, spec, 8) ?? return fail(cudaLastError())
+        if (!target.replayMany(backend, cycle, 1)) return fail(testPlatform().lastError())
+        val out = downloadWords(backend, spec, 8) ?? return fail(testPlatform().lastError())
         if (out[0] != anchor || out[3] != 2 || out[1] != expected[0] || out[2] != expected[1])
             return fail("P=$p anchor $anchor: got ${out[1]},${out[2]} (count ${out[3]}), expected ${expected[0]},${expected[1]}")
         println("DSpark resume at P=$p after $specReplays cycle and $plainReplays plain replays matches a fresh drafter")

@@ -5,7 +5,7 @@ import "abla/float"
 import "abla/float/text"
 import "abla/math"
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "support.ab"
 
 fun near(name: string, got: array<f32>, expected: array<f64>): bool {
@@ -236,10 +236,10 @@ fun testDepthMix(var backend: Backend, n: int, nQuery: int, bankSizes: array<int
 }
 
 fun main: int {
-    var backend = cudaBackend() ?? return 1
+    var backend = testPlatform().createBackend(0) ?? return 1
     val ok = testMoeCombine(backend) && testMoeRoute(backend) && testRelTable(backend) && testConvStep(backend) && testDepthMix(backend, 301, 3, [0, 1, 4]) && testDepthMix(backend, 2304, 1, [12, 63])
     if (!ok) {
-        println("inkling small kernel test FAILED (${cudaLastError()})")
+        println("inkling small kernel test FAILED (${testPlatform().lastError()})")
         return 1
     }
     println("inkling small kernel test passed")

@@ -1,5 +1,5 @@
 import "quant.ab"
-import "../cache_hash.ab"
+import "../backend/platform.ab"
 import "abla/float"
 import "abla/crypto"
 import "abla/sys/linux"
@@ -191,7 +191,7 @@ resource class GgufFile(
     // tensor payloads or depending on timestamps, file names, or inode IDs.
     trusted fun headerSha256(): string? {
         if (this.ggufMapping.closed) return null
-        val accelerated = kernelSha256Memory(this.ggufMapping.address, this.ggufDataStart)
+        val accelerated = cacheSha256Memory(this.ggufMapping.address, this.ggufDataStart)
         if (accelerated != null) return accelerated
         val digest = sha256Stream()
         var offset = 0

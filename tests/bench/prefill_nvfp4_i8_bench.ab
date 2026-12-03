@@ -1,7 +1,7 @@
 // Useful FLOPS for the same grouped NVFP4 ABI and payload on both kernels.
 // Quantization is timed separately. Shapes mirror dense and 512-token prefill.
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "../kernels/device_test_support.ab"
 import "abla/float"
 import "abla/float/text"
@@ -71,11 +71,11 @@ trusted fun benchShape(backend: Backend, cols: int, experts: int, pairsPerExpert
 }
 
 fun main: int {
-    val backend = cudaBackend()
+    val backend = testPlatform().createBackend(0)
     if (backend == null) return 1
     val ok = benchShape(backend, 2304, 1, 2048, 2048) &&
         benchShape(backend, 2304, 128, 32, 512) &&
         benchShape(backend, 1152, 128, 32, 4096)
-    if (!ok) eprintln(cudaLastError())
-    if (backend.close() && ok) 0 else 1
+    if (!ok) eprintln(testPlatform().lastError())
+    if (testPlatform().closeBackend(backend) && ok) 0 else 1
 }

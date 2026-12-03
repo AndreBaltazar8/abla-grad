@@ -1,5 +1,5 @@
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "device_test_support.ab"
 import "support.ab"
 import "abla/float"
@@ -47,13 +47,13 @@ fun testUniformRoute(var backend: Backend, experts: int, k: int, nanBias: bool =
 }
 
 fun main: int {
-    var backend = cudaBackend() ?? return 1
+    var backend = testPlatform().createBackend(0) ?? return 1
     val ok = testUniformRoute(backend, 35, 35) &&
         testUniformRoute(backend, 256, 64) &&
         testUniformRoute(backend, 256, 64, true)
-    val closed = backend.close()
+    val closed = testPlatform().closeBackend(backend)
     if (!ok || !closed) {
-        eprintln(cudaLastError())
+        eprintln(testPlatform().lastError())
         return 1
     }
     println("moe_route preserves ties across lanes and the serial NaN case")

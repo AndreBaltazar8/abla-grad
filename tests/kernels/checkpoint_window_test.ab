@@ -1,6 +1,6 @@
 import "abla/io"
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "support.ab"
 
 private fun check(var backend: Backend, slots: int, savedRows: int, position: int): bool {
@@ -34,7 +34,7 @@ private fun check(var backend: Backend, slots: int, savedRows: int, position: in
 }
 
 fun main: int {
-    var backend = cudaBackend() ?? return 1
+    var backend = testPlatform().createBackend(0) ?? return 1
     for (n in [1536, 2048]) for (pos in [1, 1024, n - 1, n, n + 1, 3 * n + 73]) {
         if (!check(backend, n, 1024, pos)) { eprintln("checkpoint mismatch, ring $n position $pos"); return 1 }
     }

@@ -6,7 +6,8 @@ import "abla/process/arguments"
 import "abla/sys/linux"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
-import "../src/backend/cuda.ab"
+import "../src/backend/platform.ab"
+import "../src/backend/cuda_platform.ab"
 import "../src/gguf/reader.ab"
 import "../src/model/inkling.ab"
 import "../src/model/inkling_config.ab"
@@ -42,7 +43,9 @@ trusted fun main: int {
         if (line != "") ids.append(line.parseInt() ?? return 2)
     }
     if (ids.size == 0) return 2
-    var backend = cudaBackend() ?? return 1
+    val platform = cudaPlatform()
+    platformUseForCaches(platform)
+    var backend = platform.createBackend(0) ?? return 1
     val model = inklingLoad(backend, file, config, ids.size, 5, mode == "f16", mode == "q8", bits, mode == "fp8") ?? return 1
     val chunk = processArgument(3).parseInt() ?? return 2
     if (chunk < 1 || chunk > 512) return 2
@@ -58,7 +61,7 @@ trusted fun main: int {
         val part: array<int> = []
         for (i in 0 until count) part.append(ids[start + i])
         if (!model.prefill(backend, ws, part, start) || !backend.download(ws.buffer, off, addr, count * stride)) {
-            eprintln(inklingPrefillLastError() + " " + cudaLastError())
+            eprintln(inklingPrefillLastError() + " " + platform.lastError())
             return 1
         }
         for (i in 0 until count) if (!writeRow(addr + i * stride, config.nVocab * 4)) return 1

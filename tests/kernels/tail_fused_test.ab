@@ -4,7 +4,7 @@ import "abla/io"
 import "abla/float"
 import "abla/float/text"
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "support.ab"
 
 fun same(name: string, a: array<f32>, b: array<f32>, tolerance: f64 = 0.0): bool {
@@ -60,9 +60,9 @@ fun run(var backend: Backend): bool {
 }
 
 fun main: int {
-    var backend = cudaBackend() ?? return 1
+    var backend = testPlatform().createBackend(0) ?? return 1
     if (!run(backend)) {
-        println("tail fused kernel test FAILED (${cudaLastError()})")
+        println("tail fused kernel test FAILED (${testPlatform().lastError()})")
         return 1
     }
     println("tail fused kernel test passed")

@@ -6,7 +6,7 @@ import "abla/io"
 import "abla/process/arguments"
 import "abla/process/time"
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "../../src/gguf/reader.ab"
 import "../../src/model/inkling.ab"
 import "../../src/model/inkling_config.ab"
@@ -79,11 +79,11 @@ fun main: int {
     if (count <= 0 || lanes < 2 || lanes > 4 || context < count + 64) return 2
     val file = ggufOpen(processArgument(0)) ?? return 1
     val config = inklingConfigFrom(file) ?? return 1
-    var backend = cudaBackend() ?? return 1
+    var backend = testPlatform().createBackend(0) ?? return 1
     var model = inklingLoad(backend, file, config, context) ?? return 1
     model.useStep = true
     if (!measure(backend, model, count, lanes)) {
-        eprintln("decode-sessions: ${inklingLastError()} (${cudaLastDiagnostic()})")
+        eprintln("decode-sessions: ${inklingLastError()} (${testPlatform().lastDiagnostic()})")
         return 1
     }
     0

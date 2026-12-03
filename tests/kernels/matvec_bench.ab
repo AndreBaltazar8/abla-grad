@@ -1,7 +1,7 @@
 // Device-resident payload throughput. Timings include host launch overhead and
 // one final synchronization; uploads, NVRTC, and warmup are outside the timer.
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "abla/float"
 import "abla/float/text"
 import "abla/io"
@@ -107,15 +107,15 @@ fun benchAll(backend: Backend): bool {
 }
 
 fun main: int {
-    val backend = cudaBackend()
+    val backend = testPlatform().createBackend(0)
     if (backend == null) {
-        eprintln(cudaLastError())
+        eprintln(testPlatform().lastError())
         return 1
     }
     val passed = benchAll(backend)
-    val closed = backend.close()
+    val closed = testPlatform().closeBackend(backend)
     if (!passed || !closed) {
-        eprintln(cudaLastError())
+        eprintln(testPlatform().lastError())
         return 1
     }
     0

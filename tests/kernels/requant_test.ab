@@ -4,7 +4,7 @@ import "abla/float"
 import "abla/float/text"
 import "abla/math"
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "support.ab"
 
 fun check(var backend: Backend, rows: int, cols: int): bool {
@@ -53,9 +53,9 @@ fun check(var backend: Backend, rows: int, cols: int): bool {
 }
 
 fun main: int {
-    var backend = cudaBackend() ?? return 1
+    var backend = testPlatform().createBackend(0) ?? return 1
     if (!check(backend, 8, 512) || !check(backend, 64, 2304)) {
-        println("requant test FAILED (${cudaLastError()})")
+        println("requant test FAILED (${testPlatform().lastError()})")
         return 1
     }
     println("requant test passed")

@@ -9,13 +9,13 @@ import "abla/integer"
 import "abla/float"
 import "abla/float/text"
 import "../backend/backend.ab"
-import "../backend/cuda.ab"
+import "../backend/platform.ab"
 import "../gguf/reader.ab"
 import "../model/inkling.ab"
 import "../model/inkling_config.ab"
 import "../model/speculate.ab"
 
-fun cmdSpecBench(args: array<string>): int {
+fun cmdSpecBench(platform: Platform, args: array<string>): int {
     var count = 128
     var maxProposals = SPEC_DEFAULT_PROPOSALS
     var adaptive = false
@@ -62,7 +62,7 @@ fun cmdSpecBench(args: array<string>): int {
         return 2
     }
     val config = inklingConfigFrom(file) ?? return 2
-    var backend = cudaBackend() ?? return 2
+    var backend = platform.createBackend(0) ?? return 2
     var model = inklingLoad(backend, file, config, ids.size + count + SPEC_CONTEXT_SLACK) ?? return 1
     if (!model.reset(backend)) return 1
     val tokens: array<int> = []

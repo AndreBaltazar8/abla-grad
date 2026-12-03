@@ -11,14 +11,14 @@ import "abla/float"
 import "abla/math"
 import "abla/float/text"
 import "../backend/backend.ab"
-import "../backend/cuda.ab"
+import "../backend/platform.ab"
 import "../gguf/reader.ab"
 import "../model/inkling.ab"
 import "../model/inkling_config.ab"
 import "../model/inkling_prefill.ab"
 
 // The logits of every position of `ids`, computed chunk by chunk with prefill; null on failure (the message is printed).
-fun inklingPrefillLogits(var backend: Backend, model: InklingModel, ids: array<int>, chunk: int): array<f32>? {
+fun inklingPrefillLogits(platform: Platform, var backend: Backend, model: InklingModel, ids: array<int>, chunk: int): array<f32>? {
     val ws = prefillWorkspace(backend, model.config, chunk, true)
     if (ws == null) {
         println("logits: ${inklingPrefillLastError()}")
@@ -31,7 +31,7 @@ fun inklingPrefillLogits(var backend: Backend, model: InklingModel, ids: array<i
         val part: array<int> = []
         for (i in 0 until count) part.append(ids[done + i])
         if (!model.prefill(backend, ws, part, done)) {
-            println("logits: ${inklingPrefillLastError()} (${cudaLastError()})")
+            println("logits: ${inklingPrefillLastError()} (${platform.lastError()})")
             return null
         }
         for (row in 0 until count) {
@@ -53,7 +53,7 @@ private fun loadFailed(): int {
 }
 
 // abla-grad prefill-bench <model.gguf> [--tokens N] [--chunk N] [--reps N] [--decode]: tokens per second of prompt processing (the logits of the last token).
-fun cmdPrefillBench(args: array<string>): int {
+fun cmdPrefillBench(platform: Platform, args: array<string>): int {
     var tokens = 512
     var chunk = 512
     var reps = 3
@@ -109,7 +109,7 @@ fun cmdPrefillBench(args: array<string>): int {
         println("prefill-bench: ${inklingConfigLastError()}")
         return 2
     }
-    var backend = cudaBackend() ?? return 2
+    var backend = platform.createBackend(0) ?? return 2
     var model = inklingLoad(backend, file, config, tokens + 8) ?? return loadFailed()
     val ids: array<int> = []
     for (i in 0 until tokens) ids.append((i * 7919 + 1013) % 150000 + 500)
@@ -121,16 +121,18 @@ fun cmdPrefillBench(args: array<string>): int {
     if (times && ws != null) {
         // Wall time of every kernel family in one prefill, each launch bracketed by stream syncs (launch overhead inflates the small kernels a little).
         if (!model.reset(backend) || !model.prefill(backend, ws, ids, 0) || !backend.synchronize()) return 1
-        cudaDebugAlways = true
-        cudaTimeKernels = true
+        platform.debugSetAlways(true)
+        platform.debugSetTimeKernels(true)
         if (!model.reset(backend) || !model.prefill(backend, ws, ids, 0) || !backend.synchronize()) return 1
-        cudaDebugAlways = false
-        cudaTimeKernels = false
+        platform.debugSetAlways(false)
+        platform.debugSetTimeKernels(false)
+        val nanos = platform.debugKernelNanos()
+        val launches = platform.debugLaunchCounts()
         var total = 0
-        for (name in cudaKernelNanos.keys()) total = total + (cudaKernelNanos.get(name) ?? 0)
-        for (name in cudaKernelNanos.keys()) {
-            val ns = cudaKernelNanos.get(name) ?? 0
-            println("prefill-bench times: $name x${cudaLaunchCounts.get(name) ?? 0}: ${f64FromInt(ns) / 1000000.0} ms (${f64FromInt(ns) * 100.0 / f64FromInt(total)}%)")
+        for (name in nanos.keys()) total = total + (nanos.get(name) ?? 0)
+        for (name in nanos.keys()) {
+            val ns = nanos.get(name) ?? 0
+            println("prefill-bench times: $name x${launches.get(name) ?? 0}: ${f64FromInt(ns) / 1000000.0} ms (${f64FromInt(ns) * 100.0 / f64FromInt(total)}%)")
         }
         println("prefill-bench times: total ${f64FromInt(total) / 1000000.0} ms")
         return 0
@@ -138,13 +140,14 @@ fun cmdPrefillBench(args: array<string>): int {
     if (profile && ws != null) {
         // Price every kernel family: count the launches of one prefill, then time the prefill with each family left out (output is garbage, the sum of the deltas
         // approximates each family's share of the run; big kernels do not overlap so the deltas are close to the kernels' own times).
-        cudaDebugAlways = true
+        platform.debugSetAlways(true)
         if (!model.reset(backend) || !model.prefill(backend, ws, ids, 0) || !backend.synchronize()) return 1
+        val launches = platform.debugLaunchCounts()
         val names: array<string> = []
         val counts: array<int> = []
-        for (name in cudaLaunchCounts.keys()) {
+        for (name in launches.keys()) {
             names.append(name)
-            counts.append(cudaLaunchCounts.get(name) ?? 0)
+            counts.append(launches.get(name) ?? 0)
         }
         var base = 1000000.0
         for (rep in 0 until 3) {
@@ -156,7 +159,7 @@ fun cmdPrefillBench(args: array<string>): int {
         }
         println("prefill-bench profile: baseline $base ms for $tokens tokens (${f64FromInt(tokens) / base * 1000.0} tok/s)")
         for (i in 0 until names.size) {
-            cudaSkipSingle = names[i]
+            platform.debugSetSkipSingle(names[i])
             var best = 1000000.0
             for (rep in 0 until 2) {
                 if (!model.reset(backend)) return 1
@@ -167,8 +170,8 @@ fun cmdPrefillBench(args: array<string>): int {
             }
             println("prefill-bench profile: ${names[i]} x${counts[i]}: ${base - best} ms")
         }
-        cudaSkipSingle = ""
-        cudaDebugAlways = false
+        platform.debugSetSkipSingle("")
+        platform.debugSetAlways(false)
         return 0
     }
     for (rep in 0 until reps + 1) {
@@ -177,7 +180,7 @@ fun cmdPrefillBench(args: array<string>): int {
         if (decode) {
             for (position in 0 until tokens) if (!model.forward(backend, ids[position], position)) return 1
         } else if (ws != null && !model.prefill(backend, ws, ids, 0)) {
-            println("prefill-bench: ${inklingPrefillLastError()} (${cudaLastError()})")
+            println("prefill-bench: ${inklingPrefillLastError()} (${platform.lastError()})")
             return 1
         }
         if (!backend.synchronize()) return 1
@@ -237,7 +240,7 @@ private fun argmaxOf(a: array<f32>): int {
 
 // abla-grad verify-check <model.gguf> <ids-file>: prefill 100 tokens, verify the next 3 as one batch and commit 2 or 0 of them, then continue with one decode step,
 // and compare with a plain prefill of the same tokens (rows, and the logits after the decode step).
-fun cmdVerifyCheck(args: array<string>): int {
+fun cmdVerifyCheck(platform: Platform, args: array<string>): int {
     // Compare the same activation precision in the reference prefill and target step.
     setPrefillInt8Experts(false)
     setPrefillInt8Projections(false)
@@ -276,7 +279,7 @@ fun cmdVerifyCheck(args: array<string>): int {
         println("verify-check: ${inklingConfigLastError()}")
         return 2
     }
-    var backend = cudaBackend() ?? return 2
+    var backend = platform.createBackend(0) ?? return 2
     var model = inklingLoad(backend, file, config, context, 5, half, quantized) ?? return loadFailed()
     val first: array<int> = []
     for (i in 0 until 100) first.append(ids[i])
@@ -331,7 +334,7 @@ fun cmdVerifyCheck(args: array<string>): int {
 
         val wsV = prefillWorkspace(backend, config, 4, true, 3) ?? return 1
         if (!model.reset(backend) || !model.prefill(backend, wsV, first, 0) || !model.verify(backend, wsV, rows, 100)) {
-            println("verify-check: ${inklingPrefillLastError()} (${cudaLastError()})")
+            println("verify-check: ${inklingPrefillLastError()} (${platform.lastError()})")
             return 1
         }
         val ids3 = model.verifyArgmax(backend, wsV, 3) ?? return 1
@@ -376,7 +379,7 @@ fun cmdVerifyCheck(args: array<string>): int {
         storeWord(host, 3, 1)
         if (!uploadFrom(backend, step, 0, host, 32)) return 1
         if (!model.reset(backend) || !model.prefill(backend, wsS, first, 0) || !model.verifyStep(backend, wsS, spec, step)) {
-            println("verify-check: verifyStep: ${inklingPrefillLastError()} (${cudaLastError()})")
+            println("verify-check: verifyStep: ${inklingPrefillLastError()} (${platform.lastError()})")
             return 1
         }
         if (!downloadInto(backend, spec, 0, host, 32)) return 1
@@ -411,7 +414,7 @@ fun cmdVerifyCheck(args: array<string>): int {
         storeWord(host5, 3, 3)
         if (!uploadFrom(backend, step5, 0, host5, 64)) return 1
         if (!model.reset(backend) || !model.prefill(backend, ws5, first, 0) || !model.verifyStep(backend, ws5, spec5, step5, 5, 2)) {
-            println("verify-check: verifyStep 5 rows: ${inklingPrefillLastError()} (${cudaLastError()})")
+            println("verify-check: verifyStep 5 rows: ${inklingPrefillLastError()} (${platform.lastError()})")
             return 1
         }
         if (!downloadInto(backend, spec5, 0, host5, 64)) return 1
@@ -445,7 +448,7 @@ fun cmdVerifyCheck(args: array<string>): int {
 
 // abla-grad verify-argmax <model.gguf> <ids-file> [--rows R] [--from P] [--windows W]: prefill the first P tokens, then W times: verifyStep R rows (anchor + the next R-1 real tokens
 // of the file, layout 2) and, from the same state, R plain decode steps; counts the rows whose argmax differs (real text, so the rows are what a drafter would propose).
-fun cmdVerifyArgmax(args: array<string>): int {
+fun cmdVerifyArgmax(platform: Platform, args: array<string>): int {
     var rows = 5
     var from = 200
     var windows = 40
@@ -483,7 +486,7 @@ fun cmdVerifyArgmax(args: array<string>): int {
         return 2
     }
     val config = inklingConfigFrom(file) ?? return 2
-    var backend = cudaBackend() ?? return 2
+    var backend = platform.createBackend(0) ?? return 2
     var model = inklingLoad(backend, file, config, ids.size + 16) ?? return loadFailed()
     if (!model.reset(backend)) return 1
     val seed = prefillWorkspace(backend, config, 512, false) ?? return 1
@@ -508,7 +511,7 @@ fun cmdVerifyArgmax(args: array<string>): int {
         storeWord(host, 1, position)
         if (!uploadFrom(backend, step, 0, host, 64)) return 1
         if (!model.verifyStep(backend, ws, spec, step, rows, 2)) {
-            println("verify-argmax: ${inklingPrefillLastError()} (${cudaLastError()})")
+            println("verify-argmax: ${inklingPrefillLastError()} (${platform.lastError()})")
             return 1
         }
         if (!downloadInto(backend, spec, 0, host, 64)) return 1
@@ -527,7 +530,7 @@ fun cmdVerifyArgmax(args: array<string>): int {
 
 // abla-grad verify-bench <model.gguf> <ids-file> [--rows R] [--reps N]: the recorded verifyStep (layout 2) alone, repeated at a fixed position after prefilling the prompt.
 // ms per call and tokens/s = R / ms: the throughput proxy of R independent sequences decoded together (weights read once per step; the rows share one sequence's KV).
-fun cmdVerifyBench(args: array<string>): int {
+fun cmdVerifyBench(platform: Platform, args: array<string>): int {
     var rows = 3
     var reps = 50
     var context = 0
@@ -569,7 +572,7 @@ fun cmdVerifyBench(args: array<string>): int {
         return 2
     }
     val config = inklingConfigFrom(file) ?? return 2
-    var backend = cudaBackend() ?? return 2
+    var backend = platform.createBackend(0) ?? return 2
     val length = ids.size
     if (context == 0) context = length + 16
     if (context < length + rows) return 2
@@ -593,14 +596,14 @@ fun cmdVerifyBench(args: array<string>): int {
     if (!uploadFrom(backend, step, 0, host, 64)) return 1
     // one direct call loads every kernel, then the recording
     if (!model.verifyStep(backend, ws, spec, step, rows, 2) || !backend.synchronize()) {
-        println("verify-bench: ${inklingPrefillLastError()} (${cudaLastError()})")
+        println("verify-bench: ${inklingPrefillLastError()} (${platform.lastError()})")
         return 1
     }
     if (!backend.beginRecording()) return 1
     var ok = model.verifyStep(backend, ws, spec, step, rows, 2)
     val recording = backend.endRecording()
     if (!ok || recording == null) {
-        println("verify-bench: recording failed: ${inklingPrefillLastError()} (${cudaLastError()})")
+        println("verify-bench: recording failed: ${inklingPrefillLastError()} (${platform.lastError()})")
         return 1
     }
     for (warm in 0 until 5) if (!backend.replay(recording)) return 1

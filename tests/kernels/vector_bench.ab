@@ -1,7 +1,7 @@
 // Report host-visible latency with the CUDA buffers already resident and the
 // NVRTC/module warmup complete. Each timed batch ends in one synchronization.
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "device_test_support.ab"
 import "abla/float"
 import "abla/float/text"
@@ -86,15 +86,15 @@ fun verifyTimings(backend: Backend): bool =
     benchRmsAndRope(backend) && benchAttention(backend) && benchGatedMlp(backend)
 
 fun main: int {
-    val backend = cudaBackend()
+    val backend = testPlatform().createBackend(0)
     if (backend == null) {
-        eprintln(cudaLastError())
+        eprintln(testPlatform().lastError())
         return 1
     }
     val passed = verifyTimings(backend)
-    val closed = backend.close()
+    val closed = testPlatform().closeBackend(backend)
     if (!passed || !closed) {
-        eprintln(cudaLastError())
+        eprintln(testPlatform().lastError())
         return 1
     }
     0

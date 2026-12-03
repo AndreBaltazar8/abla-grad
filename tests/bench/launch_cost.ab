@@ -5,11 +5,11 @@ import "abla/process/arguments"
 import "abla/integer"
 import "abla/sys/linux/process"
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "../kernels/support.ab"
 
 fun main: int {
-    var backend = cudaBackend() ?? return 1
+    var backend = testPlatform().createBackend(0) ?? return 1
     val a = uploadFloats(backend, testSignal(256, 1)) ?? return 1
     val b = uploadFloats(backend, testSignal(256, 2)) ?? return 1
     val out = uploadFloats(backend, testSignal(256, 3)) ?? return 1

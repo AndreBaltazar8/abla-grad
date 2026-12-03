@@ -8,7 +8,7 @@ import "abla/float"
 import "abla/math"
 import "abla/kernel"
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "support.ab"
 
 // testSignal scaled by 1/pi plus a small varying offset: values that round, so a different summation order changes the bits.
@@ -134,11 +134,11 @@ fun testShape(var backend: Backend, rows: int, cols: int, wOffset: int, xOffset:
 }
 
 fun main: int {
-    var backend = cudaBackend() ?? return 1
+    var backend = testPlatform().createBackend(0) ?? return 1
     val ok = testShape(backend, 384, 2304, 0, 0) && testShape(backend, 37, 2304, 0, 1) && testShape(backend, 37, 96, 1, 0) &&
         testShape(backend, 9, 96, 3, 2)
-    if (!ok || !backend.close()) {
-        println("abla q8 kernel test FAILED (${cudaLastError()})")
+    if (!ok || !testPlatform().closeBackend(backend)) {
+        println("abla q8 kernel test FAILED (${testPlatform().lastError()})")
         return 1
     }
     println("abla matvec_q8_0 and matvec_q8_0_decode_batch match the CUDA C order bit for bit")

@@ -6,7 +6,7 @@ import "abla/float/text"
 import "abla/math"
 import "abla/sys/linux/process"
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "support.ab"
 
 fun chain(var backend: Backend, a: DeviceBuffer, b: DeviceBuffer, c: DeviceBuffer, n: int): bool =
@@ -30,7 +30,7 @@ fun run(var backend: Backend): bool {
     val b1 = uploadFloats(backend, signalB) ?? return false
     val c1 = uploadFloats(backend, signalB) ?? return false
     if (!backend.beginRecording()) {
-        println("beginRecording failed: ${cudaLastError()}")
+        println("beginRecording failed: ${testPlatform().lastError()}")
         return false
     }
     if (backend.synchronize() || backend.upload(a1, 0, 0, 0) && false) {
@@ -38,12 +38,12 @@ fun run(var backend: Backend): bool {
         return false
     }
     if (!chain(backend, a1, b1, c1, n)) {
-        println("launch while recording failed: ${cudaLastError()}")
+        println("launch while recording failed: ${testPlatform().lastError()}")
         return false
     }
     val recording = backend.endRecording()
     if (recording == null) {
-        println("endRecording failed: ${cudaLastError()}")
+        println("endRecording failed: ${testPlatform().lastError()}")
         return false
     }
     val untouched = downloadFloats(backend, a1, n) ?? return false
@@ -54,7 +54,7 @@ fun run(var backend: Backend): bool {
         }
     }
     if (!backend.replay(recording) || !backend.synchronize()) {
-        println("replay failed: ${cudaLastError()}")
+        println("replay failed: ${testPlatform().lastError()}")
         return false
     }
     val once = downloadFloats(backend, a1, n) ?? return false
@@ -79,9 +79,9 @@ fun run(var backend: Backend): bool {
 }
 
 fun main: int {
-    var backend = cudaBackend() ?? return 1
+    var backend = testPlatform().createBackend(0) ?? return 1
     if (!run(backend)) {
-        println("graph replay test FAILED (${cudaLastError()})")
+        println("graph replay test FAILED (${testPlatform().lastError()})")
         return 1
     }
     println("graph replay test passed")

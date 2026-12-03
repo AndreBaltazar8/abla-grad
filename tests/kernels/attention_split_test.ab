@@ -4,7 +4,7 @@ import "abla/float"
 import "abla/float/text"
 import "abla/math"
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "support.ab"
 
 fun check(var backend: Backend, pos: int, window: int, nSplit: int): bool {
@@ -41,12 +41,12 @@ fun check(var backend: Backend, pos: int, window: int, nSplit: int): bool {
 }
 
 fun main: int {
-    var backend = cudaBackend() ?? return 1
+    var backend = testPlatform().createBackend(0) ?? return 1
     for (nSplit in [1, 8, 13]) {
         for (pos in [0, 1, 7, 8, 63, 300, 512]) {
             for (window in [0, 128]) {
                 if (!check(backend, pos, window, nSplit)) {
-                    println("attention split test FAILED (${cudaLastError()})")
+                    println("attention split test FAILED (${testPlatform().lastError()})")
                     return 1
                 }
             }

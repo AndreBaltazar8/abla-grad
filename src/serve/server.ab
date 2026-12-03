@@ -12,7 +12,7 @@ import "abla/http"
 import "abla/net"
 import "abla/process/time"
 import "../backend/backend.ab"
-import "../backend/cuda.ab"
+import "../backend/platform.ab"
 import "../gguf/reader.ab"
 import "../model/inkling.ab"
 import "../model/decode_batch.ab"
@@ -188,7 +188,7 @@ private fun ServeRun.complete(var connection: TcpConnection, includeUsage: bool,
 
 /** Handles one chat-completions request on `connection`. */
 private fun serveChat(
-    var backend: Backend, var model: InklingModel, var session: SpecSession, var connection: TcpConnection, tokenizer: Tokenizer, stops: array<int>,
+    platform: Platform, var backend: Backend, var model: InklingModel, var session: SpecSession, var connection: TcpConnection, tokenizer: Tokenizer, stops: array<int>,
     ids: array<int>, body: string, modelName: string, context: int, defaultMaxTokens: int, sessionKey: string,
     var counters: ServeCounters, var queue: ServeQueue
 ): bool {
@@ -217,7 +217,7 @@ private fun serveChat(
     val id = "chatcmpl-${counters.requests}-${monotonicMilliseconds()}"
     val created = realtimeMilliseconds() / 1000
     val name = if (request.model != "") request.model else modelName
-    cudaClearAllocationError()
+    platform.clearAllocationError()
     // The target and drafter have one resident KV cache. Clearing session
     // boundaries also invalidates both prompt checkpoints.
     if (counters.residentSession != sessionKey) {
@@ -298,7 +298,7 @@ private fun serveChat(
     stats.loopNanos = decodeNanos
     stats.generated = session.seq.size - tokens.size - (if (stats.stopped) 1 else 0)
     if (!ok) {
-        val allocation = cudaLastAllocationError()
+        val allocation = platform.lastAllocationError()
         val detail = if (constraintError != "") constraintError else speculateLastError()
         val message = if (allocation == "") "generation failed: $detail" else "generation failed: $detail ($allocation)"
         session.restart()
@@ -462,15 +462,15 @@ private fun serveBatchDecode(var backend: Backend, var models: array<InklingMode
     true
 }
 
-private fun serveBatchAllocationFail(lane: int): int {
-    eprintln("serve: could not reserve batch lane $lane: ${inklingLastError()} ${cudaLastDiagnostic()}; using serial decode")
-    cudaClearAllocationError()
+private fun serveBatchAllocationFail(platform: Platform, lane: int): int {
+    eprintln("serve: could not reserve batch lane $lane: ${inklingLastError()} ${platform.lastDiagnostic()}; using serial decode")
+    platform.clearAllocationError()
     0
 }
 
 // Returns 0 if ordinary single-session dispatch should handle the request,
 // 1 if this cohort was served, and -1 for an allocation failure after dispatch.
-private fun tryServeBatch(var backend: Backend, model: InklingModel, entry: ServeQueuedRequest,
+private fun tryServeBatch(platform: Platform, var backend: Backend, model: InklingModel, entry: ServeQueuedRequest,
     tokenizer: Tokenizer, ids: array<int>, stops: array<int>, context: int, maxTokens: int, modelName: string,
     limit: int, var queue: ServeQueue, var counters: ServeCounters): int {
     if (entry.session == "" || entry.session == counters.residentSession) return 0
@@ -509,11 +509,11 @@ private fun tryServeBatch(var backend: Backend, model: InklingModel, entry: Serv
     for (i in 0 until jobs.size) {
         val tokens = jobs[i].tokens
         val positions = tokens.size + jobs[i].maxTokens
-        var lane = model.newDecodeLane(backend, positions) ?? return serveBatchAllocationFail(i + 1)
+        var lane = model.newDecodeLane(backend, positions) ?? return serveBatchAllocationFail(platform, i + 1)
         val single = lane.capture(backend) ?? return 0
         if (!serveBatchPrefill(backend, lane, tokens, tokens.size - tail, single)) {
-            eprintln("serve: batch prefill failed: ${inklingPrefillLastError()} ${cudaLastDiagnostic()}; using serial decode")
-            cudaClearAllocationError()
+            eprintln("serve: batch prefill failed: ${inklingPrefillLastError()} ${platform.lastDiagnostic()}; using serial decode")
+            platform.clearAllocationError()
             return 0
         }
         models.append(move(lane))
@@ -542,8 +542,8 @@ private fun tryServeBatch(var backend: Backend, model: InklingModel, entry: Serv
     }
     eprintln("[serve batch] ${jobs.size} concurrent sessions")
     if (serveBatchDecode(backend, models, jobs, initial, tokenizer, stops, queue)) return 1
-    val allocation = cudaLastAllocationError()
-    val message = "batched decode failed: ${cudaLastDiagnostic()}"
+    val allocation = platform.lastAllocationError()
+    val message = "batched decode failed: ${platform.lastDiagnostic()}"
     eprintln("serve: $message")
     for (i in 0 until jobs.size) jobs[i].finish(message)
     if (allocation == "") 1 else -1
@@ -563,7 +563,7 @@ private fun serveCaptureFile(path: string): SecureFile {
     parent.createFile(name, 0o600)
 }
 
-fun cmdServe(args: array<string>): int {
+fun cmdServe(platform: Platform, args: array<string>): int {
     var modelPath = ""
     var tokenizerPath = ""
     var drafterPath = ""
@@ -642,7 +642,7 @@ fun cmdServe(args: array<string>): int {
     val stops = generationStops(file, tokenizer, architecture)
     val ids = [serveSpecialId(tokenizer, "<|message_model|>"), serveSpecialId(tokenizer, "<|content_thinking|>"), serveSpecialId(tokenizer, "<|content_text|>"),
         serveSpecialId(tokenizer, "<|content_invoke_tool_json|>"), serveSpecialId(tokenizer, "<|end_message|>")]
-    var backend = cudaBackend() ?? return serveFail("creating the CUDA backend failed: ${cudaLastDiagnostic()}")
+    var backend = platform.createBackend(0) ?? return serveFail("creating the ${platform.name()} backend failed: ${platform.lastDiagnostic()}")
     val freeBefore = backend.freeMemory()
     if (context == 0) {
         // The allocation includes SPEC_CONTEXT_SLACK above the advertised context.
@@ -660,11 +660,11 @@ fun cmdServe(args: array<string>): int {
         }
     }
     eprintln("serve: ${freeBefore / 1048576} MiB of device memory free; loading the model (context $context tokens)...")
-    var model = inklingLoad(backend, file, config, context + SPEC_CONTEXT_SLACK) ?? return serveFail("loading the model failed (context $context): ${inklingLastError()} ${cudaLastDiagnostic()}; try a smaller --ctx")
-    if (!model.reset(backend)) return serveFail("clearing the model state failed: ${cudaLastDiagnostic()}")
-    var session = specSessionCreate(backend, model, draftFile, SPEC_DEFAULT_PROPOSALS, true) ?? return serveFail("setting up speculation failed: ${speculateLastError()} ${cudaLastDiagnostic()}; try a smaller --ctx")
+    var model = inklingLoad(backend, file, config, context + SPEC_CONTEXT_SLACK) ?? return serveFail("loading the model failed (context $context): ${inklingLastError()} ${platform.lastDiagnostic()}; try a smaller --ctx")
+    if (!model.reset(backend)) return serveFail("clearing the model state failed: ${platform.lastDiagnostic()}")
+    var session = specSessionCreate(backend, model, draftFile, SPEC_DEFAULT_PROPOSALS, true) ?? return serveFail("setting up speculation failed: ${speculateLastError()} ${platform.lastDiagnostic()}; try a smaller --ctx")
     session.exactWindow = 192
-    if (!serveWarmPrefill(backend, model, context)) return 1
+    if (!serveWarmPrefill(platform, backend, model, context)) return 1
     val listener = tcpListenAddress(ipv4SocketAddress("127.0.0.1", port), 16)
     if (listener.descriptor < 0 || !listener.setNonblocking()) return serveFail("cannot listen on 127.0.0.1:$port")
     val poller = socketPoller()
@@ -686,7 +686,7 @@ fun cmdServe(args: array<string>): int {
         val entry = queue.take()
         if (entry == null) continue
         if (batchLimit > 1 && capture == null) {
-            val result = tryServeBatch(backend, model, entry, tokenizer, ids, stops, context, maxTokens, modelName, batchLimit, queue, counters)
+            val result = tryServeBatch(platform, backend, model, entry, tokenizer, ids, stops, context, maxTokens, modelName, batchLimit, queue, counters)
             if (result < 0) return 1
             if (result > 0) continue
         }
@@ -709,7 +709,7 @@ fun cmdServe(args: array<string>): int {
                 connection.close()
                 return serveFail("writing the request capture failed")
             }
-            val keepServing = serveChat(backend, model, session, connection, tokenizer, stops, ids, request.body, modelName, context, maxTokens, entry.session, counters, queue)
+            val keepServing = serveChat(platform, backend, model, session, connection, tokenizer, stops, ids, request.body, modelName, context, maxTokens, entry.session, counters, queue)
             connection.close()
             if (!keepServing) return 1
         } else {
@@ -722,10 +722,10 @@ fun cmdServe(args: array<string>): int {
 
 // Load short and batched prefill kernels before accepting requests. The
 // temporary workspace is released before listening. Each request sizes its own.
-private fun serveWarmPrefill(var backend: Backend, var model: InklingModel, context: int): bool {
+private fun serveWarmPrefill(platform: Platform, var backend: Backend, var model: InklingModel, context: int): bool {
     val probe = specSeedWorkspace(backend, model.config)
     if (probe == null) {
-        eprintln("serve: setting up prefill at context $context failed: ${inklingPrefillLastError()} (${cudaLastDiagnostic()}); use a smaller --ctx")
+        eprintln("serve: setting up prefill at context $context failed: ${inklingPrefillLastError()} (${platform.lastDiagnostic()}); use a smaller --ctx")
         return false
     }
     // Token zero is only a warmup input. Reset the convolution history
@@ -735,11 +735,11 @@ private fun serveWarmPrefill(var backend: Backend, var model: InklingModel, cont
     for (i in 0 until rows) batch.append(0)
     if (!model.prefill(backend, probe, batch, 0) || (rows > 1 && !model.prefill(backend, probe, [0], 0)) ||
         !backend.synchronize()) {
-        eprintln("serve: warming the prefill kernels failed: ${inklingPrefillLastError()} (${cudaLastDiagnostic()})")
+        eprintln("serve: warming the prefill kernels failed: ${inklingPrefillLastError()} (${platform.lastDiagnostic()})")
         return false
     }
     if (!model.reset(backend)) {
-        eprintln("serve: clearing the warmup state failed: ${cudaLastDiagnostic()}")
+        eprintln("serve: clearing the warmup state failed: ${platform.lastDiagnostic()}")
         return false
     }
     eprintln("serve: prefill chunk ${probe.chunk}, ${backend.freeMemory() / 1048576} MiB of device memory to spare")

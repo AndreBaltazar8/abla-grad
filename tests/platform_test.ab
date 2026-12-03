@@ -1,0 +1,85 @@
+// The platform layer without a device: cache hashes go through the installed platform and fall back to the standard
+// library, the Linux platform's AF_ALG hash gives the standard library's digests, and its debug switches persist.
+import "abla/crypto"
+import "abla/io"
+import "abla/text"
+import "abla/unsafe/memory"
+import "../src/backend/backend.ab"
+import "../src/backend/platform.ab"
+import "../src/backend/cuda_platform.ab"
+
+class FakePlatform(var hashes: int = 0, var answer: string? = null) : Platform {
+    fun name(): string = "fake"
+    fun createBackend(ordinal: int): Backend? = null
+    fun closeBackend(backend: Backend): bool = false
+    fun lastError(): string = "no fake device"
+    fun lastAllocationError(): string = ""
+    fun clearAllocationError(): void {
+    }
+    fun debugSkipKernel(name: string): void {
+    }
+    fun debugSetAlways(on: bool): void {
+    }
+    fun debugSetSkipSingle(name: string): void {
+    }
+    fun debugSetTimeKernels(on: bool): void {
+    }
+    fun debugLaunchCounts(): Map<string, int> = Map()
+    fun debugKernelNanos(): Map<string, int> = Map()
+    fun sha256Memory(address: int, size: int): string? {
+        this.hashes += 1
+        this.answer
+    }
+}
+
+fun fail(message: string): int {
+    println("platform test FAILED: $message")
+    1
+}
+
+fun repeated(piece: string, count: int): string {
+    val parts: array<string> = []
+    for (i in 0 until count) parts.append(piece)
+    parts.join("")
+}
+
+trusted fun linuxDigest(platform: Platform, bytes: string): string? =
+    platform.sha256Memory(nativeStringDataAddress(bytes), bytes.size)
+
+fun main: int {
+    // 3 MiB plus a tail crosses the AF_ALG path's 1 MiB send chunks.
+    val inputs = ["", "abc", repeated("abla-grad cache key ", 52429 * 3) + "tail"]
+    for (input in inputs) {
+        if (cacheSha256(input) != sha256(input)) return fail("cacheSha256 without a platform differs from sha256 (${input.size} bytes)")
+    }
+    val linux = cudaPlatform()
+    if (linux.name() != "CUDA") return fail("the Linux platform is named ${linux.name()}")
+    for (input in inputs) {
+        val digest = linuxDigest(linux, input)
+        // A kernel without AF_ALG hashing answers null, and the callers fall back to the standard library.
+        if (digest != null && digest != sha256(input)) return fail("AF_ALG digest of ${input.size} bytes differs from sha256")
+    }
+    platformUseForCaches(linux)
+    for (input in inputs) {
+        if (cacheSha256(input) != sha256(input)) return fail("cacheSha256 through the Linux platform differs (${input.size} bytes)")
+    }
+
+    val fake = FakePlatform()
+    platformUseForCaches(fake)
+    if (cacheSha256("abc") != sha256("abc") || fake.hashes != 1) return fail("a null platform hash did not fall back (${fake.hashes} calls)")
+    fake.answer = "fixed"
+    if (cacheSha256("abc") != "fixed" || fake.hashes != 2) return fail("cacheSha256 did not use the installed platform")
+    if (fake.lastDiagnostic() != "no fake device") return fail("lastDiagnostic without an allocation failure is ${fake.lastDiagnostic()}")
+
+    if (linux.debugLaunchCounts().size != 0 || linux.debugKernelNanos().size != 0) return fail("the debug counters do not start empty")
+    val counts: Map<string, int> = Map()
+    counts.set("rmsnorm", 3)
+    counts.set("add", 1)
+    val copy = kernelCountsCopy(counts)
+    counts.set("add", 9)
+    val names = copy.keys()
+    if (names.size != 2 || names[0] != "rmsnorm" || names[1] != "add" || (copy.get("add") ?? 0) != 1)
+        return fail("kernelCountsCopy does not keep the order and values")
+    println("platform test passed")
+    0
+}

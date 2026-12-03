@@ -1,0 +1,38 @@
+// The Linux platform: CUDA devices (cuda.ab) and the kernel's AF_ALG socket for cache hashes (cache_hash.ab).
+import "backend.ab"
+import "cuda.ab"
+import "platform.ab"
+import "../cache_hash.ab"
+
+class CudaPlatform : Platform {
+    fun name(): string = "CUDA"
+    fun createBackend(ordinal: int): Backend? = cudaBackend(i32(ordinal))
+    fun closeBackend(backend: Backend): bool {
+        val cuda = backend as? CudaBackend
+        if (cuda == null) return false
+        cuda.close()
+    }
+    fun lastError(): string = cudaLastError()
+    fun lastAllocationError(): string = cudaLastAllocationError()
+    fun clearAllocationError(): void {
+        cudaClearAllocationError()
+    }
+    fun lastDiagnostic(): string = cudaLastDiagnostic()
+    fun debugSkipKernel(name: string): void {
+        cudaKernelDebug().skipKernels.append(name)
+    }
+    fun debugSetAlways(on: bool): void {
+        cudaKernelDebug().always = on
+    }
+    fun debugSetSkipSingle(name: string): void {
+        cudaKernelDebug().skipSingle = name
+    }
+    fun debugSetTimeKernels(on: bool): void {
+        cudaKernelDebug().timeKernels = on
+    }
+    fun debugLaunchCounts(): Map<string, int> = kernelCountsCopy(cudaKernelDebug().launchCounts)
+    fun debugKernelNanos(): Map<string, int> = kernelCountsCopy(cudaKernelDebug().kernelNanos)
+    fun sha256Memory(address: int, size: int): string? = kernelSha256Memory(address, size)
+}
+
+fun cudaPlatform(): Platform = CudaPlatform()

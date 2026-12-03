@@ -1,5 +1,5 @@
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "abla/float"
 import "abla/float/text"
 import "abla/io"
@@ -60,15 +60,15 @@ trusted fun testMatvec(backend: Backend, rows: int, cols: int): bool {
 }
 
 fun main: int {
-    val backend = cudaBackend()
+    val backend = testPlatform().createBackend(0)
     if (backend == null) {
-        eprintln(cudaLastError())
+        eprintln(testPlatform().lastError())
         return 1
     }
     val passed = testMatvec(backend, 7, 97) && testMatvec(backend, 37, 1152)
-    val closed = backend.close()
+    val closed = testPlatform().closeBackend(backend)
     if (!passed || !closed) {
-        eprintln(cudaLastError())
+        eprintln(testPlatform().lastError())
         return 1
     }
     println("CUDA FP32 matvec matches FP64 CPU reference (7x97 and 37x1152)")

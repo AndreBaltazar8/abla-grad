@@ -1,0 +1,76 @@
+// The host system as the shared program sees it: the GPU backend and its diagnostics, the kernel debug switches of the
+// bench commands, and the OS services that differ between targets. Each target's entry passes its platform to appMain
+// (src/app.ab); nothing above src/backend/ names a concrete backend.
+import "backend.ab"
+import "abla/crypto"
+import "abla/unsafe/memory"
+
+// Debug switches the bench commands set through their Platform and the backend reads at every launch.
+class KernelDebug(
+    // Kernel name -> launches recorded so far, plus every launch while `always` is set (decode-bench --launches,
+    // prefill-bench --profile).
+    val launchCounts: Map<string, int> = Map(),
+    // decode-bench --skip a,b: launches of these kernels are left out of a recording, to price their share of the
+    // critical path (the output is garbage).
+    val skipKernels: array<string> = [],
+    // Apply the skip list and `skipSingle` to every launch (not only recordings) and count every launch.
+    var always: bool = false,
+    var skipSingle: string = "",
+    // With `always`: every launch is bracketed by device synchronizations and its wall time added to kernelNanos[kernel].
+    var timeKernels: bool = false,
+    val kernelNanos: Map<string, int> = Map()
+)
+
+interface Platform {
+    // The backend's name in messages ("CUDA").
+    fun name(): string
+    // A backend on device `ordinal`, or null with lastError() saying why.
+    fun createBackend(ordinal: int): Backend?
+    // Releases a backend made by createBackend; false while it still owns device buffers.
+    fun closeBackend(backend: Backend): bool
+    // The most recent backend failure.
+    fun lastError(): string
+    // The most recent failed device allocation with its size, "" when none failed since clearAllocationError(). Kept
+    // when later cleanup replaces lastError().
+    fun lastAllocationError(): string
+    fun clearAllocationError(): void
+    // The allocation failure when there is one, else the last error.
+    fun lastDiagnostic(): string {
+        val allocation = this.lastAllocationError()
+        if (allocation != "") allocation else this.lastError()
+    }
+    // The KernelDebug switches of this platform's backends, for decode-bench and prefill-bench.
+    fun debugSkipKernel(name: string): void
+    fun debugSetAlways(on: bool): void
+    fun debugSetSkipSingle(name: string): void
+    fun debugSetTimeKernels(on: bool): void
+    // Copies of the per-kernel launch counts and launch nanoseconds, in first-launch order.
+    fun debugLaunchCounts(): Map<string, int>
+    fun debugKernelNanos(): Map<string, int>
+    // SHA-256 of `size` bytes at `address` through an OS service faster than the standard library, or null to use the
+    // standard library (same digest). The caller keeps the memory alive until it returns.
+    fun sha256Memory(address: int, size: int): string?
+}
+
+fun kernelCountsCopy(counts: Map<string, int>): Map<string, int> {
+    val copy: Map<string, int> = Map()
+    for (name in counts.keys()) copy.set(name, counts.get(name) ?? 0)
+    copy
+}
+
+private var cachePlatform: Platform? = null
+
+// From now on, cache hashes go through `platform` (appMain sets it; without it they use the standard library).
+fun platformUseForCaches(platform: Platform): void {
+    cachePlatform = platform
+}
+
+// SHA-256 of mapped memory for cache keys; null when no platform service is available (hash with the standard library).
+fun cacheSha256Memory(address: int, size: int): string? {
+    val platform = cachePlatform
+    if (platform == null) return null
+    platform.sha256Memory(address, size)
+}
+
+trusted fun cacheSha256(bytes: string): string =
+    cacheSha256Memory(nativeStringDataAddress(bytes), bytes.size) ?? sha256(bytes)

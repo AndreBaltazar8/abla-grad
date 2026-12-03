@@ -4,7 +4,7 @@ import "abla/float"
 import "abla/float/text"
 import "abla/math"
 import "../../src/backend/backend.ab"
-import "../../src/backend/cuda.ab"
+import "../device_platform.ab"
 import "support.ab"
 
 fun close(name: string, got: array<f32>, expected: array<f64>): bool {
@@ -190,10 +190,10 @@ fun run(var backend: Backend): bool {
 }
 
 fun main: int {
-    var backend = cudaBackend() ?? return 1
+    var backend = testPlatform().createBackend(0) ?? return 1
     val ok = run(backend)
     if (!ok) {
-        println("elementwise kernel test FAILED (${cudaLastError()})")
+        println("elementwise kernel test FAILED (${testPlatform().lastError()})")
         return 1
     }
     println("elementwise kernel test passed")

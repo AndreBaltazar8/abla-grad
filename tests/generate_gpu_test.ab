@@ -3,6 +3,7 @@ import "../src/cli/generate.ab"
 import "../src/cli/sampler.ab"
 import "../src/gguf/reader.ab"
 import "../src/tokenizer/tokenizer.ab"
+import "device_platform.ab"
 import "abla/float"
 import "abla/float/text"
 import "abla/fs"
@@ -88,7 +89,7 @@ fun main: int {
     val terminal = eog && stable == expected.size
     val expectedOutput = if (terminal) stable - 1 else stable
     val actual: array<int> = []
-    val status = generateTokens(file, tokenizer, ids, context, stable, tokenSampler(0.0, 1.0, 0),
+    val status = generateTokens(testPlatform(), file, tokenizer, ids, context, stable, tokenSampler(0.0, 1.0, 0),
         { token -> actual.append(token) })
     if (status != 0) return status
     for (i in 0 until expectedOutput) {

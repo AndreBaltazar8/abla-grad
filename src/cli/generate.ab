@@ -6,7 +6,7 @@ import "abla/math"
 import "abla/text"
 import "abla/process/time"
 import "../backend/backend.ab"
-import "../backend/cuda.ab"
+import "../backend/platform.ab"
 import "../gguf/reader.ab"
 import "../model/inkling.ab"
 import "../model/inkling_config.ab"
@@ -113,25 +113,25 @@ private fun forwardGeneration(
 }
 
 private fun generateLoop(
-    var backend: Backend, inkling: InklingModel?, llama: LlamaModel?, prompt: array<int>,
+    platform: Platform, var backend: Backend, inkling: InklingModel?, llama: LlamaModel?, prompt: array<int>,
     var sampler: TokenSampler, maxTokens: int, stops: array<int>, var emit: FnMut(int) -> void
 ): int {
     for (pos in 0 until prompt.size) {
         if (!forwardGeneration(backend, inkling, llama, prompt[pos], pos))
-            return generateError("forward failed at prompt token $pos (${cudaLastError()})")
+            return generateError("forward failed at prompt token $pos (${platform.lastError()})")
     }
 
     for (index in 0 until maxTokens) {
         val row = if (inkling != null) inkling.readLogits(backend)
             else if (llama != null) llama.readLogits(backend) else null
-        if (row == null) return generateError("could not download logits (${cudaLastError()})")
+        if (row == null) return generateError("could not download logits (${platform.lastError()})")
         val token = sampler.choose(row)
         if (token < 0) return generateError("model returned no usable logits")
         for (stop in stops) if (stop == token) return 0
         emit(token)
         if (index + 1 < maxTokens &&
             !forwardGeneration(backend, inkling, llama, token, prompt.size + index))
-            return generateError("forward failed at generated token $index (${cudaLastError()})")
+            return generateError("forward failed at generated token $index (${platform.lastError()})")
     }
     0
 }
@@ -139,7 +139,7 @@ private fun generateLoop(
 // Runs a continuation on the selected model. Publishes each nonterminal ID
 // as soon as it is selected, before computing the next position.
 fun generateTokens(
-    file: GgufFile, tokenizer: Tokenizer, prompt: array<int>, context: int,
+    platform: Platform, file: GgufFile, tokenizer: Tokenizer, prompt: array<int>, context: int,
     maxTokens: int, var sampler: TokenSampler, var emit: FnMut(int) -> void, drafterPath: string = ""
 ): int {
     if (prompt.size == 0) return generateError("prompt tokenized to zero tokens")
@@ -156,31 +156,31 @@ fun generateTokens(
         val config = inklingConfigFrom(file) ?? return generateError(inklingConfigLastError())
         if (config.nVocab != tokenizer.vocabSize()) return generateError("tokenizer vocabulary size does not match the model")
         if (context > (file.getInt("$architecture.context_length") ?? context)) return generateError("--ctx exceeds the model context length")
-        var backend = cudaBackend() ?? return generateError(cudaLastError())
+        var backend = platform.createBackend(0) ?? return generateError(platform.lastError())
         // greedy decoding with a drafter next to the model (or --drafter): speculative decoding, same tokens as plain greedy up to near-ties
         val draftFile = if (drafterPath != "" && sampler.temperature == 0.0) ggufOpen(drafterPath) else null
         if (draftFile != null) {
             val slack = SPEC_CONTEXT_SLACK
             var model = inklingLoad(backend, file, config, context + slack) ?? return generateError(inklingLastError())
-            if (!model.reset(backend)) return generateError("could not reset Inkling (${cudaLastError()})")
+            if (!model.reset(backend)) return generateError("could not reset Inkling (${platform.lastError()})")
             var stats = SpecStats()
             if (!speculativeGenerate(backend, model, draftFile, prompt, maxTokens, stops, true, SPEC_DEFAULT_PROPOSALS, stats, emit))
                 return generateError(speculateLastError())
             return 0
         }
         val model = inklingLoad(backend, file, config, context) ?? return generateError(inklingLastError())
-        if (!model.reset(backend)) return generateError("could not reset Inkling (${cudaLastError()})")
-        return generateLoop(backend, model, null, prompt, sampler, maxTokens, stops, emit)
+        if (!model.reset(backend)) return generateError("could not reset Inkling (${platform.lastError()})")
+        return generateLoop(platform, backend, model, null, prompt, sampler, maxTokens, stops, emit)
     }
     val config = llamaConfigFrom(file) ?? return generateError(llamaConfigLastError())
     if (config.nVocab != tokenizer.vocabSize()) return generateError("tokenizer vocabulary size does not match the model")
     if (context > config.nCtxTrain) return generateError("--ctx exceeds the model context length")
-    var backend = cudaBackend() ?? return generateError(cudaLastError())
+    var backend = platform.createBackend(0) ?? return generateError(platform.lastError())
     val model = llamaLoad(backend, file, config, context) ?? return generateError(llamaLastError())
-    generateLoop(backend, null, model, prompt, sampler, maxTokens, stops, emit)
+    generateLoop(platform, backend, null, model, prompt, sampler, maxTokens, stops, emit)
 }
 
-fun cmdGenerate(args: array<string>): int {
+fun cmdGenerate(platform: Platform, args: array<string>): int {
     val options = generateArgs(args)
     if (options == null) {
         eprintln("usage: abla-grad generate <model.gguf> [--tokenizer PATH] (--prompt TEXT | --prompt-file F | --chat TEXT) [--max-tokens N] [--temp T] [--top-p P] [--seed S] [--ctx N]")
@@ -198,7 +198,7 @@ fun cmdGenerate(args: array<string>): int {
     val context = if (options.context > 0) options.context else ids.size + options.maxTokens
     val sampler = tokenSampler(options.temperature, options.topP, options.seed)
     val stream = Utf8TokenStream()
-    val result = generateTokens(file, tokenizer, ids, context, options.maxTokens, sampler,
+    val result = generateTokens(platform, file, tokenizer, ids, context, options.maxTokens, sampler,
         { token -> print(stream.push(tokenizer.decode([token]))) }, drafterFor(options))
     if (result == 0) print(stream.finish())
     result
