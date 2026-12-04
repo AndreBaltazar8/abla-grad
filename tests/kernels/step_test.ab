@@ -1,129 +1,201 @@
-// The step-buffer kernels (kv_store_step, scale_tau, step_advance) against the position-argument kernels they replace.
+// The step-buffer kernels (kv_store_step, scale_tau, step_advance, step_record, the speculation cycle) against the
+// position-argument kernels they replace and host references. With a kernel set that lacks some of them (testSetHas),
+// the others are checked and the missing ones named.
 import "abla/io"
 import "abla/float"
 import "abla/float/text"
 import "abla/math"
+import "abla/text"
 import "../../src/backend/backend.ab"
 import "../device_platform.ab"
 import "support.ab"
 
-fun run(var backend: Backend): bool {
+// Whether to check every one of `kernels`; those the kernel set lacks are added to `skipped`.
+fun has(kernels: array<string>, var skipped: array<string>): bool {
+    var all = true
+    for (kernel in kernels) {
+        if (testSetHas(kernel)) continue
+        all = false
+        var listed = false
+        for (name in skipped) if (name == kernel) listed = true
+        if (!listed) skipped.append(kernel)
+    }
+    all
+}
+
+fun run(var backend: Backend, var skipped: array<string>): bool {
     var ok = true
     val step = uploadWords(backend, [77, 3, 0, 0]) ?? return false
 
     // kv_store_step at step[1] == 3 must equal kv_store at position 3
-    val k = testSignal(16, 11)
-    val v = testSignal(16, 12)
-    val zeros: array<f32> = []
-    for (i in 0 until 80) zeros.append(0.0)
-    val dk = uploadFloats(backend, k) ?? return false
-    val dv = uploadFloats(backend, v) ?? return false
-    val a1 = uploadFloats(backend, zeros) ?? return false
-    val a2 = uploadFloats(backend, zeros) ?? return false
-    val b1 = uploadFloats(backend, zeros) ?? return false
-    val b2 = uploadFloats(backend, zeros) ?? return false
-    if (!backend.launch("kv_store", kernelArgs().pointer(dk).pointer(dv).pointer(a1).pointer(a2).u32(3).u32(2).u32(8).u32(5), [16])) return false
-    if (!backend.launch("kv_store_step", kernelArgs().pointer(dk).pointer(dv).pointer(b1).pointer(b2).pointer(step).u32(2).u32(8).u32(5), [16])) return false
-    val ek = downloadFloats(backend, a1, 80) ?? return false
-    val ev = downloadFloats(backend, a2, 80) ?? return false
-    val gk = downloadFloats(backend, b1, 80) ?? return false
-    val gv = downloadFloats(backend, b2, 80) ?? return false
-    for (i in 0 until 80) {
-        if (ek[i] != gk[i] || ev[i] != gv[i]) {
-            println("kv_store_step: differs from kv_store at $i")
-            ok = false
+    if (has(["kv_store", "kv_store_step"], skipped)) {
+        val k = testSignal(16, 11)
+        val v = testSignal(16, 12)
+        val zeros: array<f32> = []
+        for (i in 0 until 80) zeros.append(0.0)
+        val dk = uploadFloats(backend, k) ?? return false
+        val dv = uploadFloats(backend, v) ?? return false
+        val a1 = uploadFloats(backend, zeros) ?? return false
+        val a2 = uploadFloats(backend, zeros) ?? return false
+        val b1 = uploadFloats(backend, zeros) ?? return false
+        val b2 = uploadFloats(backend, zeros) ?? return false
+        if (!backend.launch("kv_store", kernelArgs().pointer(dk).pointer(dv).pointer(a1).pointer(a2).u32(3).u32(2).u32(8).u32(5), [16])) return false
+        if (!backend.launch("kv_store_step", kernelArgs().pointer(dk).pointer(dv).pointer(b1).pointer(b2).pointer(step).u32(2).u32(8).u32(5), [16])) return false
+        val ek = downloadFloats(backend, a1, 80) ?? return false
+        val ev = downloadFloats(backend, a2, 80) ?? return false
+        val gk = downloadFloats(backend, b1, 80) ?? return false
+        val gv = downloadFloats(backend, b2, 80) ?? return false
+        for (i in 0 until 80) {
+            if (ek[i] != gk[i] || ev[i] != gv[i]) {
+                println("kv_store_step: differs from kv_store at $i")
+                ok = false
+            }
         }
     }
 
     // scale_tau at pos 3: tau = 1 + alpha * log(max(1, 4 / floor)); floor 2 -> 1 + 0.5 * ln 2
-    val x = testSignal(100, 21)
-    val dx = uploadFloats(backend, x) ?? return false
-    if (!backend.launch("scale_tau", kernelArgs().pointer(dx).pointer(step).f32(2.0).f32(0.5).u32(100), [100])) return false
-    val scaled = downloadFloats(backend, dx, 100) ?? return false
-    val tau = 1.0 + 0.5 * log(2.0)
-    for (i in 0 until 100) {
-        val expected = f32ToF64(x[i]) * tau
-        if (!(fabs(f32ToF64(scaled[i]) - expected) <= 0.000001 + fabs(expected) * 0.000002)) {
-            println("scale_tau[$i]: expected $expected, got ${f32ToF64(scaled[i])}")
-            ok = false
+    if (has(["scale_tau"], skipped)) {
+        val x = testSignal(100, 21)
+        val dx = uploadFloats(backend, x) ?? return false
+        if (!backend.launch("scale_tau", kernelArgs().pointer(dx).pointer(step).f32(2.0).f32(0.5).u32(100), [100])) return false
+        val scaled = downloadFloats(backend, dx, 100) ?? return false
+        val tau = 1.0 + 0.5 * log(2.0)
+        for (i in 0 until 100) {
+            val expected = f32ToF64(x[i]) * tau
+            if (!(fabs(f32ToF64(scaled[i]) - expected) <= 0.000001 + fabs(expected) * 0.000002)) {
+                println("scale_tau[$i]: expected $expected, got ${f32ToF64(scaled[i])}")
+                ok = false
+            }
         }
     }
 
     // step_advance: position moves, token stays
-    if (!backend.launch("step_advance", kernelArgs().pointer(step), [1])) return false
-    if (!backend.launch("step_advance", kernelArgs().pointer(step), [1])) return false
-    val after = downloadWords(backend, step, 4) ?? return false
-    if (after[0] != 77 || after[1] != 5) {
-        println("step_advance: expected [77, 5], got [${after[0]}, ${after[1]}]")
-        ok = false
-    }
-
-    // spec cycle: spec_begin, spec_accept for every (count, matching rows) combination, copy_select
-    for (n in 0 until 3) {
-        for (matches in 0 until 3) {
-            // proposals p1 = 11, p2 = 12; argmax rows: row0 = 11 (or 90 if no match), row1 = 12 (or 91), row2 = 33
-            val argmax0 = if (matches >= 1) 11 else 90
-            val argmax1 = if (matches >= 2) 12 else 91
-            val stepWords = uploadWords(backend, [77, 5, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) ?? return false
-            val spec = uploadWords(backend, [0, 11, 12, n, argmax0, argmax1, 33, 0]) ?? return false
-            if (!backend.launch("spec_begin", kernelArgs().pointer(stepWords).pointer(spec), [1])) return false
-            if (!backend.launch("spec_accept", kernelArgs().pointer(stepWords).pointer(spec).u32(12), [1])) return false
-            val s = downloadWords(backend, stepWords, 16) ?? return false
-            val sp = downloadWords(backend, spec, 8) ?? return false
-            // reference
-            var a = 0
-            if (n >= 1 && argmax0 == 11) {
-                a = 1
-                if (n >= 2 && argmax1 == 12) a = 2
-            }
-            val rows = [argmax0, argmax1, 33]
-            var good = sp[0] == 77 && s[1] == 5 + a + 1 && s[3] == a && s[0] == rows[a] && sp[7] == a
-            for (k in 0 until a + 1) if (s[4 + 5 + k] != rows[k]) good = false
-            if (!good) {
-                println("spec_accept n=$n matches=$matches: step [${s[0]}, ${s[1]}, ${s[2]}, ${s[3]}] log ${s[9]} ${s[10]} ${s[11]}, expected a=$a")
-                ok = false
-            }
-            // copy_select: three snapshots of 5 floats
-            val snaps = uploadFloats(backend, [1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0, 3.0]) ?? return false
-            val dst = uploadFloats(backend, [0.0, 0.0, 0.0, 0.0, 0.0]) ?? return false
-            if (!backend.launch("copy_select_f32", kernelArgs().pointer(snaps).pointer(dst).pointer(stepWords).u32(5).u32(5), [5])) return false
-            val copied = downloadFloats(backend, dst, 5) ?? return false
-            for (i in 0 until 5) if (copied[i] != f64ToF32(f64FromInt(a + 1))) {
-                println("copy_select a=$a: element $i is ${copied[i]}")
-                ok = false
-            }
+    if (has(["step_advance"], skipped)) {
+        if (!backend.launch("step_advance", kernelArgs().pointer(step), [1])) return false
+        if (!backend.launch("step_advance", kernelArgs().pointer(step), [1])) return false
+        val after = downloadWords(backend, step, 4) ?? return false
+        if (after[0] != 77 || after[1] != 5) {
+            println("step_advance: expected [77, 5], got [${after[0]}, ${after[1]}]")
+            ok = false
         }
     }
 
+    // spec cycle: spec_begin, spec_accept for every (count, matching rows) combination, copy_select
+    if (has(["spec_begin", "spec_accept", "copy_select_f32"], skipped)) {
+        for (n in 0 until 3) {
+            for (matches in 0 until 3) {
+                // proposals p1 = 11, p2 = 12; argmax rows: row0 = 11 (or 90 if no match), row1 = 12 (or 91), row2 = 33
+                val argmax0 = if (matches >= 1) 11 else 90
+                val argmax1 = if (matches >= 2) 12 else 91
+                val stepWords = uploadWords(backend, [77, 5, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) ?? return false
+                val spec = uploadWords(backend, [0, 11, 12, n, argmax0, argmax1, 33, 0]) ?? return false
+                if (!backend.launch("spec_begin", kernelArgs().pointer(stepWords).pointer(spec), [1])) return false
+                if (!backend.launch("spec_accept", kernelArgs().pointer(stepWords).pointer(spec).u32(12), [1])) return false
+                val s = downloadWords(backend, stepWords, 16) ?? return false
+                val sp = downloadWords(backend, spec, 8) ?? return false
+                // reference
+                var a = 0
+                if (n >= 1 && argmax0 == 11) {
+                    a = 1
+                    if (n >= 2 && argmax1 == 12) a = 2
+                }
+                val rows = [argmax0, argmax1, 33]
+                var good = sp[0] == 77 && s[1] == 5 + a + 1 && s[3] == a && s[0] == rows[a] && sp[7] == a
+                for (k in 0 until a + 1) if (s[4 + 5 + k] != rows[k]) good = false
+                if (!good) {
+                    println("spec_accept n=$n matches=$matches: step [${s[0]}, ${s[1]}, ${s[2]}, ${s[3]}] log ${s[9]} ${s[10]} ${s[11]}, expected a=$a")
+                    ok = false
+                }
+                // copy_select: three snapshots of 5 floats
+                val snaps = uploadFloats(backend, [1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0, 3.0]) ?? return false
+                val dst = uploadFloats(backend, [0.0, 0.0, 0.0, 0.0, 0.0]) ?? return false
+                if (!backend.launch("copy_select_f32", kernelArgs().pointer(snaps).pointer(dst).pointer(stepWords).u32(5).u32(5), [5])) return false
+                val copied = downloadFloats(backend, dst, 5) ?? return false
+                for (i in 0 until 5) if (copied[i] != f64ToF32(f64FromInt(a + 1))) {
+                    println("copy_select a=$a: element $i is ${copied[i]}")
+                    ok = false
+                }
+            }
+        }
+
+    }
+
     // spec_accept_n: n proposals 0..4, the first `matches` rows agree
-    for (n in 0 until 5) {
-        for (matches in 0 until 5) {
-            val spec = uploadWords(backend, [0, 11, 12, 13, 14, n, 0, 0, if (matches >= 1) 11 else 90, if (matches >= 2) 12 else 91, if (matches >= 3) 13 else 92,
-                if (matches >= 4) 14 else 93, 55, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) ?? return false
-            val stepWords = uploadWords(backend, [77, 5, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) ?? return false
-            if (!backend.launch("spec_accept_n", kernelArgs().pointer(stepWords).pointer(spec).u32(16), [1])) return false
-            val s = downloadWords(backend, stepWords, 20) ?? return false
-            val sp = downloadWords(backend, spec, 16) ?? return false
-            var a = 0
-            while (a < n && a < matches) a = a + 1
-            val rows = [if (matches >= 1) 11 else 90, if (matches >= 2) 12 else 91, if (matches >= 3) 13 else 92, if (matches >= 4) 14 else 93, 55]
-            var good = s[1] == 5 + a + 1 && s[3] == a && s[0] == rows[a] && sp[6] == a
-            for (k in 0 until a + 1) if (s[4 + 5 + k] != rows[k]) good = false
-            if (!good) {
-                println("spec_accept_n n=$n matches=$matches: step [${s[0]}, ${s[1]}, ${s[2]}, ${s[3]}], expected a=$a")
-                ok = false
+    if (has(["spec_accept_n"], skipped)) {
+        for (n in 0 until 5) {
+            for (matches in 0 until 5) {
+                val spec = uploadWords(backend, [0, 11, 12, 13, 14, n, 0, 0, if (matches >= 1) 11 else 90, if (matches >= 2) 12 else 91, if (matches >= 3) 13 else 92,
+                    if (matches >= 4) 14 else 93, 55, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) ?? return false
+                val stepWords = uploadWords(backend, [77, 5, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) ?? return false
+                if (!backend.launch("spec_accept_n", kernelArgs().pointer(stepWords).pointer(spec).u32(16), [1])) return false
+                val s = downloadWords(backend, stepWords, 20) ?? return false
+                val sp = downloadWords(backend, spec, 16) ?? return false
+                var a = 0
+                while (a < n && a < matches) a = a + 1
+                val rows = [if (matches >= 1) 11 else 90, if (matches >= 2) 12 else 91, if (matches >= 3) 13 else 92, if (matches >= 4) 14 else 93, 55]
+                var good = s[1] == 5 + a + 1 && s[3] == a && s[0] == rows[a] && sp[6] == a
+                for (k in 0 until a + 1) if (s[4 + 5 + k] != rows[k]) good = false
+                if (!good) {
+                    println("spec_accept_n n=$n matches=$matches: step [${s[0]}, ${s[1]}, ${s[2]}, ${s[3]}], expected a=$a")
+                    ok = false
+                }
             }
         }
     }
     ok
 }
 
+// The device's greedy token feedback (InklingModel.recordDecode): argmax into step[0], step_record logs it at word
+// 4 + step[1], step_advance moves the position: three tokens from position 0. Then a step_record into the last log word.
+fun runFeedback(var backend: Backend, var skipped: array<string>): bool {
+    if (!has(["argmax", "step_record", "step_advance"], skipped)) return true
+    val words: array<int> = []
+    for (i in 0 until 4 + 12) words.append(if (i >= 4) 7 else 0)
+    words[3] = 9
+    val step = uploadWords(backend, words) ?? return false
+    val winners = [42, 0, 1999]
+    val expected: array<int> = []
+    for (w in words) expected.append(w)
+    for (round in 0 until winners.size) {
+        val logits = testSignal(2000, 30 + round)
+        logits[winners[round]] = 64.0
+        val dl = uploadFloats(backend, logits) ?? return false
+        if (!backend.launch("argmax", kernelArgs().pointer(dl).u32(2000).pointer(step), [1]) ||
+            !backend.launch("step_record", kernelArgs().pointer(step), [1]) ||
+            !backend.launch("step_advance", kernelArgs().pointer(step), [1])) return false
+        expected[4 + round] = winners[round]
+    }
+    expected[0] = winners[winners.size - 1]
+    expected[1] = winners.size
+    val got = downloadWords(backend, step, words.size) ?? return false
+    for (i in 0 until words.size) {
+        if (got[i] != expected[i]) {
+            println("argmax/step_record/step_advance: step word $i is ${got[i]}, expected ${expected[i]}")
+            return false
+        }
+    }
+    // step_record at position 11 writes the last log word.
+    val last = uploadWords(backend, [5, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) ?? return false
+    if (!backend.launch("step_record", kernelArgs().pointer(last), [1])) return false
+    val logged = downloadWords(backend, last, 16) ?? return false
+    for (i in 0 until 16) {
+        val want = if (i == 0) 5 else if (i == 1) 11 else if (i == 15) 5 else 0
+        if (logged[i] != want) {
+            println("step_record at position 11: step word $i is ${logged[i]}, expected $want")
+            return false
+        }
+    }
+    true
+}
+
 fun main: int {
     var backend = testPlatform().createBackend(0) ?? return 1
-    if (!run(backend)) {
+    var skipped: array<string> = []
+    if (!run(backend, skipped) || !runFeedback(backend, skipped)) {
         println("step kernel test FAILED (${testPlatform().lastError()})")
         return 1
     }
+    if (skipped.size > 0) println("step: not in the ${testPlatform().kernelSet()} kernel set, not checked: ${skipped.join(", ")}")
     println("step kernel test passed")
     0
 }

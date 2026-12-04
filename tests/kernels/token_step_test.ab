@@ -1,19 +1,23 @@
 import "../../src/backend/backend.ab"
+import "../device_platform.ab"
 import "attention_decode_test_support.ab"
 import "device_test_support.ab"
+import "abla/io"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 
-trusted fun testGatherStep(backend: Backend): bool {
-    val cols = 96
-    val weight = nativeByteBuffer(3 * 3 * 34)
+// gather_row_q8_0_step with step[0] = token against gather_row_q8_0 of that token, byte for byte, for each of `tokens`
+// in a table of `rows` rows of `cols` columns.
+trusted fun testGatherStep(backend: Backend, cols: int, rows: int, tokens: array<int>): bool {
+    val blocks = rows * cols / 32
+    val weight = nativeByteBuffer(blocks * 34)
     val reference = nativeByteBuffer(cols * 4)
     val output = nativeByteBuffer(cols * 4)
     val step = nativeByteBuffer(16)
     for (byte in 0 until weight.capacity) weight.store(byte, (byte * 5 + byte / 13) & 255)
-    for (block in 0 until 9) {
-        weight.store(block * 34, 0)
-        weight.store(block * 34 + 1, 0x38)
+    for (block in 0 until blocks) {
+        weight.store(block * 34, (block * 7) & 255)
+        weight.store(block * 34 + 1, if (block % 5 == 0) 0xb8 else 0x38)
     }
     val table = backend.allocate(weight.capacity)
     val state = backend.allocate(step.capacity)
@@ -24,7 +28,7 @@ trusted fun testGatherStep(backend: Backend): bool {
     val outputAddress = nativePointerAddress(output.address)
     val stepAddress = nativePointerAddress(step.address)
     val stepArgs = kernelArgs().pointer(table).pointer(state).pointer(result).u32(cols)
-    for (token in [0, 2]) {
+    for (token in tokens) {
         step.storeI64(0, token | (1 << 32))
         step.storeI64(8, 0)
         if (!backend.upload(state, 0, stepAddress, step.capacity) ||
@@ -34,15 +38,28 @@ trusted fun testGatherStep(backend: Backend): bool {
             !backend.download(result, 0, outputAddress, output.capacity)) return false
         for (col in 0 until cols) {
             if (ablaUnsafeLoadU32(nativePointerFromAddress(expectedAddress + col * 4)) !=
-                ablaUnsafeLoadU32(nativePointerFromAddress(outputAddress + col * 4))) return false
+                ablaUnsafeLoadU32(nativePointerFromAddress(outputAddress + col * 4))) {
+                eprintln("gather_row_q8_0_step token $token: column $col differs from gather_row_q8_0")
+                return false
+            }
         }
     }
     true
 }
 
-fun verify(backend: Backend): bool = testGatherStep(backend) &&
+fun verifyAttention(backend: Backend): bool {
+    if (!testSetHas("attention_decode_rel") || !testSetHas("attention_decode_rel_step")) {
+        println("attention_decode_rel_step: not in the ${testPlatform().kernelSet()} kernel set, not checked")
+        return true
+    }
     testAttention(backend, true, 0, 13, 0) &&
-    testAttention(backend, true, 3, 13, 11) &&
-    testAttention(backend, true, 0, 2, 11)
+        testAttention(backend, true, 3, 13, 11) &&
+        testAttention(backend, true, 0, 2, 11)
+}
+
+// 96 columns (three blocks, fewer than a group's threads) and Inkling's 2304 (nine groups), down to the last row.
+fun verify(backend: Backend): bool = testGatherStep(backend, 96, 3, [0, 2]) &&
+    testGatherStep(backend, 2304, 5, [4, 0, 3]) &&
+    verifyAttention(backend)
 
 fun main: int = runCudaKernelTest("step gather and relative attention (byte parity)", verify)

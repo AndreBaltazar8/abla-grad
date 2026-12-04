@@ -14,6 +14,7 @@ import "matvec_q8_0.ab"
 import "norm.ab"
 import "requant.ab"
 import "rope.ab"
+import "step.ab"
 
 // One launch's size: gridX x gridY threadgroups of `threads` threads, with `dynamicSharedBytes` of dynamic threadgroup
 // memory.
@@ -67,6 +68,9 @@ fun metalRequantGeometry(problem: array<int>): MetalKernelGeometry = metalGroups
 // A single group of 1024 threads.
 fun metalSingleGroupGeometry(problem: array<int>): MetalKernelGeometry = MetalKernelGeometry(1, 1, 1024)
 
+// One thread.
+fun metalSingleThreadGeometry(problem: array<int>): MetalKernelGeometry = MetalKernelGeometry(1, 1, 1)
+
 // ---- validators (the CUDA registry's, by argument position) ----
 
 fun metalCountIsLast3(args: KernelArgs, problem: array<int>): bool = args.words[3] == problem[0]
@@ -83,6 +87,30 @@ fun metalQ8MatvecShape(args: KernelArgs, problem: array<int>): bool = metalBlock
 fun metalKMatvecShape(args: KernelArgs, problem: array<int>): bool = metalBlockMatvecShape(args, problem, 256)
 
 fun metalNvfp4MatvecShape(args: KernelArgs, problem: array<int>): bool = metalBlockMatvecShape(args, problem, 64)
+
+// An indexed matvec (w, x, y, rows, cols, ids, nUsed, expertStride, xStride, scales) over a problem of rows x nUsed:
+// rows in whole blocks of `elements` columns (`bytes` bytes), each expert's `rows` rows inside its stride, and each
+// slot's input (xStride apart) a whole row, or one input for every slot (xStride 0). NVFP4 weights and strides are a
+// multiple of 4 bytes, as the CUDA set reads them in aligned words.
+fun metalIndexedShape(args: KernelArgs, problem: array<int>, elements: int, bytes: int): bool {
+    if (!metalBlockMatvecShape(args, problem, elements) || args.words[6] != problem[1]) return false
+    val cols = args.words[4]
+    val rowBytes = cols / elements * bytes
+    val stride = args.words[7]
+    val xStride = args.words[8]
+    stride > 0 && (elements != 64 || (stride % 4 == 0 && args.words[0] % 4 == 0)) && problem[0] <= stride / rowBytes &&
+        (xStride == 0 || xStride >= cols)
+}
+
+fun metalQ8IndexedShape(args: KernelArgs, problem: array<int>): bool = metalIndexedShape(args, problem, 32, 34)
+
+fun metalQ4KIndexedShape(args: KernelArgs, problem: array<int>): bool = metalIndexedShape(args, problem, 256, 144)
+
+fun metalQ5KIndexedShape(args: KernelArgs, problem: array<int>): bool = metalIndexedShape(args, problem, 256, 176)
+
+fun metalQ6KIndexedShape(args: KernelArgs, problem: array<int>): bool = metalIndexedShape(args, problem, 256, 210)
+
+fun metalNvfp4IndexedShape(args: KernelArgs, problem: array<int>): bool = metalIndexedShape(args, problem, 64, 36)
 
 // A gather (table, row, out, cols) of a row in whole blocks of 32 (Q8_0) or 256 (K-quant) columns.
 fun metalQ8GatherShape(args: KernelArgs, problem: array<int>): bool =
@@ -123,6 +151,9 @@ fun metalAttentionShape(args: KernelArgs, problem: array<int>): bool {
 // argmax (x, n, out): one launch over at least one element.
 fun metalArgmaxShape(args: KernelArgs, problem: array<int>): bool = problem[0] == 1 && args.words[1] > 0
 
+// step_advance, step_record (step): one launch.
+fun metalOneLaunch(args: KernelArgs, problem: array<int>): bool = problem[0] == 1
+
 // requant_q8_to_q6k (src, dst, rows, blocks): a problem of rows x blocks Q6_K blocks.
 fun metalRequantShape(args: KernelArgs, problem: array<int>): bool = problem[0] == args.words[2] * args.words[3]
 
@@ -131,7 +162,11 @@ fun metalRequantShape(args: KernelArgs, problem: array<int>): bool = problem[0] 
 private val metalArgsBinary = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
 private val metalArgsMatvec =
     [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32]
+private val metalArgsIndexed = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U64, KERNEL_ARG_U32, KERNEL_ARG_POINTER]
 private val metalArgsGather = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
+private val metalArgsGatherStep = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
+private val metalArgsStep = [KERNEL_ARG_POINTER]
 private val metalArgsRmsnorm = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_F32]
 private val metalArgsRope = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
     KERNEL_ARG_U32, KERNEL_ARG_F32, KERNEL_ARG_U32]
@@ -158,6 +193,9 @@ val metalKernelSpecs = [
     metalKernel(metalAttentionDecodeKernel, metalArgsAttention, metalAttentionShape, metalGroupGeometry),
     // argmax.ab
     metalKernel(metalArgmaxKernel, metalArgsArgmax, metalArgmaxShape, metalSingleGroupGeometry),
+    // step.ab
+    metalKernel(metalStepAdvanceKernel, metalArgsStep, metalOneLaunch, metalSingleThreadGeometry),
+    metalKernel(metalStepRecordKernel, metalArgsStep, metalOneLaunch, metalSingleThreadGeometry),
     // requant.ab
     metalKernel(metalRequantQ8ToQ6KKernel, metalArgsRequant, metalRequantShape, metalRequantGeometry,
         elementBytes = metalBytesFirstTwo),
@@ -173,6 +211,10 @@ val metalKernelSpecs = [
         elementBytes = metalBytesFirst),
     metalKernel(metalGatherRowQ8Kernel, metalArgsGather, metalQ8GatherShape, metalElementwiseGeometry,
         elementBytes = metalBytesFirst),
+    metalKernel(metalGatherRowQ8StepKernel, metalArgsGatherStep, metalQ8GatherShape, metalElementwiseGeometry,
+        elementBytes = metalBytesFirst),
+    metalKernel(metalMatvecQ8IndexedKernel, metalArgsIndexed, metalQ8IndexedShape, metalRowGeometry, 2, 9,
+        metalBytesFirst),
     // matvec_k.ab
     metalKernel(metalMatvecQ4KKernel, metalArgsMatvec, metalKMatvecShape, metalRowGeometry,
         elementBytes = metalBytesFirst),
@@ -180,13 +222,21 @@ val metalKernelSpecs = [
         elementBytes = metalBytesFirst),
     metalKernel(metalMatvecQ6KKernel, metalArgsMatvec, metalKMatvecShape, metalRowGeometry,
         elementBytes = metalBytesFirst),
+    metalKernel(metalMatvecQ4KIndexedKernel, metalArgsIndexed, metalQ4KIndexedShape, metalRowGeometry, 2, 9,
+        metalBytesFirst),
+    metalKernel(metalMatvecQ5KIndexedKernel, metalArgsIndexed, metalQ5KIndexedShape, metalRowGeometry, 2, 9,
+        metalBytesFirst),
+    metalKernel(metalMatvecQ6KIndexedKernel, metalArgsIndexed, metalQ6KIndexedShape, metalRowGeometry, 2, 9,
+        metalBytesFirst),
     metalKernel(metalGatherRowQ4KKernel, metalArgsGather, metalKGatherShape, metalElementwiseGeometry,
         elementBytes = metalBytesFirst),
     metalKernel(metalGatherRowQ6KKernel, metalArgsGather, metalKGatherShape, metalElementwiseGeometry,
         elementBytes = metalBytesFirst),
     // matvec_nvfp4.ab
     metalKernel(metalMatvecNvfp4Kernel, metalArgsMatvec, metalNvfp4MatvecShape, metalRowGeometry,
-        elementBytes = metalBytesFirst)
+        elementBytes = metalBytesFirst),
+    metalKernel(metalMatvecNvfp4IndexedKernel, metalArgsIndexed, metalNvfp4IndexedShape, metalRowGeometry, 2, 9,
+        metalBytesFirst)
 ]
 
 fun metalKernelSpec(name: string): MetalKernelSpec? {

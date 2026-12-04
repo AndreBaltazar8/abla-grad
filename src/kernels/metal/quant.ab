@@ -40,7 +40,11 @@ fun metalSum4(v: f32x4): f32 = (v.get(0) + v.get(1)) + (v.get(2) + v.get(3))
 
 // Whether x holds elements 0 to cols - 1 from a 16-byte boundary, so each f32x4 of a row at a multiple of 4 is one
 // aligned load.
-fun metalInputFast(x: KernelF32Buffer, cols: int): bool = cols <= x.size() && x.isAligned(0, 16)
+fun metalInputFast(x: KernelF32Buffer, cols: int): bool = metalInputFastAt(x, 0, cols)
+
+// The same for elements start to start + cols - 1.
+fun metalInputFastAt(x: KernelF32Buffer, start: int, cols: int): bool =
+    start >= 0 && start + cols <= x.size() && x.isAligned(start, 16)
 
 // Whether bytes start to start + bytes - 1 are inside w and start is a multiple of `alignment`.
 fun metalBytesFast(w: KernelU8Buffer, start: int, bytes: int, alignment: int): bool =
@@ -62,4 +66,13 @@ trusted fun metalU32(w: KernelU8Buffer, index: int, fast: bool): int =
 fun metalStoreRow(y: KernelF32Buffer, row: int, sum: f32) {
     val total = kernelSubgroupSum(sum)
     if (kernelSubgroupLane() == 0) y.store(row, total)
+}
+
+// metalStoreRow for an indexed matvec: y[at] = the row's sum, times scales[expert] when the launch passed scales (a
+// null pointer is an empty buffer).
+fun metalStoreExpertRow(y: KernelF32Buffer, at: int, sum: f32, scales: KernelF32Buffer,
+    expert: int) {
+    val total = kernelSubgroupSum(sum)
+    val scaled = if (scales.size() > 0) total * scales.load(expert) else total
+    if (kernelSubgroupLane() == 0) y.store(at, scaled)
 }

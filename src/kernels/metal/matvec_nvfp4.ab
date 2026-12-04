@@ -1,15 +1,17 @@
-// matvec_nvfp4 of the metal kernel set (registry.ab). GGML NVFP4 rows are blocks of 36 bytes for 64 weights: four UE4M3
-// scales (one per 16 weights), then four groups of eight bytes of E2M1 pairs (byte j of a group: weight j in its low
-// nibble, weight j + 8 in its high one). One 32-lane SIMD group a row: lane l takes 4-byte word l % 8 of blocks l / 8,
-// l / 8 + 4, ... (eight weights of group (l % 8) / 2) against two 16-byte loads of x, two blocks in flight an iteration;
-// each word's products are summed before its scale multiplies them, and simd_sum meets the lanes' sums. Misaligned rows
-// or inputs take the same lanes with checked loads.
+// matvec_nvfp4 and matvec_nvfp4_indexed of the metal kernel set (registry.ab). GGML NVFP4 rows are blocks of 36 bytes
+// for 64 weights: four UE4M3 scales (one per 16 weights), then four groups of eight bytes of E2M1 pairs (byte j of a
+// group: weight j in its low nibble, weight j + 8 in its high one). One 32-lane SIMD group a row: lane l takes 4-byte
+// word l % 8 of blocks l / 8, l / 8 + 4, ... (eight weights of group (l % 8) / 2) against two 16-byte loads of x, two
+// blocks in flight an iteration; each word's products are summed before its scale multiplies them, and simd_sum meets
+// the lanes' sums. Misaligned rows or inputs take the same lanes with checked loads. An indexed matvec is the same per
+// row of expert ids[slot], one launch row of groups per slot.
 import "abla/float"
 import "abla/kernel"
 import "quant.ab"
 
-// The launch name of the kernel below (its entry is metal_<name>).
+// The launch names of the kernels below (their entries are metal_<name>).
 val metalMatvecNvfp4Kernel = "matvec_nvfp4"
+val metalMatvecNvfp4IndexedKernel = "matvec_nvfp4_indexed"
 
 // Half the UE4M3 scale `code` (0 to 255): GGML reads 0x7f as 0 and ignores the top bit otherwise.
 fun metalNvfp4HalfScale(code: int): f32 {
@@ -42,14 +44,14 @@ private trusted fun metalNvfp4Part(w: KernelU8Buffer, x: KernelF32Buffer, base: 
         metalE2m1Twice(q >> 20), metalE2m1Twice(q >> 28), hi)
 }
 
-// This lane's sum of the NVFP4 row at byte `start` (`blocks` blocks).
-private trusted fun metalNvfp4Row(w: KernelU8Buffer, x: KernelF32Buffer, start: int, blocks: i32,
-    wFast: bool, xFast: bool): f32 {
+// This lane's sum of the NVFP4 row at byte `start` (`blocks` blocks) dot x from element `xStart`.
+private trusted fun metalNvfp4Row(w: KernelU8Buffer, x: KernelF32Buffer, start: int, xStart: int,
+    blocks: i32, wFast: bool, xFast: bool): f32 {
     val lane = metalLane()
     val part = int(lane & i32(7))
     var block = lane >> 3
     var base = start + int(block) * 36
-    var xAt = int(block) * 64
+    var xAt = xStart + int(block) * 64
     var a = f32(0.0)
     var b = f32(0.0)
     while (block + i32(4) < blocks) {
@@ -72,5 +74,27 @@ trusted fun metal_matvec_nvfp4(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF
     val blocks = cols / 64
     val start = row * blocks * 36
     val wFast = metalBytesFast(w, start, blocks * 36, 4)
-    metalStoreRow(y, row, metalNvfp4Row(w, x, start, i32(blocks), wFast, metalInputFast(x, cols)))
+    val xFast = metalInputFast(x, cols)
+    metalStoreRow(y, row, metalNvfp4Row(w, x, start, 0, i32(blocks), wFast, xFast))
+}
+
+/**
+ * y[slot * rows + row] = row `row` of expert ids[slot] of the NVFP4 matrices `w` (expertStride bytes apart) dot x from
+ * element slot * xStride, times scales[expert] when scales are given. One SIMD group a row, group row y the slot.
+ */
+@kernel
+trusted fun metal_matvec_nvfp4_indexed(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int, ids: KernelU32Buffer, nUsed: int, expertStride: int, xStride: int,
+    scales: KernelF32Buffer) {
+    val row = metalRow()
+    val slot = kernelGroupIdY()
+    if (row >= rows || slot >= nUsed) return
+    val expert = ids.load(slot)
+    val blocks = cols / 64
+    val start = expert * expertStride + row * blocks * 36
+    val xStart = slot * xStride
+    val wFast = metalBytesFast(w, start, blocks * 36, 4)
+    val xFast = metalInputFastAt(x, xStart, cols)
+    val sum = metalNvfp4Row(w, x, start, xStart, i32(blocks), wFast, xFast)
+    metalStoreExpertRow(y, slot * rows + row, sum, scales, expert)
 }

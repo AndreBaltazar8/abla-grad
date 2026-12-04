@@ -121,8 +121,77 @@ fun registry(): string {
     ""
 }
 
+val U64 = KERNEL_ARG_U64
+
+// matvec_<kind>_indexed (w, x, y, rows, cols, ids, nUsed, expertStride, xStride, scales) with `rows` rows of `cols`
+// columns, `slots` slots and the given strides, scales null or not, the weights at `wAddress`.
+fun indexedArgs(rows: int, cols: int, slots: int, stride: int, xStride: int, scaled: bool, wAddress: int = 4096): KernelArgs =
+    KernelArgs([P, P, P, U, U, P, U, U64, U, if (scaled) P else U64],
+        [wAddress, 8192, 12288, rows, cols, 16384, slots, stride, xStride, if (scaled) 20480 else 0],
+        [1000000, 100000, 100000, 0, 0, 32, 0, 0, 0, if (scaled) 512 else 0])
+
+class IndexedCase(val name: string, val args: KernelArgs)
+
+fun indexed(): string {
+    // Inkling's expert gate/up (2304 rows of 2304 NVFP4 columns, 8 slots of one x) and down (2304 rows of 1152, x 1152
+    // apart).
+    val gateUp = metalLaunchCheck("matvec_nvfp4_indexed", indexedArgs(2304, 2304, 8, 2304 * 1296, 0, true), [2304, 8])
+    val geometry = gateUp.geometry
+    if (gateUp.spec == null || geometry == null) return "an Inkling gate/up launch is refused: ${gateUp.error}"
+    if (geometry.gridX != 576 || geometry.gridY != 8 || geometry.threads != 128)
+        return "matvec_nvfp4_indexed over [2304, 8] runs ${geometry.gridX}x${geometry.gridY} groups of ${geometry.threads}"
+    val down = metalLaunchCheck("matvec_nvfp4_indexed", indexedArgs(2304, 1152, 8, 2304 * 648, 1152, false), [2304, 8])
+    if (down.spec == null) return "an Inkling down launch without scales is refused: ${down.error}"
+    val spec = down.spec ?? return "no matvec_nvfp4_indexed"
+    if (!sameWords(metalKernelWords(spec, indexedArgs(2304, 1152, 8, 2304 * 648, 1152, false)),
+        [4096, 1000000, 8192, 25000, 12288, 25000, 2304, 1152, 16384, 8, 8, 2304 * 648, 1152, 0, 0]))
+        return "matvec_nvfp4_indexed does not expand to (address, count) pairs with a null scale pointer"
+    val refused = [
+        // nUsed != problem[1]
+        IndexedCase("matvec_q8_0_indexed", indexedArgs(7, 64, 3, 7 * 68, 0, true)),
+        // cols not whole blocks
+        IndexedCase("matvec_q8_0_indexed", indexedArgs(7, 48, 2, 7 * 68, 0, true)),
+        IndexedCase("matvec_q4_k_indexed", indexedArgs(7, 384, 2, 7 * 216, 0, true)),
+        // an expert of fewer rows than the problem's
+        IndexedCase("matvec_q5_k_indexed", indexedArgs(7, 256, 2, 6 * 176, 0, true)),
+        IndexedCase("matvec_q6_k_indexed", indexedArgs(7, 256, 2, 7 * 210 - 1, 0, true)),
+        // an input stride shorter than a row
+        IndexedCase("matvec_q6_k_indexed", indexedArgs(7, 256, 2, 7 * 210, 255, true)),
+        // NVFP4 weights or strides off a 4-byte boundary, a zero stride
+        IndexedCase("matvec_nvfp4_indexed", indexedArgs(7, 64, 2, 7 * 36 + 2, 0, true)),
+        IndexedCase("matvec_nvfp4_indexed", indexedArgs(7, 64, 2, 7 * 36, 0, true, 4098)),
+        IndexedCase("matvec_nvfp4_indexed", indexedArgs(7, 64, 2, 0, 0, true))
+    ]
+    for (bad in refused) {
+        if (metalLaunchCheck(bad.name, bad.args, [bad.args.words[3], 2]).spec != null)
+            return "${bad.name} accepts an invalid launch (words ${listed(bad.args.words)})"
+    }
+    // Q8_0 and K-quant experts are read bytewise: an odd stride is fine.
+    for (name in ["matvec_q8_0_indexed", "matvec_q4_k_indexed", "matvec_q5_k_indexed", "matvec_q6_k_indexed"]) {
+        val cols = if (name == "matvec_q8_0_indexed") 64 else 256
+        val checked = metalLaunchCheck(name, indexedArgs(5, cols, 2, 5 * 210 * cols / 32 + 1, cols, false, 4097), [5, 2])
+        if (checked.spec == null) return "$name refuses a valid launch: ${checked.error}"
+    }
+    // The step kernels: one launch of one thread; the step gather a thread an element of whole Q8_0 blocks.
+    for (name in ["step_advance", "step_record"]) {
+        val args = KernelArgs([P], [4096], [64])
+        val checked = metalLaunchCheck(name, args, [1])
+        val one = checked.geometry
+        if (checked.spec == null || one == null || one.gridX != 1 || one.threads != 1) return "$name over [1] is refused"
+        if (metalLaunchCheck(name, args, [2]).spec != null) return "$name over [2] is accepted"
+    }
+    val gather = KernelArgs([P, P, P, U], [4096, 8192, 12288, 2304], [100000, 64, 9216, 0])
+    val gathered = metalLaunchCheck("gather_row_q8_0_step", gather, [2304])
+    val wide = gathered.geometry
+    if (gathered.spec == null || wide == null || wide.gridX != 9 || wide.threads != 256)
+        return "gather_row_q8_0_step over 2304 columns is refused or misshaped: ${gathered.error}"
+    if (metalLaunchCheck("gather_row_q8_0_step", KernelArgs([P, P, P, U], [4096, 8192, 12288, 48], [100000, 64, 192, 0]), [48]).spec != null)
+        return "gather_row_q8_0_step accepts 48 columns"
+    ""
+}
+
 fun main: int {
-    for (check in [parsing(), expansion(), shapes(), registry()]) if (check != "") return fail(check)
+    for (check in [parsing(), expansion(), shapes(), registry(), indexed()]) if (check != "") return fail(check)
     println("kernel set test passed (${metalKernelSpecs.size} metal kernels)")
     0
 }

@@ -1,15 +1,18 @@
-// matvec_q8_0 and gather_row_q8_0 of the metal kernel set (registry.ab). GGML Q8_0 rows are blocks of 34 bytes: a
-// binary16 scale, then 32 signed bytes. One 32-lane SIMD group a row: lane l takes quants 8 (l % 4) to 8 (l % 4) + 7 of
-// blocks l / 4, l / 4 + 8, ... (four 2-byte loads, the rows being only 2-byte aligned) against two 16-byte loads of x,
-// two blocks in flight an iteration; each block's eight products are summed before its scale multiplies them, and
-// simd_sum meets the lanes' sums. A row at an odd address or a misaligned input takes the same lanes with checked
-// loads.
+// matvec_q8_0, matvec_q8_0_indexed, gather_row_q8_0 and gather_row_q8_0_step of the metal kernel set (registry.ab).
+// GGML Q8_0 rows are blocks of 34 bytes: a binary16 scale, then 32 signed bytes. One 32-lane SIMD group a row: lane l
+// takes quants 8 (l % 4) to 8 (l % 4) + 7 of blocks l / 4, l / 4 + 8, ... (four 2-byte loads, the rows being only
+// 2-byte aligned) against two 16-byte loads of x, two blocks in flight an iteration; each block's eight products are
+// summed before its scale multiplies them, and simd_sum meets the lanes' sums. A row at an odd address or a misaligned
+// input takes the same lanes with checked loads. An indexed matvec is the same per row of expert ids[slot], one launch
+// row of groups per slot.
 import "abla/kernel"
 import "quant.ab"
 
 // The launch names of the kernels below (their entries are metal_<name>).
 val metalMatvecQ8Kernel = "matvec_q8_0"
+val metalMatvecQ8IndexedKernel = "matvec_q8_0_indexed"
 val metalGatherRowQ8Kernel = "gather_row_q8_0"
+val metalGatherRowQ8StepKernel = "gather_row_q8_0_step"
 
 // This lane's part of the Q8_0 block at byte `base`: its scale times quants 8 piece to 8 piece + 7 dot x from `xAt`
 // (the block's first column). The loads are unchecked when `wFast` / `xFast` (shown inside and aligned by the caller).
@@ -28,14 +31,14 @@ private trusted fun metalQ8Part(w: KernelU8Buffer, x: KernelF32Buffer, base: int
         metalDot4(low, metalS8F32(c), metalS8F32(c >> 8), metalS8F32(d), metalS8F32(d >> 8), hi)
 }
 
-// This lane's sum of the Q8_0 row at byte `start` (`blocks` blocks).
-private trusted fun metalQ8Row(w: KernelU8Buffer, x: KernelF32Buffer, start: int, blocks: i32,
-    wFast: bool, xFast: bool): f32 {
+// This lane's sum of the Q8_0 row at byte `start` (`blocks` blocks) dot x from element `xStart`.
+private trusted fun metalQ8Row(w: KernelU8Buffer, x: KernelF32Buffer, start: int, xStart: int,
+    blocks: i32, wFast: bool, xFast: bool): f32 {
     val lane = metalLane()
     val piece = int(lane & i32(3))
     var block = lane >> 2
     var base = start + int(block) * 34
-    var xAt = int(block) * 32
+    var xAt = xStart + int(block) * 32
     var a = f32(0.0)
     var b = f32(0.0)
     while (block + i32(8) < blocks) {
@@ -58,16 +61,48 @@ trusted fun metal_matvec_q8_0(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF3
     val blocks = cols / 32
     val start = row * blocks * 34
     val wFast = metalBytesFast(w, start, blocks * 34, 2)
-    metalStoreRow(y, row, metalQ8Row(w, x, start, i32(blocks), wFast, metalInputFast(x, cols)))
+    metalStoreRow(y, row, metalQ8Row(w, x, start, 0, i32(blocks), wFast, metalInputFast(x, cols)))
 }
 
-/** out[col] = row `row` of the Q8_0 table (cols a multiple of 32) at col, for col < cols. */
+/**
+ * y[slot * rows + row] = row `row` of expert ids[slot] of the Q8_0 matrices `w` (expertStride bytes apart) dot x from
+ * element slot * xStride, times scales[expert] when scales are given. One SIMD group a row, group row y the slot.
+ */
 @kernel
-fun metal_gather_row_q8_0(table: KernelU8Buffer, row: int, out: KernelF32Buffer, cols: int) {
+trusted fun metal_matvec_q8_0_indexed(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int, ids: KernelU32Buffer, nUsed: int, expertStride: int, xStride: int,
+    scales: KernelF32Buffer) {
+    val row = metalRow()
+    val slot = kernelGroupIdY()
+    if (row >= rows || slot >= nUsed) return
+    val expert = ids.load(slot)
+    val blocks = cols / 32
+    val start = expert * expertStride + row * blocks * 34
+    val xStart = slot * xStride
+    val wFast = metalBytesFast(w, start, blocks * 34, 2)
+    val sum = metalQ8Row(w, x, start, xStart, i32(blocks), wFast, metalInputFastAt(x, xStart, cols))
+    metalStoreExpertRow(y, slot * rows + row, sum, scales, expert)
+}
+
+// out[col] = row `row` of the Q8_0 table at col, a thread an element.
+private fun metalGatherQ8(table: KernelU8Buffer, row: int, out: KernelF32Buffer, cols: int) {
     val col = kernelGlobalId()
     if (col < cols) {
         val base = (row * (cols / 32) + col / 32) * 34
         val quant = metalS8F32(table.load(base + 2 + col % 32))
         out.store(col, kernelF16ToF32(table.loadU16(base)) * quant)
     }
+}
+
+/** out[col] = row `row` of the Q8_0 table (cols a multiple of 32) at col, for col < cols. */
+@kernel
+fun metal_gather_row_q8_0(table: KernelU8Buffer, row: int, out: KernelF32Buffer, cols: int) {
+    metalGatherQ8(table, row, out, cols)
+}
+
+/** gather_row_q8_0 of the row step[0] (the token of the step buffer). */
+@kernel
+fun metal_gather_row_q8_0_step(table: KernelU8Buffer, step: KernelU32Buffer, out: KernelF32Buffer,
+    cols: int) {
+    metalGatherQ8(table, step.load(0), out, cols)
 }

@@ -1,0 +1,19 @@
+// step_advance and step_record of the metal kernel set (registry.ab). The step buffer is u32 words: [0] the token,
+// [1] the position, [2] and [3] reserved, then the token log from word 4 (src/kernels/step.ab). One thread each.
+import "abla/kernel"
+
+// The launch names of the kernels below (their entries are metal_<name>).
+val metalStepAdvanceKernel = "step_advance"
+val metalStepRecordKernel = "step_record"
+
+/** step[1] += 1: the next position. */
+@kernel
+fun metal_step_advance(step: KernelU32Buffer) {
+    if (kernelGlobalId() == 0) step.store(1, step.load(1) + 1)
+}
+
+/** step[4 + step[1]] = step[0]: logs the token (the one argmax wrote) under the position that produced it. */
+@kernel
+fun metal_step_record(step: KernelU32Buffer) {
+    if (kernelGlobalId() == 0) step.store(4 + step.load(1), step.load(0))
+}

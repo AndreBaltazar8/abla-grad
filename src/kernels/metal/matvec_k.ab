@@ -1,12 +1,14 @@
-// The K-quant matvecs (matvec_q4_k, matvec_q5_k, matvec_q6_k) and gathers (gather_row_q4_k, gather_row_q6_k) of the
-// metal kernel set (registry.ab). GGML K-quant blocks hold 256 weights in 8 groups of 32: Q4_K (144 bytes) and Q5_K
-// (176) a binary16 scale and min, 12 bytes of 6-bit group scales and mins, (Q5_K) 32 bytes of fifth bits and 128 bytes
-// of nibbles, two groups to a 32-byte chunk; Q6_K (210) 128 bytes of nibbles, 64 of two-bit tops, 16 signed group scales
-// and a binary16 scale. One 32-lane SIMD group a row, the whole group on one block at a time, two blocks in flight an
-// iteration: lane l reads one 4-byte word of the block's quants (bytes 4 (l % 8) to 4 (l % 8) + 3 of chunk l / 8, eight
-// weights of two groups) against two 16-byte loads of x, and sums each group's products before its scale multiplies them
-// (Q4_K and Q5_K subtract each group's min times the sum of its x). Q6_K rows are only 2-byte aligned, so its words are
-// two 2-byte loads. Misaligned rows or inputs take the same lanes with checked loads. A gather is a thread an element.
+// The K-quant matvecs (matvec_q4_k, matvec_q5_k, matvec_q6_k and their _indexed forms) and gathers (gather_row_q4_k,
+// gather_row_q6_k) of the metal kernel set (registry.ab). GGML K-quant blocks hold 256 weights in 8 groups of 32: Q4_K
+// (144 bytes) and Q5_K (176) a binary16 scale and min, 12 bytes of 6-bit group scales and mins, (Q5_K) 32 bytes of
+// fifth bits and 128 bytes of nibbles, two groups to a 32-byte chunk; Q6_K (210) 128 bytes of nibbles, 64 of two-bit
+// tops, 16 signed group scales and a binary16 scale. One 32-lane SIMD group a row, the whole group on one block at a
+// time, two blocks in flight an iteration: lane l reads one 4-byte word of the block's quants (bytes 4 (l % 8) to
+// 4 (l % 8) + 3 of chunk l / 8, eight weights of two groups) against two 16-byte loads of x, and sums each group's
+// products before its scale multiplies them (Q4_K and Q5_K subtract each group's min times the sum of its x). Q6_K rows
+// are only 2-byte aligned, so its words are two 2-byte loads. Misaligned rows or inputs take the same lanes with
+// checked loads. An indexed matvec is the same per row of expert ids[slot], one launch row of groups per slot. A
+// gather is a thread an element.
 import "abla/float"
 import "abla/kernel"
 import "quant.ab"
@@ -15,6 +17,9 @@ import "quant.ab"
 val metalMatvecQ4KKernel = "matvec_q4_k"
 val metalMatvecQ5KKernel = "matvec_q5_k"
 val metalMatvecQ6KKernel = "matvec_q6_k"
+val metalMatvecQ4KIndexedKernel = "matvec_q4_k_indexed"
+val metalMatvecQ5KIndexedKernel = "matvec_q5_k_indexed"
+val metalMatvecQ6KIndexedKernel = "matvec_q6_k_indexed"
 val metalGatherRowQ4KKernel = "gather_row_q4_k"
 val metalGatherRowQ6KKernel = "gather_row_q6_k"
 
@@ -65,16 +70,16 @@ private trusted fun metalK45Part(w: KernelU8Buffer, x: KernelF32Buffer, base: in
     kernelF16ToF32(dm & 65535) * scaled - kernelF16ToF32(dm >> 16) * mins
 }
 
-// This lane's sum of the Q4_K or (five) Q5_K row at byte `start` (`blocks` blocks).
-private trusted fun metalK45Row(w: KernelU8Buffer, x: KernelF32Buffer, start: int, blocks: i32,
-    five: bool, wFast: bool, xFast: bool): f32 {
+// This lane's sum of the Q4_K or (five) Q5_K row at byte `start` (`blocks` blocks) dot x from element `xStart`.
+private trusted fun metalK45Row(w: KernelU8Buffer, x: KernelF32Buffer, start: int, xStart: int,
+    blocks: i32, five: bool, wFast: bool, xFast: bool): f32 {
     val lane = metalLane()
     val chunk = int(lane >> 3)
     val o = int(lane & i32(7)) * 4
     val bytes = if (five) 176 else 144
     var block = i32(0)
     var base = start
-    var xAt = 0
+    var xAt = xStart
     var a = f32(0.0)
     var b = f32(0.0)
     while (block + i32(1) < blocks) {
@@ -98,7 +103,25 @@ private trusted fun metalK45Matvec(w: KernelU8Buffer, x: KernelF32Buffer, y: Ker
     val start = row * rowBytes
     val wFast = metalBytesFast(w, start, rowBytes, 4)
     val xFast = metalInputFast(x, cols)
-    metalStoreRow(y, row, metalK45Row(w, x, start, i32(blocks), five, wFast, xFast))
+    metalStoreRow(y, row, metalK45Row(w, x, start, 0, i32(blocks), five, wFast, xFast))
+}
+
+// y[slot * rows + row] for the indexed Q4_K or (five) Q5_K matvec.
+private trusted fun metalK45Indexed(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int, ids: KernelU32Buffer, nUsed: int, expertStride: int, xStride: int,
+    scales: KernelF32Buffer, five: bool) {
+    val row = metalRow()
+    val slot = kernelGroupIdY()
+    if (row >= rows || slot >= nUsed) return
+    val expert = ids.load(slot)
+    val blocks = cols / 256
+    val rowBytes = blocks * (if (five) 176 else 144)
+    val start = expert * expertStride + row * rowBytes
+    val xStart = slot * xStride
+    val wFast = metalBytesFast(w, start, rowBytes, 4)
+    val xFast = metalInputFastAt(x, xStart, cols)
+    val sum = metalK45Row(w, x, start, xStart, i32(blocks), five, wFast, xFast)
+    metalStoreExpertRow(y, slot * rows + row, sum, scales, expert)
 }
 
 /** y[row] = row `row` of the Q4_K matrix `w` (rows x cols, cols a multiple of 256) dot x, one SIMD group a row. */
@@ -113,6 +136,25 @@ trusted fun metal_matvec_q4_k(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF3
 trusted fun metal_matvec_q5_k(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
     rows: int, cols: int) {
     metalK45Matvec(w, x, y, rows, cols, true)
+}
+
+/**
+ * y[slot * rows + row] = row `row` of expert ids[slot] of the Q4_K matrices `w` (expertStride bytes apart) dot x from
+ * element slot * xStride, times scales[expert] when scales are given. One SIMD group a row, group row y the slot.
+ */
+@kernel
+trusted fun metal_matvec_q4_k_indexed(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int, ids: KernelU32Buffer, nUsed: int, expertStride: int, xStride: int,
+    scales: KernelF32Buffer) {
+    metalK45Indexed(w, x, y, rows, cols, ids, nUsed, expertStride, xStride, scales, false)
+}
+
+/** matvec_q4_k_indexed for Q5_K matrices. */
+@kernel
+trusted fun metal_matvec_q5_k_indexed(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int, ids: KernelU32Buffer, nUsed: int, expertStride: int, xStride: int,
+    scales: KernelF32Buffer) {
+    metalK45Indexed(w, x, y, rows, cols, ids, nUsed, expertStride, xStride, scales, true)
 }
 
 // A Q6_K quant minus 32: the nibble of ql at `shift` with the two bits of qh at `high` above it.
@@ -148,15 +190,15 @@ private trusted fun metalQ6Part(w: KernelU8Buffer, x: KernelF32Buffer, base: int
     kernelF16ToF32(metalU16(w, base + 208, wFast)) * (low + high)
 }
 
-// This lane's sum of the Q6_K row at byte `start` (`blocks` blocks).
-private trusted fun metalQ6Row(w: KernelU8Buffer, x: KernelF32Buffer, start: int, blocks: i32,
-    wFast: bool, xFast: bool): f32 {
+// This lane's sum of the Q6_K row at byte `start` (`blocks` blocks) dot x from element `xStart`.
+private trusted fun metalQ6Row(w: KernelU8Buffer, x: KernelF32Buffer, start: int, xStart: int,
+    blocks: i32, wFast: bool, xFast: bool): f32 {
     val lane = metalLane()
     val chunk = int(lane >> 3)
     val o = int(lane & i32(7)) * 4
     var block = i32(0)
     var base = start
-    var xAt = 0
+    var xAt = xStart
     var a = f32(0.0)
     var b = f32(0.0)
     while (block + i32(1) < blocks) {
@@ -179,7 +221,24 @@ trusted fun metal_matvec_q6_k(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF3
     val blocks = cols / 256
     val start = row * blocks * 210
     val wFast = metalBytesFast(w, start, blocks * 210, 2)
-    metalStoreRow(y, row, metalQ6Row(w, x, start, i32(blocks), wFast, metalInputFast(x, cols)))
+    metalStoreRow(y, row, metalQ6Row(w, x, start, 0, i32(blocks), wFast, metalInputFast(x, cols)))
+}
+
+/** matvec_q4_k_indexed for Q6_K matrices. */
+@kernel
+trusted fun metal_matvec_q6_k_indexed(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int, ids: KernelU32Buffer, nUsed: int, expertStride: int, xStride: int,
+    scales: KernelF32Buffer) {
+    val row = metalRow()
+    val slot = kernelGroupIdY()
+    if (row >= rows || slot >= nUsed) return
+    val expert = ids.load(slot)
+    val blocks = cols / 256
+    val start = expert * expertStride + row * blocks * 210
+    val xStart = slot * xStride
+    val wFast = metalBytesFast(w, start, blocks * 210, 2)
+    val sum = metalQ6Row(w, x, start, xStart, i32(blocks), wFast, metalInputFastAt(x, xStart, cols))
+    metalStoreExpertRow(y, slot * rows + row, sum, scales, expert)
 }
 
 // Weight `lane` (0 to 31) of group g of the Q4_K block at byte `base`, checked loads.

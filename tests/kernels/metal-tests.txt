@@ -15,3 +15,5 @@ rmsnorm_test
 rope_test
 attention_decode_test
 requant_test
+token_step_test
+step_test

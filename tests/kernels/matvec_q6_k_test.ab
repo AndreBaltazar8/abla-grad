@@ -7,6 +7,10 @@ fun verify(backend: Backend): bool =
     testPackedMatvec(backend, "q6_k", 256, 210, oracleQ6K, true) &&
     testPackedMatvec(backend, "q6_k", 256, 210, oracleQ6K, true, rows = 37, blockCount = 16) &&
     testPackedMatvec(backend, "q6_k", 256, 210, oracleQ6K, true, weightOffset = 2, inputOffset = 4,
-        rows = 9, blockCount = 5)
+        rows = 9, blockCount = 5) &&
+    testPackedIndexed(backend, "q6_k", 256, 210, oracleQ6K, 6, 40, 37, 9, [5, 0, 3, 3, 1, 4, 2, 5], 0, true) &&
+    testPackedIndexed(backend, "q6_k", 256, 210, oracleQ6K, 4, 13, 13, 4, [2, 0, 3, 1, 2], 1024, false, padding = 2) &&
+    testPackedIndexed(backend, "q6_k", 256, 210, oracleQ6K, 3, 9, 6, 3, [1, 2, 0], 769, true, padding = 1,
+        weightOffset = 1, inputOffset = 4)
 
 fun main: int = runCudaKernelTest("matvec_q6_k", verify)

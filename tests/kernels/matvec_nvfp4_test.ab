@@ -126,7 +126,12 @@ fun verifyFromArgs(backend: Backend): bool {
         nvfp4TestLaunch(backend, 37, 1152, 1, [], 0) &&
         nvfp4TestLaunch(backend, 3, 4096, 1, [], 0) &&
         (!indexed || nvfp4TestLaunch(backend, 7, 320, 5, [4, 1, 4], 0) &&
-            nvfp4TestLaunch(backend, 11, 1152, 5, [3, 0, 2, 3], 1161, withScales = true))
+            nvfp4TestLaunch(backend, 11, 1152, 5, [3, 0, 2, 3], 1161, withScales = true) &&
+            // More rows of these synthetic experts reach one whose products cancel to under 1e-4 of their absolute sum,
+            // beyond FP32 accumulation at a tolerance relative to the result (the CUDA kernel misses it equally).
+            nvfp4TestLaunch(backend, 16, 2304, 8, [5, 0, 7, 2, 2, 6, 1, 3], 2304) &&
+            nvfp4TestLaunch(backend, 9, 2304, 8, [7, 1, 6, 3, 3, 0, 4, 2], 2304, withScales = true) &&
+            nvfp4TestLaunch(backend, 13, 1152, 8, [5, 0, 7, 2, 2, 6, 1, 3], 1152))
     if (passed && processArgumentCount() == 1) {
         val packed = path(processArgument(0)).readText()
         if (packed.size != 1296) {

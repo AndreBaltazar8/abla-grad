@@ -9,6 +9,10 @@ fun verify(backend: Backend): bool =
     testPackedMatvec(backend, "q8_0", 32, 34, oracleQ8_0, true, weightOffset = 1) &&
     testPackedMatvec(backend, "q8_0", 32, 34, oracleQ8_0, true, rows = 37, blockCount = 19) &&
     testPackedMatvec(backend, "q8_0", 32, 34, oracleQ8_0, true, weightOffset = 1, inputOffset = 4,
-        rows = 9, blockCount = 128)
+        rows = 9, blockCount = 128) &&
+    testPackedIndexed(backend, "q8_0", 32, 34, oracleQ8_0, 6, 40, 37, 72, [5, 0, 3, 3, 1, 4, 2, 5], 0, true) &&
+    testPackedIndexed(backend, "q8_0", 32, 34, oracleQ8_0, 4, 13, 13, 36, [2, 0, 3, 1, 2], 1152, false, padding = 2) &&
+    testPackedIndexed(backend, "q8_0", 32, 34, oracleQ8_0, 3, 9, 6, 19, [1, 2, 0], 609, true, padding = 1,
+        weightOffset = 1, inputOffset = 4)
 
 fun main: int = runCudaKernelTest("matvec_q8_0 (plain, indexed, gather)", verify)
