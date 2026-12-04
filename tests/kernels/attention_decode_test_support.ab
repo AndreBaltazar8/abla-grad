@@ -5,11 +5,8 @@ import "abla/math"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 
-trusted fun testAttention(backend: Backend, relative: bool, first: int, last: int, stepWindow: int = -1): bool {
-    val heads = 6
-    val kvHeads = 2
-    val dim = 65
-    val context = 17
+trusted fun testAttention(backend: Backend, relative: bool, first: int, last: int, stepWindow: int = -1,
+    heads: int = 6, kvHeads: int = 2, dim: int = 65, context: int = 17): bool {
     val extent = 3
     val pos = last
     val scale = f32(0.125)

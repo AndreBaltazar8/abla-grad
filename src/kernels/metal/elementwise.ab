@@ -1,24 +1,61 @@
-// The elementwise kernels of the metal kernel set (registry.ab): one thread an element, 256 to a threadgroup. Same
-// math as the CUDA set's (src/kernels/elementwise.ab), within f32 rounding of exp.
+// The elementwise kernels of the metal kernel set (registry.ab): four elements a thread, 256 threads to a threadgroup,
+// read as one 16-byte load of each input when the four are inside and aligned (else a checked float at a time), stored
+// a float at a time. Same math as the CUDA set's (src/kernels/elementwise.ab), within f32 rounding of exp.
 import "abla/kernel"
+import "abla/simd"
 
 // The launch names of the kernels below (their entries are metal_<name>).
 val metalAddKernel = "add"
 val metalSiluMulKernel = "silu_mul"
 
+// Whether elements i to i + 3 of a and b are inside n and the buffers, from a 16-byte boundary.
+fun metalPairFast(a: KernelF32Buffer, b: KernelF32Buffer, i: int, n: int): bool =
+    i + 4 <= n && i + 4 <= a.size() && i + 4 <= b.size() && a.isAligned(i, 16) && b.isAligned(i, 16)
+
+// The first of this thread's four elements.
+fun metalQuadStart(): int = kernelGlobalId() * 4
+
+private fun metalSilu(g: f32, u: f32): f32 = g / (f32(1.0) + kernelExp(-g)) * u
+
 // out[i] = a[i] + b[i] for i < n.
 @kernel
-fun metal_add(a: KernelF32Buffer, b: KernelF32Buffer, out: KernelF32Buffer, n: int) {
-    val i = kernelGlobalId()
-    if (i < n) out.store(i, a.load(i) + b.load(i))
+trusted fun metal_add(a: KernelF32Buffer, b: KernelF32Buffer, out: KernelF32Buffer, n: int) {
+    val i = metalQuadStart()
+    if (i >= n) return
+    if (metalPairFast(a, b, i, n)) {
+        val x = a.load4Aligned(i)
+        val y = b.load4Aligned(i)
+        out.store(i, x.get(0) + y.get(0))
+        out.store(i + 1, x.get(1) + y.get(1))
+        out.store(i + 2, x.get(2) + y.get(2))
+        out.store(i + 3, x.get(3) + y.get(3))
+    } else {
+        var j = i
+        while (j < n && j < i + 4) {
+            out.store(j, a.load(j) + b.load(j))
+            j += 1
+        }
+    }
 }
 
 // out[i] = silu(gate[i]) * up[i] for i < n; out may be gate or up.
 @kernel
-fun metal_silu_mul(gate: KernelF32Buffer, up: KernelF32Buffer, out: KernelF32Buffer, n: int) {
-    val i = kernelGlobalId()
-    if (i < n) {
-        val g = gate.load(i)
-        out.store(i, g / (f32(1.0) + kernelExp(-g)) * up.load(i))
+trusted fun metal_silu_mul(gate: KernelF32Buffer, up: KernelF32Buffer, out: KernelF32Buffer,
+    n: int) {
+    val i = metalQuadStart()
+    if (i >= n) return
+    if (metalPairFast(gate, up, i, n)) {
+        val g = gate.load4Aligned(i)
+        val u = up.load4Aligned(i)
+        out.store(i, metalSilu(g.get(0), u.get(0)))
+        out.store(i + 1, metalSilu(g.get(1), u.get(1)))
+        out.store(i + 2, metalSilu(g.get(2), u.get(2)))
+        out.store(i + 3, metalSilu(g.get(3), u.get(3)))
+    } else {
+        var j = i
+        while (j < n && j < i + 4) {
+            out.store(j, metalSilu(gate.load(j), up.load(j)))
+            j += 1
+        }
     }
 }

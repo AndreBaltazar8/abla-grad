@@ -11,3 +11,7 @@ matvec_q5_k_test
 matvec_q6_k_test
 matvec_nvfp4_test
 gather_row_f32_test
+rmsnorm_test
+rope_test
+attention_decode_test
+requant_test

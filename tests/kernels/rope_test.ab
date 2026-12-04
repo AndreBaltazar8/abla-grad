@@ -4,12 +4,11 @@ import "abla/float"
 import "abla/math"
 import "abla/unsafe/memory/raw"
 
-trusted fun testRope(backend: Backend, mode: int, explicitFactors: bool): bool {
-    val heads = 3
-    val dim = 17
-    val ropeDim = 12
+// angleUlps widens the absolute tolerance by that many f32 ulps of the angle (about 6e-8 of it): at large positions
+// an f32 angle is that far from the exact one whatever computes it.
+trusted fun testRope(backend: Backend, mode: int, explicitFactors: bool, heads: int = 3, dim: int = 17,
+    ropeDim: int = 12, pos: int = 35, angleUlps: f64 = 0.0): bool {
     val pairs = ropeDim / 2
-    val pos = 35
     val freq = f32(500000.0)
     val inputs: array<f32> = []
     val factors: array<f32> = []
@@ -42,13 +41,19 @@ trusted fun testRope(backend: Backend, mode: int, explicitFactors: bool): bool {
             val theta = f64FromInt(pos) / (factor * pow(f32ToF64(freq), f64FromInt(i) / f64FromInt(pairs)))
             val a = f32ToF64(inputs[first])
             val b = f32ToF64(inputs[second])
-            if (!testNear("rope", first, testLoadFloat(address, first), a * cos(theta) - b * sin(theta), 0.000003, 0.000002) ||
-                !testNear("rope", second, testLoadFloat(address, second), a * sin(theta) + b * cos(theta), 0.000003, 0.000002)) return false
+            val absolute = 0.000002 + angleUlps * theta * 0.00000006
+            if (!testNear("rope", first, testLoadFloat(address, first), a * cos(theta) - b * sin(theta), 0.000003, absolute) ||
+                !testNear("rope", second, testLoadFloat(address, second), a * sin(theta) + b * cos(theta), 0.000003, absolute)) return false
         }
         for (i in ropeDim until dim) if (testLoadFloat(address, offset + i) != inputs[offset + i]) return false
     }
     true
 }
 
-fun verify(backend: Backend): bool = testRope(backend, 0, true) && testRope(backend, 1, false)
+// Also Llama 3.2 1B's shape (32 query heads of 64, all rotated, with its frequency factors) near the start and deep
+// into the context.
+fun verify(backend: Backend): bool =
+    testRope(backend, 0, true) && testRope(backend, 1, false) &&
+    testRope(backend, 0, true, 32, 64, 64, 37) && testRope(backend, 1, true, 8, 64, 64, 1) &&
+    testRope(backend, 0, true, 32, 64, 64, 0) && testRope(backend, 0, false, 32, 64, 64, 4000, 8.0)
 fun main: int = runCudaKernelTest("rope (adjacent pairs, split halves, partial heads)", verify)

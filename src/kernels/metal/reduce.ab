@@ -1,0 +1,37 @@
+// The group-wide reductions the metal set's row kernels share: threadgroups of 32-lane SIMD groups (the SIMD width of
+// Apple GPUs and of CUDA), simd_sum inside each, threadgroup memory between them.
+import "abla/float"
+import "abla/kernel"
+
+// v (0 to 2^32 - 1) as an f32, rounded to nearest: a 32-bit conversion, where f32FromInt is a 64-bit one (software on
+// Apple GPUs).
+fun metalF32(v: int): f32 = f32FromU32(u32(v))
+
+// The sum of `value` over the whole threadgroup, in every thread, in a fixed order: simd_sum in each SIMD group, then
+// the groups' sums in group order from `partials` (one float a SIMD group). Every thread of the group calls it, once
+// per `partials` (a second use needs a barrier first).
+fun metalGroupSum(value: f32, partials: KernelF32Buffer): f32 {
+    val total = kernelSubgroupSum(value)
+    if (kernelSubgroupLane() == 0) partials.store(kernelLocalId() >> 5, total)
+    kernelBarrier()
+    val groups = (kernelGroupSize() + 31) >> 5
+    var sum = f32(0.0)
+    var group = 0
+    while (group < groups) {
+        sum = sum + partials.load(group)
+        group += 1
+    }
+    sum
+}
+
+// The sum of `value` over each aligned run of `lanes` lanes (a power of two up to 32), the same bits in each of them:
+// a butterfly whose two sides add the same two values. Every lane of the SIMD group calls it.
+fun metalLanesSum(value: f32, lanes: int): f32 {
+    var sum = value
+    var distance = lanes >> 1
+    while (distance > 0) {
+        sum = sum + kernelSubgroupShuffleXor(sum, distance)
+        distance = distance >> 1
+    }
+    sum
+}

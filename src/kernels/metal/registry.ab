@@ -4,11 +4,16 @@
 // ABLA_GRAD_KERNELS=metal (src/backend/kernel_set.ab). Both expand the arguments and size the launch from the specs
 // here. A launch name missing from this registry is an error, never a fall back to another set.
 import "../../backend/backend.ab"
+import "argmax.ab"
+import "attention.ab"
 import "elementwise.ab"
 import "matvec.ab"
 import "matvec_k.ab"
 import "matvec_nvfp4.ab"
 import "matvec_q8_0.ab"
+import "norm.ab"
+import "requant.ab"
+import "rope.ab"
 
 // One launch's size: gridX x gridY threadgroups of `threads` threads, with `dynamicSharedBytes` of dynamic threadgroup
 // memory.
@@ -47,8 +52,20 @@ fun metalGroups(problem: array<int>, itemsPerGroup: int, threads: int, dynamicSh
 // One thread an element, 256 to a group.
 fun metalElementwiseGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 256, 256)
 
+// Four elements a thread, 256 threads to a group.
+fun metalQuadGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 1024, 256)
+
 // One 32-lane SIMD group an output row, 4 rows to a group.
 fun metalRowGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 4, 128)
+
+// One group of 256 threads a problem item (a row, a query head).
+fun metalGroupGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 1, 256)
+
+// One SIMD group a Q6_K block, 4 to a group.
+fun metalRequantGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 4, 128)
+
+// A single group of 1024 threads.
+fun metalSingleGroupGeometry(problem: array<int>): MetalKernelGeometry = MetalKernelGeometry(1, 1, 1024)
 
 // ---- validators (the CUDA registry's, by argument position) ----
 
@@ -74,19 +91,76 @@ fun metalQ8GatherShape(args: KernelArgs, problem: array<int>): bool =
 fun metalKGatherShape(args: KernelArgs, problem: array<int>): bool =
     metalCountIsLast3(args, problem) && args.words[3] % 256 == 0
 
+// The bits of a positive finite f32.
+fun metalPositiveFinite(bits: int): bool = bits > 0 && bits <= 0x7f7fffff
+
+// rmsnorm (x, w, y, n, eps): a row of at least one element, a positive finite eps.
+fun metalRmsnormShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[3] > 0 && metalPositiveFinite(args.words[4])
+
+// rope (x, factors, nHeads, headDim, ropeDim, pos, base, mode): an even ropeDim within the head, a problem of
+// nHeads x ropeDim / 2 pairs, a positive finite base, mode 0 or 1.
+fun metalRopeShape(args: KernelArgs, problem: array<int>): bool {
+    val ropeDim = args.words[4]
+    val pairs = ropeDim / 2
+    ropeDim > 0 && ropeDim % 2 == 0 && ropeDim <= args.words[3] && problem[0] % pairs == 0 &&
+        problem[0] / pairs == args.words[2] && metalPositiveFinite(args.words[6]) && args.words[7] <= 1
+}
+
+// kv_store (k, v, kCache, vCache, pos, nKvHead, dim, maxCtx): a problem of nKvHead x dim elements.
+fun metalKvStoreShape(args: KernelArgs, problem: array<int>): bool = args.words[5] * args.words[6] == problem[0]
+
+// attention_decode (q, k, v, out, nHead, nKvHead, dim, first, last, maxCtx, scale): a problem of nHead heads, kv heads
+// dividing them, 1 <= dim <= 256, first <= last < maxCtx.
+fun metalAttentionShape(args: KernelArgs, problem: array<int>): bool {
+    val head = args.words[4]
+    val kvHead = args.words[5]
+    val dim = args.words[6]
+    head == problem[0] && kvHead > 0 && head % kvHead == 0 && dim > 0 && dim <= 256 &&
+        args.words[7] <= args.words[8] && args.words[8] < args.words[9]
+}
+
+// argmax (x, n, out): one launch over at least one element.
+fun metalArgmaxShape(args: KernelArgs, problem: array<int>): bool = problem[0] == 1 && args.words[1] > 0
+
+// requant_q8_to_q6k (src, dst, rows, blocks): a problem of rows x blocks Q6_K blocks.
+fun metalRequantShape(args: KernelArgs, problem: array<int>): bool = problem[0] == args.words[2] * args.words[3]
+
 // ---- the registry ----
 
 private val metalArgsBinary = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
 private val metalArgsMatvec =
     [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32]
 private val metalArgsGather = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
+private val metalArgsRmsnorm = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_F32]
+private val metalArgsRope = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_U32, KERNEL_ARG_F32, KERNEL_ARG_U32]
+private val metalArgsKvStore = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
+private val metalArgsAttention = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32]
+private val metalArgsArgmax = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER]
+private val metalArgsRequant = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32]
 // Packed weights and tables are bytes (KernelU8Buffer); the other pointers are f32.
 private val metalBytesFirst = [1]
+private val metalBytesFirstTwo = [1, 1]
 
 val metalKernelSpecs = [
     // elementwise.ab
-    metalKernel(metalAddKernel, metalArgsBinary, metalCountIsLast3, metalElementwiseGeometry),
-    metalKernel(metalSiluMulKernel, metalArgsBinary, metalCountIsLast3, metalElementwiseGeometry),
+    metalKernel(metalAddKernel, metalArgsBinary, metalCountIsLast3, metalQuadGeometry),
+    metalKernel(metalSiluMulKernel, metalArgsBinary, metalCountIsLast3, metalQuadGeometry),
+    // norm.ab
+    metalKernel(metalRmsnormKernel, metalArgsRmsnorm, metalRmsnormShape, metalGroupGeometry, nullablePointer = 1),
+    // rope.ab
+    metalKernel(metalRopeKernel, metalArgsRope, metalRopeShape, metalElementwiseGeometry, nullablePointer = 1),
+    // attention.ab
+    metalKernel(metalKvStoreKernel, metalArgsKvStore, metalKvStoreShape, metalElementwiseGeometry),
+    metalKernel(metalAttentionDecodeKernel, metalArgsAttention, metalAttentionShape, metalGroupGeometry),
+    // argmax.ab
+    metalKernel(metalArgmaxKernel, metalArgsArgmax, metalArgmaxShape, metalSingleGroupGeometry),
+    // requant.ab
+    metalKernel(metalRequantQ8ToQ6KKernel, metalArgsRequant, metalRequantShape, metalRequantGeometry,
+        elementBytes = metalBytesFirstTwo),
     // matvec.ab
     metalKernel(metalMatvecF32Kernel, metalArgsMatvec, metalMatvecShape, metalRowGeometry),
     metalKernel(metalMatvecBf16Kernel, metalArgsMatvec, metalMatvecShape, metalRowGeometry,

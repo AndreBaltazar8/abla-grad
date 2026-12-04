@@ -1,0 +1,204 @@
+// requant_q8_to_q6k of the metal kernel set (registry.ab): GGML Q8_0 rows (blocks of 34 bytes: a binary16 scale, 32
+// signed bytes) re-quantized to Q6_K blocks of 256 values (ql[128], qh[64], 16 signed scales, a binary16 d: 210
+// bytes) the way ggml's quantize_row_q6_K_ref does it, as the CUDA set's (src/kernels/requant.ab). One SIMD group a
+// Q6_K block, four to a threadgroup: lanes 0 to 15 search a sub-block of 16 values each (make_qx_quants with the rmse
+// search), the block's levels wait in threadgroup memory, and all 32 lanes pack them.
+import "abla/float"
+import "abla/kernel"
+import "quant.ab"
+import "reduce.ab"
+
+// The launch name of the kernel below (its entry is metal_<name>).
+val metalRequantQ8ToQ6KKernel = "requant_q8_to_q6k"
+
+// The integer nearest v (ties to even), saturating at +-(2^22 - 1), 0 for NaN: v plus 1.5 * 2^23 has it in its low
+// mantissa bits.
+fun metalNearest(v: f32): int {
+    val bounded = if (v > f32(4194303.0)) f32(4194303.0) else if (v <
+        f32(-4194303.0)) f32(-4194303.0)
+        else if (v == v) v else f32(0.0)
+    int(f32ToBits(bounded + f32(12582912.0))) - 1262485504
+}
+
+fun metalClampInt(v: int, low: int,
+    high: int): int = if (v < low) low else if (v > high) high else v
+
+fun metalAbs(v: f32): f32 = if (v < f32(0.0)) -v else v
+
+// The binary16 bits nearest value (ties to even), subnormals, infinities and NaN included.
+fun metalF16Bits(value: f32): int {
+    val bits = int(f32ToBits(value))
+    val sign = (bits >> 16) & 32768
+    val magnitude = bits & 2147483647
+    if (magnitude >= 2139095040) return sign | (if (magnitude > 2139095040) 32256 else 31744)
+    if (magnitude >= 1199566848) return sign | 31744
+    if (magnitude >= 947912704) {
+        val rebiased = magnitude - 939524096
+        return sign | ((rebiased + 4095 + ((rebiased >> 13) & 1)) >> 13)
+    }
+    if (magnitude <= 855638016) return sign
+    val shift = 126 - (magnitude >> 23)
+    val mantissa = (magnitude & 8388607) | 8388608
+    val whole = mantissa >> shift
+    val rest = mantissa & ((1 << shift) - 1)
+    val half = 1 << (shift - 1)
+    sign | (whole + (if (rest > half || (rest == half && (whole & 1) == 1)) 1 else 0))
+}
+
+// Value i (0 to 15) of sub-block `sub` of the 256 values whose eight Q8_0 blocks start at byte `from`.
+private fun metalQ8Value(src: KernelU8Buffer, from: int, sub: int, i: int): f32 {
+    val block = from + (sub >> 1) * 34
+    kernelF16ToF32(src.loadU16(block)) * metalS8F32(src.load(block + 2 + (sub & 1) * 16 + i))
+}
+
+// The level of x at the inverse scale `inverse`, 0 to 63.
+private fun metalQxLevel(x: f32, inverse: f32): int = metalClampInt(metalNearest(inverse * x), -32,
+    31) + 32
+
+// ggml's make_qx_quants (nmax 32, rmse_type 1) for sub-block `sub`: its levels into levels[at ..], its scale back.
+private fun metalMakeQx(src: KernelU8Buffer, from: int, sub: int, levels: KernelU32Buffer,
+    at: int): f32 {
+    var largest = f32(0.0)
+    var amax = f32(0.0)
+    var i = 0
+    while (i < 16) {
+        val x = metalQ8Value(src, from, sub, i)
+        val ax = metalAbs(x)
+        if (ax > amax) {
+            amax = ax
+            largest = x
+        }
+        i += 1
+    }
+    if (amax < f32(1.0e-30)) {
+        i = 0
+        while (i < 16) {
+            levels.store(at + i, 0)
+            i += 1
+        }
+        return f32(0.0)
+    }
+    var inverse = f32(-32.0) / largest
+    var sumlx = f32(0.0)
+    var suml2 = f32(0.0)
+    i = 0
+    while (i < 16) {
+        val x = metalQ8Value(src, from, sub, i)
+        val level = metalQxLevel(x, inverse)
+        levels.store(at + i, level)
+        val l = metalF32(level) - f32(32.0)
+        val w = x * x
+        sumlx = kernelFma(w * x, l, sumlx)
+        suml2 = kernelFma(w * l, l, suml2)
+        i += 1
+    }
+    var scale = if (suml2 != f32(0.0)) sumlx / suml2 else f32(0.0)
+    var best = scale * sumlx
+    var step = -9
+    while (step <= 9) {
+        if (step != 0) {
+            inverse = -(f32(32.0) + f32(0.1) * f32FromI32(i32(step))) / largest
+            sumlx = f32(0.0)
+            suml2 = f32(0.0)
+            i = 0
+            while (i < 16) {
+                val x = metalQ8Value(src, from, sub, i)
+                val l = metalF32(metalQxLevel(x, inverse)) - f32(32.0)
+                val w = x * x
+                sumlx = kernelFma(w * x, l, sumlx)
+                suml2 = kernelFma(w * l, l, suml2)
+                i += 1
+            }
+            if (suml2 > f32(0.0) && sumlx * sumlx > best * suml2) {
+                i = 0
+                while (i < 16) {
+                    levels.store(at + i, metalQxLevel(metalQ8Value(src, from, sub, i), inverse))
+                    i += 1
+                }
+                scale = sumlx / suml2
+                best = scale * sumlx
+            }
+        }
+        step += 1
+    }
+    scale
+}
+
+/**
+ * dst block b (of rows x blocks Q6_K blocks, 210 bytes each) = the 256 values of Q8_0 blocks 8b to 8b + 7 of src,
+ * re-quantized.
+ */
+@kernel
+fun metal_requant_q8_to_q6k(src: KernelU8Buffer, dst: KernelU8Buffer, rows: int, blocks: int) {
+    val levels = kernelSharedU32(1024)
+    val scales = kernelSharedF32(64)
+    val local = kernelLocalId()
+    val group = local >> 5
+    val lane = local & 31
+    val block = kernelGroupId() * 4 + group
+    val active = block < rows * blocks
+    val from = block * 272
+    val to = block * 210
+    val levelAt = group * 256
+    if (active && lane < 16) scales.store(group * 16 + lane, metalMakeQx(src, from, lane, levels,
+        levelAt + lane * 16))
+    kernelBarrier()
+    var maxScale = f32(0.0)
+    var maxAbs = f32(0.0)
+    var sub = 0
+    while (sub < 16) {
+        val scale = scales.load(group * 16 + sub)
+        if (metalAbs(scale) > maxAbs) {
+            maxAbs = metalAbs(scale)
+            maxScale = scale
+        }
+        sub += 1
+    }
+    val zero = maxAbs < f32(1.0e-30)
+    val inverse = if (zero) f32(0.0) else f32(-128.0) / maxScale
+    val dBits = if (zero) 0 else metalF16Bits(f32(1.0) / inverse)
+    val d = kernelF16ToF32(dBits)
+    if (active && !zero && lane < 16) {
+        val sc = metalNearest(inverse * scales.load(group * 16 + lane))
+        val scale = if (sc > 127) 127 else sc
+        dst.store(to + 192 + lane, scale & 255)
+        val dd = d * metalS8F32(scale & 255)
+        if (dd != f32(0.0)) {
+            var i = 0
+            while (i < 16) {
+                val x = metalQ8Value(src, from, lane, i)
+                levels.store(levelAt + lane * 16 + i, metalClampInt(metalNearest(x / dd), -32,
+                    31) + 32)
+                i += 1
+            }
+        }
+    }
+    kernelBarrier()
+    if (active) {
+        if (zero) {
+            var b = lane
+            while (b < 210) {
+                dst.store(to + b, 0)
+                b += 32
+            }
+        } else {
+            var half = 0
+            while (half < 2) {
+                val at = levelAt + half * 128 + lane
+                val l0 = levels.load(at)
+                val l1 = levels.load(at + 32)
+                val l2 = levels.load(at + 64)
+                val l3 = levels.load(at + 96)
+                dst.store(to + half * 64 + lane, (l0 & 15) | ((l2 & 15) << 4))
+                dst.store(to + half * 64 + lane + 32, (l1 & 15) | ((l3 & 15) << 4))
+                dst.store(to + 128 + half * 32 + lane,
+                    (l0 >> 4) | ((l1 >> 4) << 2) | ((l2 >> 4) << 4) | ((l3 >> 4) << 6))
+                half += 1
+            }
+            if (lane == 0) {
+                dst.store(to + 208, dBits & 255)
+                dst.store(to + 209, dBits >> 8)
+            }
+        }
+    }
+}

@@ -1,11 +1,14 @@
 import "../../src/backend/backend.ab"
+import "../device_platform.ab"
 import "device_test_support.ab"
+import "abla/io"
 import "abla/float"
 import "abla/math"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 
-trusted fun testRmsnorm(backend: Backend, weighted: bool, n: int = 259): bool {
+// The rows start `shift` floats into the device buffer (off a 16-byte boundary unless a multiple of 4).
+trusted fun testRmsnorm(backend: Backend, weighted: bool, n: int = 259, shift: int = 0): bool {
     val vectors = 3
     val eps = f32(0.00001)
     val inputs: array<f32> = []
@@ -14,19 +17,20 @@ trusted fun testRmsnorm(backend: Backend, weighted: bool, n: int = 259): bool {
     for (i in 0 until n) weights.append(f32FromInt(i % 19 - 9) / 16.0)
     val host = testFloatBuffer(inputs)
     val weight = testFloatBuffer(weights)
-    val device = backend.allocate(host.capacity)
+    val offset = shift * 4
+    val device = backend.allocate(host.capacity + offset)
     val deviceWeight = backend.allocate(weight.capacity)
     if (device == null || deviceWeight == null) return false
     val address = nativePointerAddress(host.address)
-    if (!backend.upload(device, 0, address, host.capacity) ||
+    if (!backend.upload(device, offset, address, host.capacity) ||
         !backend.upload(deviceWeight, 0, nativePointerAddress(weight.address), weight.capacity)) return false
-    var args = kernelArgs().pointer(device)
+    var args = kernelArgs().pointer(device, offset)
     if (weighted) args.pointer(deviceWeight)
     else args.u64(0)
-    args.pointer(device)
+    args.pointer(device, offset)
     args.u32(n)
     args.f32(eps)
-    if (!backend.launch("rmsnorm", args, [vectors]) || !backend.download(device, 0, address, host.capacity)) return false
+    if (!backend.launch("rmsnorm", args, [vectors]) || !backend.download(device, offset, address, host.capacity)) return false
     for (row in 0 until vectors) {
         var sum = 0.0
         for (col in 0 until n) {
@@ -81,8 +85,20 @@ trusted fun testRmsnormThree(backend: Backend, n: int): bool {
     true
 }
 
+// rmsnorm_three matches rmsnorm bit for bit only in the CUDA set; a set without it skips it.
+fun verifyThree(backend: Backend): bool {
+    if (!testSetHas("rmsnorm_three")) {
+        println("rmsnorm_three: not in the ${testPlatform().kernelSet()} kernel set, not checked")
+        return true
+    }
+    testRmsnormThree(backend, 259) && testRmsnormThree(backend, 2304)
+}
+
+// Rows shorter than a SIMD group, Llama 3.2 1B's 2048, odd and off a 16-byte boundary.
 fun verify(backend: Backend): bool =
     testRmsnorm(backend, true) && testRmsnorm(backend, false) &&
     testRmsnorm(backend, true, 2304) && testRmsnorm(backend, false, 2304) &&
-    testRmsnormThree(backend, 259) && testRmsnormThree(backend, 2304)
+    testRmsnorm(backend, true, 7) && testRmsnorm(backend, true, 2048) && testRmsnorm(backend, false, 2048) &&
+    testRmsnorm(backend, true, 2049) && testRmsnorm(backend, true, 2048, 1) && testRmsnorm(backend, true, 2048, 4) &&
+    testRmsnorm(backend, true, 8192) && verifyThree(backend)
 fun main: int = runCudaKernelTest("rmsnorm (weighted and weightless, in place)", verify)

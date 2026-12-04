@@ -1,0 +1,61 @@
+// argmax of the metal kernel set (registry.ab): one threadgroup of 1024 threads, each the best of its strided
+// elements, then a butterfly in each SIMD group and one over the groups' bests from threadgroup memory. The best is the
+// largest value, the lowest index of equal ones, as the CUDA set's (src/kernels/elementwise.ab).
+import "abla/kernel"
+
+// The launch name of the kernel below (its entry is metal_<name>).
+val metalArgmaxKernel = "argmax"
+
+// Whether (value, index) beats (bestValue, bestIndex); an index of -1 is none.
+private fun metalBeats(value: f32, index: int, bestValue: f32, bestIndex: int): bool =
+    index >= 0 && (bestIndex < 0 || value > bestValue || (value == bestValue && index < bestIndex))
+
+// The best (value, index) of the SIMD group, in every lane: both sides of each butterfly step keep the same pair.
+private fun metalBestIndex(value: f32, index: int): int {
+    var bestValue = value
+    var bestIndex = index
+    var distance = 16
+    while (distance > 0) {
+        val otherValue = kernelSubgroupShuffleXor(bestValue, distance)
+        val otherIndex = kernelSubgroupShuffleXorInt(bestIndex, distance)
+        if (metalBeats(otherValue, otherIndex, bestValue, bestIndex)) {
+            bestValue = otherValue
+            bestIndex = otherIndex
+        }
+        distance = distance >> 1
+    }
+    bestIndex
+}
+
+/** out[0] = the index of the largest of x[0 .. n - 1] (the lowest of equal ones). */
+@kernel
+fun metal_argmax(x: KernelF32Buffer, n: int, out: KernelU32Buffer) {
+    val values = kernelSharedF32(32)
+    val indices = kernelSharedU32(32)
+    val local = kernelLocalId()
+    val threads = kernelGroupSize()
+    var value = f32(-3.402823466e38)
+    var index = -1
+    var i = local
+    while (i < n) {
+        val candidate = x.load(i)
+        if (candidate > value || index < 0) {
+            value = candidate
+            index = i
+        }
+        i += threads
+    }
+    val groupBest = metalBestIndex(value, index)
+    // indices holds each SIMD group's best index plus one (0: none).
+    if (kernelSubgroupLane() == 0) {
+        indices.store(local >> 5, groupBest + 1)
+        values.store(local >> 5, if (groupBest < 0) f32(0.0) else x.load(groupBest))
+    }
+    kernelBarrier()
+    if (local < 32) {
+        val groups = (threads + 31) >> 5
+        val best = metalBestIndex(values.load(local),
+            if (local < groups) indices.load(local) - 1 else -1)
+        if (local == 0) out.store(0, if (best < 0) 4294967295 else best)
+    }
+}

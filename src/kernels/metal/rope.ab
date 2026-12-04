@@ -1,0 +1,86 @@
+// rope of the metal kernel set (registry.ab): a thread a rotated pair. The kernels have no pow, sin or cos, so the
+// angle pos / (factor * base^(pair / pairs)) takes base^r as exp(r ln base) with ln from the float's exponent and a
+// polynomial (Cephes' logf), and sin and cos come from the angle less the nearest multiple of pi/2 (three fma steps
+// with pi/2 in three parts, as CUDA's sincosf) and Cephes' sinf and cosf polynomials. Exact to a few ulp of the angle
+// for angles below 2^22 pi/2, like CUDA's powf and sincosf.
+import "abla/float"
+import "abla/kernel"
+import "reduce.ab"
+
+// The launch name of the kernel below (its entry is metal_<name>).
+val metalRopeKernel = "rope"
+
+// ln(value) for a positive normal float: e ln 2 + ln m with m in [sqrt(1/2), sqrt(2)), ln(1 + f) as f - f^2 / 2 +
+// f^3 P(f) and ln 2 in two parts (Cephes' logf).
+fun metalLn(value: f32): f32 {
+    val bits = int(f32ToBits(value))
+    var e = ((bits >> 23) & 255) - 127
+    var m = f32FromBits(u32((bits & 8388607) | 1065353216))
+    if (m > f32(1.41421356)) {
+        m = m * f32(0.5)
+        e += 1
+    }
+    val f = m - f32(1.0)
+    val z = f * f
+    var p = kernelFma(f32(0.070376836292), f, f32(-0.11514610310))
+    p = kernelFma(p, f, f32(0.11676998740))
+    p = kernelFma(p, f, f32(-0.12420140846))
+    p = kernelFma(p, f, f32(0.14249322787))
+    p = kernelFma(p, f, f32(-0.16668057665))
+    p = kernelFma(p, f, f32(0.20000714765))
+    p = kernelFma(p, f, f32(-0.24999993993))
+    p = kernelFma(p, f, f32(0.33333331174))
+    val exponent = f32FromI32(i32(e))
+    var y = kernelFma(f * z, p, exponent * f32(-0.00021219444005469057))
+    y = kernelFma(z, f32(-0.5), y)
+    (f + y) + exponent * f32(0.693359375)
+}
+
+// x[first] and x[second] rotated by theta: first' = first cos - second sin, second' = first sin + second cos.
+private fun metalRotate(x: KernelF32Buffer, first: int, second: int, theta: f32) {
+    // theta = k pi/2 + t with |t| <= pi/4; k from adding and taking away 1.5 * 2^23 (round to nearest), its low two bits
+    // the quadrant.
+    val shifted = theta * f32(0.636619772) + f32(12582912.0)
+    val k = shifted - f32(12582912.0)
+    val quadrant = int(f32ToBits(shifted)) & 3
+    var t = kernelFma(k, f32(-1.57079601), theta)
+    t = kernelFma(k, f32(-3.13916473e-07), t)
+    t = kernelFma(k, f32(-5.39030253e-15), t)
+    val t2 = t * t
+    var sp = kernelFma(f32(-1.9515295891e-4), t2, f32(8.3321608736e-3))
+    sp = kernelFma(sp, t2, f32(-1.6666654611e-1))
+    val sinT = kernelFma(sp * t2, t, t)
+    var cp = kernelFma(f32(2.443315711809948e-5), t2, f32(-1.388731625493765e-3))
+    cp = kernelFma(cp, t2, f32(4.166664568298827e-2))
+    cp = kernelFma(cp, t2, f32(-0.5))
+    val cosT = kernelFma(cp, t2, f32(1.0))
+    val sinTheta = if (quadrant == 0) sinT else if (quadrant == 1) cosT else if (quadrant ==
+        2) -sinT else -cosT
+    val cosTheta = if (quadrant == 0) cosT else if (quadrant == 1) -sinT else if (quadrant ==
+        2) -cosT else sinT
+    val a = x.load(first)
+    val b = x.load(second)
+    x.store(first, kernelFma(a, cosTheta, -(b * sinTheta)))
+    x.store(second, kernelFma(a, sinTheta, b * cosTheta))
+}
+
+/**
+ * Rotary embedding in place on `nHeads` heads of `headDim` floats: the first `ropeDim` of each head rotate in pairs
+ * (2p, 2p + 1) for mode 0 or (p, p + ropeDim / 2) for mode 1, pair p by pos / (factors[p] * base^(2p / ropeDim))
+ * (factors[p] 1 when there are no factors).
+ */
+@kernel
+fun metal_rope(x: KernelF32Buffer, factors: KernelF32Buffer, nHeads: int, headDim: int,
+    ropeDim: int, pos: int,
+    base: f32, mode: int) {
+    val item = kernelGlobalId()
+    val pairs = ropeDim / 2
+    if (item >= nHeads * pairs) return
+    val head = item / pairs
+    val pair = item - head * pairs
+    val first = head * headDim + (if (mode == 0) pair * 2 else pair)
+    val second = if (mode == 0) first + 1 else first + pairs
+    val factor = if (factors.size() > 0) factors.load(pair) else f32(1.0)
+    val power = kernelExp(metalF32(pair) / metalF32(pairs) * metalLn(base))
+    metalRotate(x, first, second, metalF32(pos) / (factor * power))
+}

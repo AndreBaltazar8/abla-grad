@@ -30,6 +30,7 @@ fun tanh64(x: f64): f64 {
 // Whether to check `kernel`; one the kernel set lacks is added to `skipped`.
 fun has(kernel: string, var skipped: array<string>): bool {
     if (testSetHas(kernel)) return true
+    for (name in skipped) if (name == kernel) return false
     skipped.append(kernel)
     false
 }
@@ -216,6 +217,109 @@ fun run(var backend: Backend, var skipped: array<string>): bool {
     ok
 }
 
+// add and silu_mul on a count that is no multiple of 4 and on inputs one float off a 16-byte boundary.
+fun runOddPairs(var backend: Backend, var skipped: array<string>): bool {
+    val n = 1003
+    val a = testSignal(n + 1, 17)
+    val b = testSignal(n + 1, 18)
+    val da = uploadFloats(backend, a) ?? return false
+    val db = uploadFloats(backend, b) ?? return false
+    val dout = uploadFloats(backend, testSignal(n + 1, 19)) ?? return false
+    var ok = true
+    for (shift in [0, 1]) {
+        val count = n - shift
+        if (has("add", skipped)) {
+            if (!backend.launch("add", kernelArgs().pointer(da, shift * 4).pointer(db, shift * 4).pointer(dout).u32(count), [count])) return false
+            val expected: array<f64> = []
+            for (i in 0 until count) expected.append(f32ToF64(a[i + shift]) + f32ToF64(b[i + shift]))
+            ok = ok && close("add n=$count shift=$shift", downloadFloats(backend, dout, count) ?? [], expected)
+        }
+        if (has("silu_mul", skipped)) {
+            if (!backend.launch("silu_mul", kernelArgs().pointer(da, shift * 4).pointer(db, shift * 4).pointer(dout).u32(count), [count])) return false
+            val expected: array<f64> = []
+            for (i in 0 until count) {
+                val g = f32ToF64(a[i + shift])
+                expected.append(g * sigmoid(g) * f32ToF64(b[i + shift]))
+            }
+            ok = ok && close("silu_mul n=$count shift=$shift", downloadFloats(backend, dout, count) ?? [], expected)
+        }
+    }
+    ok
+}
+
+// kv_store at Llama 3.2 1B's KV shape (8 heads of 64) deep into a 2048 context.
+fun runKvStoreLlama(var backend: Backend, var skipped: array<string>): bool {
+    if (!has("kv_store", skipped)) return true
+    val heads = 8
+    val dim = 64
+    val maxCtx = 2048
+    val pos = 1999
+    val k = testSignal(heads * dim, 20)
+    val v = testSignal(heads * dim, 21)
+    val zeros: array<f32> = []
+    for (i in 0 until heads * maxCtx * dim) zeros.append(0.0)
+    val dk = uploadFloats(backend, k) ?? return false
+    val dv = uploadFloats(backend, v) ?? return false
+    val dkc = uploadFloats(backend, zeros) ?? return false
+    val dvc = uploadFloats(backend, zeros) ?? return false
+    if (!backend.launch("kv_store", kernelArgs().pointer(dk).pointer(dv).pointer(dkc).pointer(dvc).u32(pos).u32(heads).u32(dim).u32(maxCtx), [heads * dim])) return false
+    val kc = downloadFloats(backend, dkc, heads * maxCtx * dim) ?? return false
+    val vc = downloadFloats(backend, dvc, heads * maxCtx * dim) ?? return false
+    for (i in 0 until heads * maxCtx * dim) {
+        val head = i / (maxCtx * dim)
+        val at = i % (maxCtx * dim)
+        val inside = at / dim == pos
+        val wantK = if (inside) k[head * dim + at % dim] else f32(0.0)
+        val wantV = if (inside) v[head * dim + at % dim] else f32(0.0)
+        if (kc[i] != wantK || vc[i] != wantV) {
+            println("kv_store: wrong value at element $i (head $head, position ${at / dim})")
+            return false
+        }
+    }
+    true
+}
+
+// argmax: fewer values than a SIMD group, one value, the largest last, all negative, and Llama's 128256 values with a
+// tie between SIMD groups.
+fun runArgmaxEdges(var backend: Backend, var skipped: array<string>): bool {
+    if (!has("argmax", skipped)) return true
+    val cases: array<array<f32>> = []
+    val winners: array<int> = []
+    val short = testSignal(7, 22)
+    short[5] = 9.0
+    cases.append(short)
+    winners.append(5)
+    cases.append([f32(-2.0)])
+    winners.append(0)
+    val last = testSignal(3001, 23)
+    last[3000] = 50.0
+    cases.append(last)
+    winners.append(3000)
+    val negative: array<f32> = []
+    for (i in 0 until 2500) negative.append(f32FromInt(-1000 - (i * 7919) % 1777))
+    negative[1777] = -999.5
+    cases.append(negative)
+    winners.append(1777)
+    val vocab = testSignal(128256, 24)
+    vocab[127999] = 64.0
+    vocab[33] = 64.0
+    vocab[70000] = 64.0
+    cases.append(vocab)
+    winners.append(33)
+    for (c in 0 until cases.size) {
+        val values = cases[c]
+        val dx = uploadFloats(backend, values) ?? return false
+        val dwin = uploadWords(backend, [0]) ?? return false
+        if (!backend.launch("argmax", kernelArgs().pointer(dx).u32(values.size).pointer(dwin), [1])) return false
+        val winner = downloadWords(backend, dwin, 1) ?? [-1]
+        if (winner[0] != winners[c]) {
+            println("argmax over ${values.size}: expected ${winners[c]}, got ${winner[0]}")
+            return false
+        }
+    }
+    true
+}
+
 fun failed(): int {
     println("elementwise kernel test FAILED (${testPlatform().lastError()})")
     1
@@ -229,7 +333,8 @@ fun main: int {
         return 1
     }
     var skipped: array<string> = []
-    if (!run(backend, skipped)) return failed()
+    if (!run(backend, skipped) || !runOddPairs(backend, skipped) || !runKvStoreLlama(backend, skipped) ||
+        !runArgmaxEdges(backend, skipped)) return failed()
     if (skipped.size > 0) println("elementwise: not in the ${testPlatform().kernelSet()} kernel set, not checked: ${skipped.join(", ")}")
     println("elementwise kernel test passed")
     0
