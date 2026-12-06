@@ -1,9 +1,14 @@
 // The kernel-set switch without a device: ABLA_GRAD_KERNELS values, the metal registry's launch checks, its
-// (address, count) argument expansion and its diagnostic for a launch name the set lacks.
+// (address, count) argument expansion, its diagnostic for a launch name the set lacks, and its $fuse kernels' shapes.
+import "abla/float"
+import "abla/float/text"
 import "abla/io"
 import "abla/text"
 import "../src/backend/backend.ab"
 import "../src/backend/kernel_set.ab"
+import "../src/fuse/kernel.ab"
+import "../src/kernels/fused_controller.ab"
+import "../src/kernels/fused_gate_up_situ.ab"
 import "../src/kernels/metal/registry.ab"
 
 fun fail(message: string): int {
@@ -196,8 +201,57 @@ fun indexed(): string {
     ""
 }
 
+// Whether the $fuse definition's argument `index` has `kind` and `shape`.
+fun fusedTensorIs(kernel: FusedKernel, index: int, kind: string, shape: array<int>): bool {
+    if (index >= kernel.arguments.size) return false
+    val tensor = kernel.arguments[index]
+    tensor.kind == kind && sameWords(tensor.shape, shape)
+}
+
+// The metal set's $fuse kernels (src/kernels/metal/fused.ab) are hand-written for the definitions' fixed shapes: their
+// launch names, argument kinds, nullable pointer and problem, the shapes and the constants (beta 4, lb 25, eps 1e-6).
+fun fused(): string {
+    for (kernel in [inklingGateUpSitu, inklingControllerNormDown]) {
+        val spec = metalKernelSpec(kernel.name) ?? return "the metal set has no ${kernel.name}"
+        if (!sameWords(spec.argumentKinds, kernel.argKinds) || spec.nullablePointer != kernel.geometry.nullablePointer ||
+            spec.problemDimensions != kernel.geometry.problem.size)
+            return "${kernel.name} does not take its \$fuse definition's arguments and problem"
+    }
+    val gateUp = inklingGateUpSitu
+    val situ = gateUp.steps[1]
+    if (!fusedTensorIs(gateUp, 0, "nvfp4", [128, 2304, 2304]) || !fusedTensorIs(gateUp, 1, "f32", [2304]) ||
+        !fusedTensorIs(gateUp, 2, "u32", [8]) || !fusedTensorIs(gateUp, 3, "f32", [128]) ||
+        !fusedTensorIs(gateUp, 4, "f32", [8, 1152]) || !sameWords(gateUp.geometry.problem, [1152, 8]) ||
+        gateUp.steps.size != 2 || situ.operation != "situ" || f64Parse(situ.beta) != 4.0 || f64Parse(situ.lb) != 25.0)
+        return "${gateUp.name} is no longer the gate/up + SiTU fused.ab is written for"
+    val controller = inklingControllerNormDown
+    if (!fusedTensorIs(controller, 0, "f32", [2304]) || !fusedTensorIs(controller, 1, "f32", [2304]) ||
+        !fusedTensorIs(controller, 2, "f32", [64, 4608]) || !fusedTensorIs(controller, 3, "f32", [64]) ||
+        !sameWords(controller.geometry.problem, [64]) || controller.steps.size != 4 ||
+        f64ToF32(f64Parse(controller.steps[0].eps)) != f32(0.000001) ||
+        f64ToF32(f64Parse(controller.steps[1].eps)) != f32(0.000001))
+        return "${controller.name} is no longer the controller fused.ab is written for"
+    // Inkling's launches (ops.ab): one SIMD group a row, 4 rows to a threadgroup.
+    val gateUpArgs = KernelArgs([P, P, P, U64, P], [4096, 8192, 12288, 0, 16384], [100000, 9216, 32, 0, 36864])
+    val checked = metalLaunchCheck(gateUp.name, gateUpArgs, gateUp.geometry.problem)
+    val rows = checked.geometry ?? return "${gateUp.name} without scales is refused: ${checked.error}"
+    if (rows.gridX != 288 || rows.gridY != 8 || rows.threads != 128)
+        return "${gateUp.name} runs ${rows.gridX}x${rows.gridY} groups of ${rows.threads}"
+    if (metalLaunchCheck(gateUp.name, gateUpArgs, [1151, 8]).spec != null ||
+        metalLaunchCheck(gateUp.name, gateUpArgs, [1152, 7]).spec != null)
+        return "${gateUp.name} accepts a problem other than [1152, 8]"
+    val controllerArgs = KernelArgs([P, P, P, P], [4096, 8192, 12288, 16384], [9216, 9216, 1179648, 256])
+    val down = metalLaunchCheck(controller.name, controllerArgs, [64])
+    val downRows = down.geometry ?? return "${controller.name} is refused: ${down.error}"
+    if (downRows.gridX != 16 || downRows.gridY != 1 || downRows.threads != 128)
+        return "${controller.name} runs ${downRows.gridX}x${downRows.gridY} groups of ${downRows.threads}"
+    if (metalLaunchCheck(controller.name, controllerArgs, [32]).spec != null)
+        return "${controller.name} accepts a problem other than [64]"
+    ""
+}
+
 fun main: int {
-    for (check in [parsing(), expansion(), shapes(), registry(), indexed()]) if (check != "") return fail(check)
+    for (check in [parsing(), expansion(), shapes(), registry(), indexed(), fused()]) if (check != "") return fail(check)
     println("kernel set test passed (${metalKernelSpecs.size} metal kernels)")
     0
 }

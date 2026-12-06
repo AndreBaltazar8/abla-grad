@@ -1,0 +1,137 @@
+// The metal kernel set's two `$fuse` kernels (registry.ab), hand-written for the fixed Inkling 2 Mini shapes of their
+// definitions (src/kernels/fused_gate_up_situ.ab, src/kernels/fused_controller.ab; tests/kernel_set_test.ab checks
+// that they still have those shapes). Their meaning is that of the unfused launches they replace
+// (src/fuse/reference.ab, the controller's at src/model/inkling.ab).
+import "abla/kernel"
+import "elementwise.ab"
+import "matvec_nvfp4.ab"
+import "quant.ab"
+
+// The launch names of the kernels below (their entries are metal_<name>), the $fuse generator's.
+val metalGateUpSituKernel = "abla_fuse_inkling_gate_up_situ"
+val metalControllerNormDownKernel = "abla_fuse_controller_norm_down"
+
+/**
+ * active[slot * 1152 + row] = situ(gate * s, up * s) with beta 4 and lb 25, gate and up being rows `row` and
+ * 1152 + row of expert ids[slot] of the NVFP4 gate/up matrices (128 experts of 2304 x 2304 weights) dot x, and s
+ * scales[expert] (1 when the launch passes no scales). An expert id of 128 or more gives 0.
+ *
+ * One SIMD group a row, 4 to a threadgroup, threadgroup row y the slot. It runs both rows in the lane layout and
+ * summation order of metal_matvec_nvfp4_indexed (so gate and up have the unfused launches' bits), sharing each 16-byte
+ * load of x between them: four independent sums a lane, two blocks of each row in flight.
+ */
+@kernel
+trusted fun metal_abla_fuse_inkling_gate_up_situ(gateUp: KernelU8Buffer, x: KernelF32Buffer,
+    ids: KernelU32Buffer, scales: KernelF32Buffer, out: KernelF32Buffer) {
+    val row = metalRow()
+    val slot = kernelGroupIdY()
+    if (row >= 1152 || slot >= 8) return
+    val lane = metalLane()
+    val at = slot * 1152 + row
+    val expert = ids.load(slot)
+    if (expert >= 128) {
+        if (lane == i32(0)) out.store(at, f32(0.0))
+        return
+    }
+    // 36 blocks of 36 bytes a row, 2304 rows an expert, the up rows 1152 rows after the gate rows.
+    val blocks = i32(36)
+    val rowBytes = 1296
+    val upBytes = 1152 * rowBytes
+    val gateStart = expert * 2304 * rowBytes + row * rowBytes
+    val wFast = metalBytesFast(gateUp, gateStart, rowBytes, 4) &&
+        metalBytesFast(gateUp, gateStart + upBytes, rowBytes, 4)
+    val xFast = metalInputFast(x, 2304)
+    val part = int(lane & i32(7))
+    var block = lane >> 3
+    var base = gateStart + int(block) * 36
+    var xAt = int(block) * 64
+    var gateA = f32(0.0)
+    var gateB = f32(0.0)
+    var upA = f32(0.0)
+    var upB = f32(0.0)
+    while (block + i32(4) < blocks) {
+        val first = metalNvfp4At(xAt, part)
+        val lo = metalX4(x, first, xFast)
+        val hi = metalX4(x, first + 8, xFast)
+        gateA = gateA + metalNvfp4Word(gateUp, base, part, wFast, lo, hi)
+        upA = upA + metalNvfp4Word(gateUp, base + upBytes, part, wFast, lo, hi)
+        val second = first + 256
+        val lo2 = metalX4(x, second, xFast)
+        val hi2 = metalX4(x, second + 8, xFast)
+        gateB = gateB + metalNvfp4Word(gateUp, base + 144, part, wFast, lo2, hi2)
+        upB = upB + metalNvfp4Word(gateUp, base + 144 + upBytes, part, wFast, lo2, hi2)
+        block += i32(8)
+        base += 288
+        xAt += 512
+    }
+    if (block < blocks) {
+        val first = metalNvfp4At(xAt, part)
+        val lo = metalX4(x, first, xFast)
+        val hi = metalX4(x, first + 8, xFast)
+        gateA = gateA + metalNvfp4Word(gateUp, base, part, wFast, lo, hi)
+        upA = upA + metalNvfp4Word(gateUp, base + upBytes, part, wFast, lo, hi)
+    }
+    val gate = kernelSubgroupSum(gateA + gateB)
+    val up = kernelSubgroupSum(upA + upB)
+    if (lane == i32(0)) {
+        val scaled = scales.size() > 0
+        val s = if (scaled) scales.load(expert) else f32(1.0)
+        out.store(at, metalSitu(if (scaled) gate * s else gate, if (scaled) up * s else up, f32(4.0),
+            f32(25.0)))
+    }
+}
+
+/**
+ * gate[row] = row `row` of the 64 x 4608 f32 weights dot (rmsnorm(cur), rmsnorm(message)), both norms weightless with
+ * eps 1e-6 over 2304 elements.
+ *
+ * One SIMD group a row, 4 to a threadgroup, and no threadgroup memory: a norm's factor scales a whole half of the dot,
+ * so each SIMD group sums the squares of cur and message along the raw dots of its row's two halves (lane l takes
+ * elements 4l to 4l + 3 of every 128, one 16-byte load of each input and of each half's weights), simd_sum meets the
+ * four sums, and the row is factor(cur) * dot(cur) + factor(message) * dot(message). Inputs or weights off a 16-byte
+ * boundary take checked loads, an element a lane in turn.
+ */
+@kernel
+trusted fun metal_abla_fuse_controller_norm_down(cur: KernelF32Buffer, message: KernelF32Buffer,
+    weights: KernelF32Buffer, gate: KernelF32Buffer) {
+    val row = metalRow()
+    if (row >= 64) return
+    val lane = metalLane()
+    val start = row * 4608
+    val fast = metalInputFast(cur, 2304) && metalInputFast(message, 2304) &&
+        metalInputFastAt(weights, start, 4608)
+    var dotCur = f32(0.0)
+    var squaresCur = f32(0.0)
+    var dotMessage = f32(0.0)
+    var squaresMessage = f32(0.0)
+    if (fast) {
+        var col = lane * i32(4)
+        while (col < i32(2304)) {
+            val i = int(col)
+            val c = cur.load4Aligned(i)
+            val m = message.load4Aligned(i)
+            squaresCur = metalDot4x4(squaresCur, c, c)
+            dotCur = metalDot4x4(dotCur, weights.load4Aligned(start + i), c)
+            squaresMessage = metalDot4x4(squaresMessage, m, m)
+            dotMessage = metalDot4x4(dotMessage, weights.load4Aligned(start + 2304 + i), m)
+            col += i32(128)
+        }
+    } else {
+        var col = lane
+        while (col < i32(2304)) {
+            val i = int(col)
+            val c = cur.load(i)
+            val m = message.load(i)
+            squaresCur = kernelFma(c, c, squaresCur)
+            dotCur = kernelFma(weights.load(start + i), c, dotCur)
+            squaresMessage = kernelFma(m, m, squaresMessage)
+            dotMessage = kernelFma(weights.load(start + 2304 + i), m, dotMessage)
+            col += i32(32)
+        }
+    }
+    val factorCur = kernelRsqrt(kernelSubgroupSum(squaresCur) / f32(2304.0) + f32(0.000001))
+    val factorMessage = kernelRsqrt(kernelSubgroupSum(squaresMessage) / f32(2304.0) + f32(0.000001))
+    val sumCur = kernelSubgroupSum(dotCur)
+    val sumMessage = kernelSubgroupSum(dotMessage)
+    if (lane == i32(0)) gate.store(row, factorCur * sumCur + factorMessage * sumMessage)
+}

@@ -28,20 +28,26 @@ fun metalE2m1Twice(code: int): f32 {
     metalS8F32(magnitude - ((code & 8) >> 2) * magnitude)
 }
 
-// This lane's part of the NVFP4 block at byte `base`: word `part` (0 to 7) against x from `xAt` (the block's first
-// column), loads unchecked when wFast / xFast.
-private trusted fun metalNvfp4Part(w: KernelU8Buffer, x: KernelF32Buffer, base: int, xAt: int,
-    part: int, wFast: bool, xFast: bool): f32 {
-    val group = part >> 1
-    val scale = metalNvfp4HalfScale((metalU32(w, base, wFast) >> (group * 8)) & 255)
+// The first of the four elements of x that word `part` (0 to 7) of the block whose first column is `xAt` multiplies by
+// its low nibbles; its high nibbles take the four 8 further on.
+fun metalNvfp4At(xAt: int, part: int): int = xAt + (part >> 1) * 16 + (part & 1) * 4
+
+// This lane's part of the NVFP4 block at byte `base`: word `part` (0 to 7) against lo and hi, x from metalNvfp4At and 8
+// further on, loads unchecked when wFast.
+trusted fun metalNvfp4Word(w: KernelU8Buffer, base: int, part: int, wFast: bool, lo: f32x4, hi: f32x4): f32 {
+    val scale = metalNvfp4HalfScale((metalU32(w, base, wFast) >> ((part >> 1) * 8)) & 255)
     val q = metalU32(w, base + 4 + part * 4, wFast)
-    val at = xAt + group * 16 + (part & 1) * 4
-    val lo = metalX4(x, at, xFast)
-    val hi = metalX4(x, at + 8, xFast)
     val low = metalDot4(f32(0.0), metalE2m1Twice(q), metalE2m1Twice(q >> 8),
         metalE2m1Twice(q >> 16), metalE2m1Twice(q >> 24), lo)
     scale * metalDot4(low, metalE2m1Twice(q >> 4), metalE2m1Twice(q >> 12),
         metalE2m1Twice(q >> 20), metalE2m1Twice(q >> 28), hi)
+}
+
+// metalNvfp4Word with x read from `xAt` (the block's first column), unchecked when xFast.
+private trusted fun metalNvfp4Part(w: KernelU8Buffer, x: KernelF32Buffer, base: int, xAt: int,
+    part: int, wFast: bool, xFast: bool): f32 {
+    val at = metalNvfp4At(xAt, part)
+    metalNvfp4Word(w, base, part, wFast, metalX4(x, at, xFast), metalX4(x, at + 8, xFast))
 }
 
 // This lane's sum of the NVFP4 row at byte `start` (`blocks` blocks) dot x from element `xStart`.

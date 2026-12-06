@@ -22,3 +22,5 @@ moe_route_edges_test
 controller_mix_test
 tail_fused_test
 abla_tail_test
+fused_gate_up_test
+fused_controller_test

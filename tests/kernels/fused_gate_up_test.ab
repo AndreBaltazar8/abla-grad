@@ -1,5 +1,6 @@
 import "abla/io"
 import "abla/float"
+import "abla/float/text"
 import "abla/math"
 import "abla/process/arguments"
 import "abla/process/time"
@@ -8,6 +9,7 @@ import "abla/unsafe/memory/raw"
 import "../../src/backend/backend.ab"
 import "../device_platform.ab"
 import "../../src/fuse/reference.ab"
+import "../../src/ops.ab"
 import "../../src/kernels/fused_gate_up_situ.ab"
 import "support.ab"
 
@@ -17,6 +19,66 @@ private fun fusedSample(var backend: Backend, recorded: Recording, tiles: int): 
     for (i in 0 until replays) if (!backend.replay(recorded)) return -1
     if (!backend.synchronize()) return -1
     (monotonicNanoseconds() - start) / (tiles * replays)
+}
+
+// Whether every fused output is within 1e-6 + 2e-6 relative of the unfused one; prints the bit differences and the
+// largest error.
+private fun matches(label: string, expected: array<f32>, actual: array<f32>): bool {
+    var maxAbsolute = 0.0
+    var different = 0
+    for (index in 0 until actual.size) {
+        val want = f32ToF64(expected[index])
+        val error = fabs(f32ToF64(actual[index]) - want)
+        if (!(error <= 0.000001 + fabs(want) * 0.000002)) {
+            println("gate/up + SiTU mismatch at $index: ${actual[index]} versus ${expected[index]}")
+            return false
+        }
+        if (error > maxAbsolute) maxAbsolute = error
+        if (f32ToBits(actual[index]) != f32ToBits(expected[index])) different += 1
+    }
+    println("gate/up + SiTU $label elements=${actual.size} bit differences=$different max absolute=$maxAbsolute")
+    true
+}
+
+// Expert ids past the last expert give zeros and leave the other slots as with valid ids (the unfused launches with 0
+// in their place), and an input off a 16-byte boundary takes the kernel's checked loads.
+trusted fun edges(var backend: Backend, w: DeviceBuffer, xValues: array<f32>, scales: DeviceBuffer,
+    gu: DeviceBuffer, reference: DeviceBuffer, fused: DeviceBuffer): bool {
+    val ff = inklingGateUpSitu.geometry.problem[0]
+    val used = inklingGateUpSitu.geometry.problem[1]
+    val cols = inklingGateUpSitu.arguments[1].shape[0]
+    val experts = inklingGateUpSitu.arguments[0].shape[0]
+    val stride = cols / 64 * 36 * 2 * ff
+    val padded: array<f32> = [f32(0.0)]
+    for (value in xValues) padded.append(value)
+    val x = uploadFloats(backend, padded) ?? return false
+    val given = [3, experts, 0, 3, 4294967295, experts - 1, 0, experts + 5]
+    val valid: array<int> = []
+    for (id in given) valid.append(if (id < experts) id else 0)
+    val ids = uploadWords(backend, given) ?? return false
+    val validIds = uploadWords(backend, valid) ?? return false
+    val beta = f64ToF32(f64Parse(inklingGateUpSitu.steps[1].beta))
+    val lb = f64ToF32(f64Parse(inklingGateUpSitu.steps[1].lb))
+    val args = kernelArgs().pointer(w).pointer(x, 4).pointer(ids).pointer(scales).pointer(fused)
+    if (!backend.launch(inklingGateUpSitu.name, args, inklingGateUpSitu.geometry.problem) ||
+        !opMatvecIndexed(backend, "nvfp4", w, 0, x, 4, gu, 0, 2 * ff, cols, validIds, 0, used, stride, 0,
+            scales, 0, true) ||
+        !opSitu(backend, gu, 0, reference, 0, used, ff, beta, lb)) return false
+    val expected = downloadFloats(backend, reference, used * ff) ?? return false
+    val actual = downloadFloats(backend, fused, used * ff) ?? return false
+    val kept: array<f32> = []
+    val keptExpected: array<f32> = []
+    for (slot in 0 until used) for (row in 0 until ff) {
+        val index = slot * ff + row
+        if (given[slot] < experts) {
+            kept.append(actual[index])
+            keptExpected.append(expected[index])
+        } else if (f32ToBits(actual[index]) != u32(0)) {
+            println("gate/up + SiTU: slot $slot (expert id ${given[slot]}) row $row is ${actual[index]}, not 0")
+            return false
+        }
+    }
+    matches("invalid ids, x off a 16-byte boundary", keptExpected, kept)
 }
 
 trusted fun run(var backend: Backend): bool {
@@ -60,19 +122,7 @@ trusted fun run(var backend: Backend): bool {
         if (!fuseGateUpReference(backend, inklingGateUpSitu, w, x, ids, scales, useScales, gu, reference)) return false
         val expected = downloadFloats(backend, reference, used * ff) ?? return false
         val actual = downloadFloats(backend, fused, used * ff) ?? return false
-        var maxAbsolute = 0.0
-        var different = 0
-        for (index in 0 until actual.size) {
-            val want = f32ToF64(expected[index])
-            val error = fabs(f32ToF64(actual[index]) - want)
-            if (!(error <= 0.000001 + fabs(want) * 0.000002)) {
-                println("gate/up + SiTU mismatch at $index: ${actual[index]} versus ${expected[index]}")
-                return false
-            }
-            if (error > maxAbsolute) maxAbsolute = error
-            if (f32ToBits(actual[index]) != f32ToBits(expected[index])) different += 1
-        }
-        println("gate/up + SiTU scales=$useScales elements=${actual.size} bit differences=$different max absolute=$maxAbsolute")
+        if (!matches("scales=$useScales", expected, actual)) return false
         if (useScales && processArgumentCount() == 1 && processArgument(0) == "--bench") {
             val tiles = 32
             if (!backend.beginRecording()) return false
@@ -101,7 +151,7 @@ trusted fun run(var backend: Backend): bool {
             }
         }
     }
-    true
+    edges(backend, w, testSignal(cols, 11), scales, gu, reference, fused)
 }
 
 fun main: int {
