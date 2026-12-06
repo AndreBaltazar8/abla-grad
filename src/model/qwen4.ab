@@ -456,7 +456,7 @@ fun qwen4Load(var backend: Backend, path: string, maxCtx: int): Qwen4Model? {
     val convChannelsAll = 2 * config.ssmKHeads * config.ssmHeadDim + config.ssmVHeads * config.ssmHeadDim
     val extra = 2 * nAttnLayers * config.nHeadKv * maxCtx * config.headDim * 4 + layoutBytes + idxLayoutFor(config, nAttnLayers, maxCtx).total +
         (config.nLayer - nAttnLayers) * (convChannelsAll * (config.ssmConv - 1) + config.ssmVHeads * config.ssmHeadDim * config.ssmHeadDim) * 4 +
-        config.hc * config.nEmbd * 64 + 805306368
+        config.hc * config.nEmbd * 64 + 419430400
     val offloaded: array<bool> = []
     for (layer in 0 until config.nLayer) offloaded.append(false)
     val full = planDevice(config, files, offloaded) ?? return null
