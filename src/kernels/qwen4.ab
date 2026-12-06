@@ -310,6 +310,174 @@ extern "C" __global__ void qwen4_rope_step(float *x, const unsigned *step, unsig
     row[pair + pairs] = a * sn + b * cs;
 }
 
+// ---- dense matvecs with 16-byte loads. Q8_0 rows are repacked once on the device (qwen4_q8_repack): the row's
+// int8 quants first, then its binary16 scales, so every lane reads 16 aligned quants at once instead of 2-byte pieces
+// of 34-byte blocks. TPR threads share a row (32, 128 or 256), so a matrix of few rows still fills the GPU.
+// TYPE 0 repacked Q8_0, 1 BF16, 2 F32. cols is a multiple of 256 for Q8_0 (rows stay 16-byte aligned).
+extern "C" __global__ void qwen4_q8_repack(unsigned char *w, unsigned cols) {
+    __shared__ __align__(16) unsigned char row[8704];
+    const unsigned blocks = cols / 32;
+    const unsigned long long rowBytes = static_cast<unsigned long long>(blocks) * 34;
+    unsigned char *r = w + blockIdx.x * rowBytes;
+    for (unsigned i = threadIdx.x; i < rowBytes; i += blockDim.x) row[i] = r[i];
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < cols; i += blockDim.x) r[i] = row[(i / 32) * 34 + 2 + (i % 32)];
+    for (unsigned b = threadIdx.x; b < blocks; b += blockDim.x) {
+        r[cols + 2 * b] = row[b * 34];
+        r[cols + 2 * b + 1] = row[b * 34 + 1];
+    }
+}
+
+static __device__ __forceinline__ float q4_i8(unsigned word, unsigned byte) {
+    return float(static_cast<int>(word << (24 - 8 * byte)) >> 24);
+}
+
+static __device__ __forceinline__ float q4_bf16_lo(unsigned word) { return __uint_as_float(word << 16); }
+static __device__ __forceinline__ float q4_bf16_hi(unsigned word) { return __uint_as_float(word & 0xffff0000u); }
+
+// The dot of 16 bytes of row `r` (chunk `ch`, V values) with the matching x values.
+template <int TYPE>
+static __device__ __forceinline__ float q4_chunk(const unsigned char *r, unsigned cols, unsigned ch, const float *x) {
+    constexpr unsigned V = TYPE == 0 ? 16 : TYPE == 1 ? 8 : 4;
+    const uint4 q = *reinterpret_cast<const uint4 *>(r + static_cast<unsigned long long>(ch) * 16);
+    const float4 *xv = reinterpret_cast<const float4 *>(x + static_cast<unsigned long long>(ch) * V);
+    float sum = 0.0f;
+    if (TYPE == 0) {
+        const unsigned words[4] = {q.x, q.y, q.z, q.w};
+        #pragma unroll
+        for (unsigned k = 0; k < 4; ++k) {
+            const float4 a = xv[k];
+            sum = fmaf(q4_i8(words[k], 0), a.x, sum);
+            sum = fmaf(q4_i8(words[k], 1), a.y, sum);
+            sum = fmaf(q4_i8(words[k], 2), a.z, sum);
+            sum = fmaf(q4_i8(words[k], 3), a.w, sum);
+        }
+        return sum * q4_half(r + cols + (ch / 2) * 2);
+    } else if (TYPE == 1) {
+        const float4 a = xv[0], b = xv[1];
+        sum = fmaf(q4_bf16_lo(q.x), a.x, sum);
+        sum = fmaf(q4_bf16_hi(q.x), a.y, sum);
+        sum = fmaf(q4_bf16_lo(q.y), a.z, sum);
+        sum = fmaf(q4_bf16_hi(q.y), a.w, sum);
+        sum = fmaf(q4_bf16_lo(q.z), b.x, sum);
+        sum = fmaf(q4_bf16_hi(q.z), b.y, sum);
+        sum = fmaf(q4_bf16_lo(q.w), b.z, sum);
+        sum = fmaf(q4_bf16_hi(q.w), b.w, sum);
+    } else {
+        const float4 a = xv[0];
+        sum = fmaf(__uint_as_float(q.x), a.x, sum);
+        sum = fmaf(__uint_as_float(q.y), a.y, sum);
+        sum = fmaf(__uint_as_float(q.z), a.z, sum);
+        sum = fmaf(__uint_as_float(q.w), a.w, sum);
+    }
+    return sum;
+}
+
+template <int TYPE>
+static __device__ __forceinline__ unsigned long long q4_row_bytes(unsigned cols) {
+    return TYPE == 0 ? static_cast<unsigned long long>(cols / 32) * 34
+        : TYPE == 1 ? static_cast<unsigned long long>(cols) * 2 : static_cast<unsigned long long>(cols) * 4;
+}
+
+template <int TYPE, int TPR>
+static __device__ __forceinline__ void q4_mv(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols) {
+    constexpr unsigned V = TYPE == 0 ? 16 : TYPE == 1 ? 8 : 4;
+    constexpr unsigned RPB = 256 / TPR;
+    __shared__ float partial[8];
+    const unsigned t = threadIdx.x % TPR, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const unsigned row = blockIdx.x * RPB + threadIdx.x / TPR;
+    float sum = 0.0f;
+    if (row < rows) {
+        const unsigned char *r = w + row * q4_row_bytes<TYPE>(cols);
+        const unsigned chunks = cols / V;
+        #pragma unroll 4
+        for (unsigned ch = t; ch < chunks; ch += TPR) sum += q4_chunk<TYPE>(r, cols, ch, x);
+    }
+    for (unsigned width = 16; width; width /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, width);
+    if (TPR == 32) {
+        if (lane == 0 && row < rows) y[row] = sum;
+        return;
+    }
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    if (t == 0 && row < rows) {
+        float total = 0.0f;
+        const unsigned first = (threadIdx.x / TPR) * (TPR / 32);
+        for (unsigned i = 0; i < TPR / 32; ++i) total += partial[first + i];
+        y[row] = total;
+    }
+}
+
+// The hyper-connection mixer after its bottleneck, for hc = 4: gate[c][i] = up[c * n + i] . silu(lo * scale), then
+// mixed[i] = (sum over c of xn[c][i] * sigmoid(gate[c][i])) / hc. A warp a row, the 4 streams of 2 positions a block.
+template <int TYPE>
+static __device__ __forceinline__ void q4_hc_up_pre(const unsigned char *w, const float *lo, const float *xn, float *mixed,
+    unsigned n, unsigned cols, float scale) {
+    constexpr unsigned V = TYPE == 0 ? 16 : TYPE == 1 ? 8 : 4;
+    __shared__ __align__(16) float xs[1024];
+    __shared__ float gate[8];
+    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned c = warp % 4, i = blockIdx.x * 2 + warp / 4;
+    for (unsigned k = threadIdx.x; k < cols; k += blockDim.x) xs[k] = q4_silu(lo[k] * scale);
+    __syncthreads();
+    float sum = 0.0f;
+    if (i < n) {
+        const unsigned char *r = w + (static_cast<unsigned long long>(c) * n + i) * q4_row_bytes<TYPE>(cols);
+        for (unsigned ch = lane; ch < cols / V; ch += 32) sum += q4_chunk<TYPE>(r, cols, ch, xs);
+    }
+    for (unsigned width = 16; width; width /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, width);
+    if (lane == 0) gate[warp] = sum;
+    __syncthreads();
+    if (threadIdx.x < 2) {
+        const unsigned at = blockIdx.x * 2 + threadIdx.x;
+        if (at < n) {
+            float total = xn[at] * q4_sigmoid(gate[threadIdx.x * 4]);
+            for (unsigned k = 1; k < 4; ++k) total += xn[static_cast<unsigned long long>(k) * n + at] * q4_sigmoid(gate[threadIdx.x * 4 + k]);
+            mixed[at] = total * 0.25f;
+        }
+    }
+}
+
+extern "C" __global__ void qwen4_hc_up_pre_q8r(const unsigned char *w, const float *lo, const float *xn, float *mixed, unsigned n,
+    unsigned cols, float scale) { q4_hc_up_pre<0>(w, lo, xn, mixed, n, cols, scale); }
+extern "C" __global__ void qwen4_hc_up_pre_bf16(const unsigned char *w, const float *lo, const float *xn, float *mixed, unsigned n,
+    unsigned cols, float scale) { q4_hc_up_pre<1>(w, lo, xn, mixed, n, cols, scale); }
+
+// The combine after a block and the next mixer's norm, one block a stream: res[c] += block * 2 * sigmoid(inject[c] *
+// scale) (flags & 1), then xn[c] = rms_norm(res[c]) * w[c] (flags & 2).
+extern "C" __global__ void qwen4_hc_post_norm(float *res, const float *block, const float *inject, const float *w, float *xn,
+    float scale, unsigned n, float eps, unsigned flags) {
+    __shared__ float scratch[33];
+    const unsigned long long base = static_cast<unsigned long long>(blockIdx.x) * n;
+    const float g = (flags & 1u) ? q4_sigmoid(inject[blockIdx.x] * scale) * 2.0f : 0.0f;
+    float sum = 0.0f;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = res[base + i];
+        if (flags & 1u) {
+            v = v + block[i] * g;
+            res[base + i] = v;
+        }
+        sum = fmaf(v, v, sum);
+    }
+    if (!(flags & 2u)) return;
+    const float inv = 1.0f / sqrtf(q4_block_sum(sum, scratch) / float(n) + eps);
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) xn[base + i] = (res[base + i] * inv) * w[base + i];
+}
+
+#define Q4_MV(NAME, TYPE, TPR) \
+extern "C" __global__ void NAME(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols) { \
+    q4_mv<TYPE, TPR>(w, x, y, rows, cols); \
+}
+Q4_MV(qwen4_mv_q8r_32, 0, 32)
+Q4_MV(qwen4_mv_q8r_128, 0, 128)
+Q4_MV(qwen4_mv_q8r_256, 0, 256)
+Q4_MV(qwen4_mv_bf16_32, 1, 32)
+Q4_MV(qwen4_mv_bf16_128, 1, 128)
+Q4_MV(qwen4_mv_bf16_256, 1, 256)
+Q4_MV(qwen4_mv_f32_32, 2, 32)
+Q4_MV(qwen4_mv_f32_128, 2, 128)
+Q4_MV(qwen4_mv_f32_256, 2, 256)
+
 // ---- Qwen Sparse Attention (llama.cpp build_qsa_sel): the indexer caches each token's raw key in f16; when a block of
 // `ratio` tokens completes, its pooled key is the mean of the raw keys, RMS-normed and NeoX-rotated to the block's first
 // position. A token at pos sees the (pos+1)/ratio complete blocks and the (pos+1)%ratio newest tokens (the tail); once

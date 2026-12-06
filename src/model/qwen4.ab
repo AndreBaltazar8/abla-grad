@@ -501,6 +501,7 @@ fun qwen4Load(var backend: Backend, path: string, maxCtx: int): Qwen4Model? {
     val embdRowBytes = if (embd.info.type == GGML_TYPE_Q8_0) config.nEmbd / 32 * 34 else config.nEmbd * 4
     val embdAddress = files.files[embd.file].tensorAddress(embd.info)
     val arena = uploadDevice(backend, files, plan) ?? return null
+    if (!qwen4RepackQ8(backend, arena, plan)) return null
     val layout = scratchFor(config)
     var nAttn = 0
     for (r in config.recurrent) if (!r) nAttn = nAttn + 1
@@ -645,7 +646,38 @@ private trusted fun Qwen4Model.uploadInputs(var backend: Backend, token: int): b
 
 // ---- the graph ----
 
+// Q8_0, BF16 and F32 matrices with rows of a multiple of 256 take the 16-byte-load kernels (Q8_0 repacked at load,
+// qwen4RepackQ8); 32, 128 or 256 threads a row, more for matrices of few rows.
+private fun qwen4FastKind(w: WeightRef): string =
+    if (w.cols % 256 != 0) "" else when (w.type) {
+        GGML_TYPE_Q8_0 -> if (w.cols <= 8192) "q8r" else ""
+        GGML_TYPE_BF16 -> "bf16"
+        GGML_TYPE_F32 -> "f32"
+        else -> ""
+    }
+
+private fun qwen4ThreadsPerRow(rows: int): int = if (rows >= 4096) 32 else if (rows >= 1024) 128 else 256
+
+// Repacks every dense Q8_0 matrix in the arena (not the experts, which the indexed kernels read in GGML's layout).
+private fun qwen4RepackQ8(var backend: Backend, arena: DeviceBuffer, plan: Qwen4Plan): bool {
+    for (name in plan.names) {
+        val w = plan.refs.get(name) ?? continue
+        if (w.type != GGML_TYPE_Q8_0 || name.contains("_exps") || qwen4FastKind(w) != "q8r") continue
+        if (!backend.launch("qwen4_q8_repack", kernelArgs().pointer(arena, w.offset).u32(w.cols), [w.rows])) {
+            qwen4Error = "repacking $name failed"
+            return false
+        }
+    }
+    true
+}
+
 private fun Qwen4Model.mv(var backend: Backend, w: WeightRef, xOffset: int, yOffset: int): bool {
+    val fast = qwen4FastKind(w)
+    if (fast != "") {
+        return backend.launch("qwen4_mv_${fast}_${qwen4ThreadsPerRow(w.rows)}",
+            kernelArgs().pointer(this.arena, w.offset).pointer(this.scratch, xOffset).pointer(this.scratch, yOffset).u32(w.rows).u32(w.cols),
+            [w.rows])
+    }
     val kind = weightKind(w.type)
     if (kind == "") {
         qwen4Error = "no matvec kernel for ${ggmlTypeName(w.type)}"
@@ -661,25 +693,36 @@ private fun launchOk(ok: bool, what: string): bool {
 
 // The hyper-connection mixer over the residual: s.mixed = the block input; the inject values (when `down` has hc rows
 // beyond the bottleneck) stay at s.lo + hcLowRank.
-private fun Qwen4Model.hcMix(var backend: Backend, norm: WeightRef, down: WeightRef, up: WeightRef): bool {
+// `normed`: the combine before already left xn = rms_norm(res) * norm (qwen4_hc_post_norm).
+private fun Qwen4Model.hcMix(var backend: Backend, norm: WeightRef, down: WeightRef, up: WeightRef, normed: bool): bool {
     val c = this.config
     val s = this.s
     val n = c.nEmbd
-    var ok = backend.launch("qwen4_rmsnorm_rows",
-        kernelArgs().pointer(this.scratch, s.res).pointer(this.arena, norm.offset).pointer(this.scratch, s.xn).u32(n).f32(c.rmsEps), [c.hc])
+    var ok = normed || backend.launch("qwen4_hc_post_norm",
+        kernelArgs().pointer(this.scratch, s.res).pointer(this.scratch, s.blockOut).pointer(this.scratch, s.lo)
+            .pointer(this.arena, norm.offset).pointer(this.scratch, s.xn).f32(0.0).u32(n).f32(c.rmsEps).u32(2), [c.hc])
     ok = ok && this.mv(backend, down, s.xn, s.lo)
+    val fused = qwen4FastKind(up)
+    if (c.hc == 4 && c.hcLowRank <= 1024 && (fused == "q8r" || fused == "bf16")) {
+        return ok && backend.launch("qwen4_hc_up_pre_$fused",
+            kernelArgs().pointer(this.arena, up.offset).pointer(this.scratch, s.lo).pointer(this.scratch, s.xn).pointer(this.scratch, s.mixed)
+                .u32(n).u32(c.hcLowRank).f32(1.0 / f32FromInt(c.hc)), [n])
+    }
     ok = ok && backend.launch("qwen4_silu_scale", kernelArgs().pointer(this.scratch, s.lo).f32(1.0 / f32FromInt(c.hc)).u32(c.hcLowRank), [c.hcLowRank])
     ok = ok && this.mv(backend, up, s.lo, s.gate)
     ok && backend.launch("qwen4_hc_pre",
         kernelArgs().pointer(this.scratch, s.xn).pointer(this.scratch, s.gate).pointer(this.scratch, s.mixed).u32(n).u32(c.hc), [n])
 }
 
-private fun Qwen4Model.hcCombine(var backend: Backend): bool {
+// res += the block output, gated per stream by the mixer's inject values; with `next`, also the next mixer's norm.
+private fun Qwen4Model.hcCombine(var backend: Backend, next: WeightRef?): bool {
     val c = this.config
     val s = this.s
-    backend.launch("qwen4_hc_post",
+    val norm = next ?? noWeight
+    backend.launch("qwen4_hc_post_norm",
         kernelArgs().pointer(this.scratch, s.res).pointer(this.scratch, s.blockOut).pointer(this.scratch, s.lo + c.hcLowRank * 4)
-            .f32(1.0 / f32FromInt(c.hc)).u32(c.nEmbd).u32(c.hc), [c.nEmbd * c.hc])
+            .pointer(this.arena, norm.offset).pointer(this.scratch, s.xn).f32(1.0 / f32FromInt(c.hc)).u32(c.nEmbd).f32(c.rmsEps)
+            .u32(if (next == null) 1 else 3), [c.hc])
 }
 
 private fun Qwen4Model.ple(var backend: Backend, layer: Qwen4Layer): bool {
@@ -896,10 +939,12 @@ private fun Qwen4Model.run(var backend: Backend): bool {
         kernelArgs().pointer(this.scratch, s.emb).pointer(this.scratch, s.res).u32(c.nEmbd).u32(c.hc), [c.nEmbd * c.hc])
     var attnIndex = 0
     var recrIndex = 0
+    // whether the last combine already normed the residual for the next mixer
+    var normed = false
     for (index in 0 until c.nLayer) {
         val layer = this.layers[index]
         if (index == c.pleLayer) ok = ok && launchOk(this.ple(backend, layer), "the PLE of layer $index")
-        ok = ok && launchOk(this.hcMix(backend, layer.hcAttnNorm, layer.hcAttnDown, layer.hcAttnUp), "the attention mixer of layer $index")
+        ok = ok && launchOk(this.hcMix(backend, layer.hcAttnNorm, layer.hcAttnDown, layer.hcAttnUp, normed), "the attention mixer of layer $index")
         if (layer.recurrent) {
             ok = ok && launchOk(this.deltaNet(backend, layer, recrIndex), "the DeltaNet of layer $index")
             recrIndex = recrIndex + 1
@@ -907,13 +952,16 @@ private fun Qwen4Model.run(var backend: Backend): bool {
             ok = ok && launchOk(this.attention(backend, layer, attnIndex), "the attention of layer $index")
             attnIndex = attnIndex + 1
         }
-        ok = ok && launchOk(this.hcCombine(backend), "the attention combine of layer $index")
-        ok = ok && launchOk(this.hcMix(backend, layer.hcFfnNorm, layer.hcFfnDown, layer.hcFfnUp), "the FFN mixer of layer $index")
+        ok = ok && launchOk(this.hcCombine(backend, layer.hcFfnNorm), "the attention combine of layer $index")
+        ok = ok && launchOk(this.hcMix(backend, layer.hcFfnNorm, layer.hcFfnDown, layer.hcFfnUp, true), "the FFN mixer of layer $index")
         ok = ok && launchOk(this.moe(backend, layer), "the MoE of layer $index")
-        ok = ok && launchOk(this.hcCombine(backend), "the FFN combine of layer $index")
+        // the PLE changes the residual between this combine and the next mixer, so that layer norms on its own
+        val next: WeightRef? = if (index + 1 == c.nLayer) this.headNorm else if (index + 1 == c.pleLayer) null else this.layers[index + 1].hcAttnNorm
+        ok = ok && launchOk(this.hcCombine(backend, next), "the FFN combine of layer $index")
+        normed = next != null
         if (!ok) return false
     }
-    ok = ok && launchOk(this.hcMix(backend, this.headNorm, this.headDown, this.headUp), "the output mixer")
+    ok = ok && launchOk(this.hcMix(backend, this.headNorm, this.headDown, this.headUp, normed), "the output mixer")
     ok && launchOk(this.mv(backend, this.output, s.mixed, s.logits), "the output projection")
 }
 
