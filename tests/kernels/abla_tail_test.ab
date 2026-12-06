@@ -1,8 +1,10 @@
 // The Abla moe_combine_conv_residual and rel_table (src/kernels/abla_tail.ab) against a host reference in the CUDA C
 // kernels' order, with nvcc's contractions (`s += a * b` an fma; `sum * outScale + residual` an fma): the same bits on
-// Inkling's shapes (the unrolled fast paths) and on others (the checked loops), and the history moved on by one.
+// Inkling's shapes (the unrolled fast paths) and on others (the checked loops), and the history moved on by one. With a
+// kernel set other than cuda (testCudaOrder) the same launches are checked against an FP64 reference with tolerance.
 import "abla/io"
 import "abla/float"
+import "abla/float/text"
 import "abla/math"
 import "../../src/backend/backend.ab"
 import "../device_platform.ab"
@@ -27,6 +29,24 @@ fun sameBits(name: string, got: array<f32>, expected: array<f32>): bool {
     true
 }
 
+// Within 1e-5 + 2e-5 relative of the FP64 reference (f32 sums).
+fun near(name: string, got: array<f32>, expected: array<f64>): bool {
+    for (i in 0 until expected.size) {
+        val actual = f32ToF64(got[i])
+        if (!(fabs(actual - expected[i]) <= 0.00001 + fabs(expected[i]) * 0.00002)) {
+            println("$name: element $i is $actual, expected ${expected[i]}")
+            return false
+        }
+    }
+    true
+}
+
+// The CUDA order's bits with the cuda set, else the FP64 reference within tolerance.
+fun matches(name: string, got: array<f32>, bits: array<f32>, reference: array<f64>): bool =
+    if (testCudaOrder()) sameBits(name, got, bits) else near(name, got, reference)
+
+fun f64Of(values: array<f32>, index: int): f64 = f32ToF64(values[index])
+
 fun testCombine(var backend: Backend, rows: int, nUsed: int, nConv: int): bool {
     val expertOut = roughSignal(nUsed * rows, 61)
     val weights = roughSignal(nUsed, 62)
@@ -36,14 +56,31 @@ fun testCombine(var backend: Backend, rows: int, nUsed: int, nConv: int): bool {
     val scale: f32 = 0.4472136
     val expectedOut: array<f32> = []
     val expectedHistory: array<f32> = []
-    for (i in 0 until history.size) expectedHistory.append(history[i])
+    val referenceOut: array<f64> = []
+    val referenceHistory: array<f64> = []
+    for (i in 0 until history.size) {
+        expectedHistory.append(history[i])
+        referenceHistory.append(f32ToF64(history[i]))
+    }
     for (c in 0 until rows) {
         var current = f32(0.0)
-        for (i in 0 until nUsed) current = fma(weights[i], expertOut[i * rows + c], current)
+        var current64 = 0.0
+        for (i in 0 until nUsed) {
+            current = fma(weights[i], expertOut[i * rows + c], current)
+            current64 = current64 + f64Of(weights, i) * f64Of(expertOut, i * rows + c)
+        }
         var sum = current
-        for (k in 0 until nConv) sum = fma(w[c * nConv + k], if (k + 1 < nConv) history[k * rows + c] else current, sum)
-        for (k in 0 until nConv - 1) expectedHistory[k * rows + c] = if (k + 2 < nConv) history[(k + 1) * rows + c] else current
+        var sum64 = current64
+        for (k in 0 until nConv) {
+            sum = fma(w[c * nConv + k], if (k + 1 < nConv) history[k * rows + c] else current, sum)
+            sum64 = sum64 + f64Of(w, c * nConv + k) * (if (k + 1 < nConv) f64Of(history, k * rows + c) else current64)
+        }
+        for (k in 0 until nConv - 1) {
+            expectedHistory[k * rows + c] = if (k + 2 < nConv) history[(k + 1) * rows + c] else current
+            referenceHistory[k * rows + c] = if (k + 2 < nConv) f64Of(history, (k + 1) * rows + c) else current64
+        }
         expectedOut.append(fma(sum, scale, residual[c]))
+        referenceOut.append(sum64 * f32ToF64(scale) + f64Of(residual, c))
     }
     val de = uploadFloats(backend, expertOut) ?? return false
     val dw = uploadFloats(backend, weights) ?? return false
@@ -54,8 +91,9 @@ fun testCombine(var backend: Backend, rows: int, nUsed: int, nConv: int): bool {
     if (!backend.launch("moe_combine_conv_residual", kernelArgs().pointer(de).pointer(dw).pointer(dh).pointer(dk).pointer(dout)
         .pointer(dres).u32(rows).u32(nUsed).u32(nConv).f32(scale), [rows])) return false
     val label = "moe_combine_conv_residual (${nUsed} experts, ${nConv} taps)"
-    sameBits("$label output", downloadFloats(backend, dout, rows) ?? return false, expectedOut) &&
-        sameBits("$label history", downloadFloats(backend, dh, history.size) ?? return false, expectedHistory)
+    matches("$label output", downloadFloats(backend, dout, rows) ?? return false, expectedOut, referenceOut) &&
+        matches("$label history", downloadFloats(backend, dh, history.size) ?? return false, expectedHistory,
+            referenceHistory)
 }
 
 fun testRelTable(var backend: Backend, nRel: int, extent: int, nHead: int): bool {
@@ -64,12 +102,18 @@ fun testRelTable(var backend: Backend, nRel: int, extent: int, nHead: int): bool
     val sinks = roughSignal(nHead, 73)
     val n = nHead * (extent + 1)
     val expected: array<f32> = []
+    val reference: array<f64> = []
     for (i in 0 until n) {
         val h = i / (extent + 1)
         val d = i % (extent + 1)
         var sum = f32(0.0)
-        if (d < extent) for (k in 0 until nRel) sum = fma(relBias[d * nRel + k], r[h * nRel + k], sum)
+        var sum64 = 0.0
+        if (d < extent) for (k in 0 until nRel) {
+            sum = fma(relBias[d * nRel + k], r[h * nRel + k], sum)
+            sum64 = sum64 + f64Of(relBias, d * nRel + k) * f64Of(r, h * nRel + k)
+        }
         expected.append(sum - sinks[h])
+        reference.append(sum64 - f64Of(sinks, h))
     }
     val db = uploadFloats(backend, relBias) ?? return false
     val dr = uploadFloats(backend, r) ?? return false
@@ -77,7 +121,7 @@ fun testRelTable(var backend: Backend, nRel: int, extent: int, nHead: int): bool
     val dt = uploadFloats(backend, roughSignal(n, 74)) ?? return false
     if (!backend.launch("rel_table", kernelArgs().pointer(db).pointer(dr).pointer(ds).pointer(dt).u32(nRel).u32(extent).u32(nHead), [n]))
         return false
-    sameBits("rel_table (${nRel} positions)", downloadFloats(backend, dt, n) ?? return false, expected)
+    matches("rel_table (${nRel} positions)", downloadFloats(backend, dt, n) ?? return false, expected, reference)
 }
 
 fun main: int {
@@ -88,6 +132,7 @@ fun main: int {
         println("abla tail kernel test FAILED (${testPlatform().lastError()})")
         return 1
     }
-    println("abla tail kernels match the CUDA C order bit for bit")
+    if (testCudaOrder()) println("abla tail kernels match the CUDA C order bit for bit")
+    else println("abla tail kernels match the FP64 reference")
     0
 }

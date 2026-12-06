@@ -1,0 +1,144 @@
+// moe_route and rel_table of the metal kernel set (registry.ab), the router and the relative-position bias table of
+// Inkling's decode step (src/kernels/inkling_small.ab, abla_moe_route.ab, abla_tail.ab).
+import "abla/kernel"
+import "math.ab"
+import "quant.ab"
+import "reduce.ab"
+
+// The launch names of the kernels below (their entries are metal_<name>).
+val metalMoeRouteKernel = "moe_route"
+val metalRelTableKernel = "rel_table"
+
+// moe_route's serial scan (the CUDA set's moe_route_serial_nan), by one thread over the selection scores and
+// probabilities in threadgroup memory: k times the first unused expert with the highest score, so a leading NaN stays
+// the best and a later one is never chosen over it; the weights are the chosen probabilities over their sum.
+private fun metalRouteSerial(selections: KernelF32Buffer, probabilities: KernelF32Buffer,
+    used: KernelU32Buffer,
+    chosen: KernelF32Buffer, nExpert: int, k: int, ids: KernelU32Buffer, weights: KernelF32Buffer,
+    normEps: f32,
+    weightScale: f32) {
+    var sum = f32(0.0)
+    var t = 0
+    while (t < k) {
+        var best = -1
+        var bestSelection = f32(0.0)
+        var i = 0
+        while (i < nExpert) {
+            if (used.load(i) == 0) {
+                val selection = selections.load(i)
+                if (best < 0 || selection > bestSelection) {
+                    best = i
+                    bestSelection = selection
+                }
+            }
+            i += 1
+        }
+        used.store(best, 1)
+        ids.store(t, best)
+        val p = probabilities.load(best)
+        chosen.store(t, p)
+        sum = sum + p
+        t += 1
+    }
+    t = 0
+    while (t < k) {
+        weights.store(t, chosen.load(t) / (sum + normEps) * weightScale)
+        t += 1
+    }
+}
+
+/**
+ * The MoE router: p = sigmoid(logits), the k experts with the highest p + bias (bias absent: p) chosen in order, the
+ * lowest index first on ties, ids[rank] their indexes and weights[rank] = p / (sum of the chosen p + normEps) *
+ * weightScale. One threadgroup of 256 threads, a thread an expert (up to 256): each counts the experts that beat its
+ * score (higher, or equal with a lower index) from threadgroup memory, which is its rank, and the k below k write
+ * themselves; the chosen p are summed in rank order as the CUDA set does. A NaN score anywhere falls back to the
+ * CUDA set's serial scan.
+ */
+@kernel
+fun metal_moe_route(logits: KernelF32Buffer, bias: KernelF32Buffer, nExpert: int, k: int,
+    ids: KernelU32Buffer,
+    weights: KernelF32Buffer, normEps: f32, weightScale: f32) {
+    val selections = kernelSharedF32(256)
+    val probabilities = kernelSharedF32(256)
+    val used = kernelSharedU32(256)
+    val chosen = kernelSharedF32(64)
+    val partials = kernelSharedF32(32)
+    val i = kernelLocalId()
+    val live = i < nExpert
+    var nan = f32(0.0)
+    var selection = f32(0.0)
+    if (live) {
+        val p = metalSigmoid(logits.load(i))
+        selection = if (bias.size() > 0) p + bias.load(i) else p
+        probabilities.store(i, p)
+        selections.store(i, selection)
+        used.store(i, 0)
+        if (selection != selection) nan = f32(1.0)
+    }
+    // The barrier inside the sum also publishes the scores.
+    if (metalGroupSum(nan, partials) > f32(0.0)) {
+        if (i == 0) metalRouteSerial(selections, probabilities, used, chosen, nExpert, k, ids,
+            weights, normEps,
+            weightScale)
+        return
+    }
+    if (live) {
+        var rank = 0
+        var j = 0
+        while (j < nExpert) {
+            val other = selections.load(j)
+            if (other > selection || (other == selection && j < i)) rank += 1
+            j += 1
+        }
+        if (rank < k) {
+            ids.store(rank, i)
+            chosen.store(rank, probabilities.load(i))
+        }
+    }
+    kernelBarrier()
+    if (i < k) {
+        var sum = f32(0.0)
+        var r = 0
+        while (r < k) {
+            sum = sum + chosen.load(r)
+            r += 1
+        }
+        weights.store(i, chosen.load(i) / (sum + normEps) * weightScale)
+    }
+}
+
+/**
+ * table[h * (extent + 1) + d] = relBias row d . r row h (nRel values each, an fma each in order; 0 at the pad entry
+ * d = extent) minus sinks[h]. A thread an entry; rows of a multiple of 4 that start aligned are read 16 bytes at a
+ * time.
+ */
+@kernel
+trusted fun metal_rel_table(relBias: KernelF32Buffer, r: KernelF32Buffer, sinks: KernelF32Buffer,
+    table: KernelF32Buffer, nRel: int, extent: int, nHead: int) {
+    val i = kernelGlobalId()
+    val stride = extent + 1
+    if (i >= nHead * stride) return
+    val h = i / stride
+    val d = i % stride
+    var sum = f32(0.0)
+    if (d < extent) {
+        val biasAt = d * nRel
+        val rAt = h * nRel
+        if (nRel % 4 == 0 && metalInputFastAt(relBias, biasAt, nRel) && metalInputFastAt(r, rAt,
+            nRel)) {
+            var k = 0
+            while (k < nRel) {
+                sum = metalDot4x4(sum, relBias.load4Aligned(biasAt + k), r.load4Aligned(rAt + k))
+                k += 4
+            }
+        } else {
+            var k = 0
+            while (k < nRel) {
+                sum = kernelFma(relBias.load(biasAt + k), r.load(rAt + k), sum)
+                k += 1
+            }
+        }
+    }
+    table.store(i, sum - sinks.load(h))
+}

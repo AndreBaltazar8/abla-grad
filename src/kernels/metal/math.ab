@@ -1,0 +1,55 @@
+// The f32 functions the metal set's kernels need beyond the abla/kernel intrinsics: tanh, the logistic sigmoid and the
+// natural logarithm, built from kernelExp, kernelFma and the float's bits, so they run on every compiler that has those.
+// They match the CUDA set's tanhf, expf-based sigmoid and logf within a few f32 ulps, not bit for bit.
+import "abla/float"
+import "abla/kernel"
+
+// tanh(x): an odd Taylor polynomial (through x^19, whose next term is below 1e-8 relative) where 1 - 2 / (e^2x + 1)
+// would cancel, |x| < 0.6, else that form with the sign of x. Large |x| gives +-1, NaN gives NaN.
+fun metalTanh(x: f32): f32 {
+    val a = if (x < f32(0.0)) -x else x
+    if (a < f32(0.6)) {
+        val s = x * x
+        var p = kernelFma(f32(-0.000239129114), s, f32(0.000590027440))
+        p = kernelFma(p, s, f32(-0.00145583438))
+        p = kernelFma(p, s, f32(0.00359212803))
+        p = kernelFma(p, s, f32(-0.00886323552))
+        p = kernelFma(p, s, f32(0.0218694885))
+        p = kernelFma(p, s, f32(-0.0539682540))
+        p = kernelFma(p, s, f32(0.133333333))
+        p = kernelFma(p, s, f32(-0.333333333))
+        kernelFma(p * s, x, x)
+    } else {
+        val t = f32(1.0) - f32(2.0) / (kernelExp(a + a) + f32(1.0))
+        if (x < f32(0.0)) -t else t
+    }
+}
+
+// 1 / (1 + e^-x), as the CUDA set writes it.
+fun metalSigmoid(x: f32): f32 = f32(1.0) / (f32(1.0) + kernelExp(-x))
+
+// ln(value) for a positive normal float: e ln 2 + ln m with m in [sqrt(1/2), sqrt(2)), ln(1 + f) as f - f^2 / 2 +
+// f^3 P(f) and ln 2 in two parts (Cephes' logf).
+fun metalLn(value: f32): f32 {
+    val bits = int(f32ToBits(value))
+    var e = ((bits >> 23) & 255) - 127
+    var m = f32FromBits(u32((bits & 8388607) | 1065353216))
+    if (m > f32(1.41421356)) {
+        m = m * f32(0.5)
+        e += 1
+    }
+    val f = m - f32(1.0)
+    val z = f * f
+    var p = kernelFma(f32(0.070376836292), f, f32(-0.11514610310))
+    p = kernelFma(p, f, f32(0.11676998740))
+    p = kernelFma(p, f, f32(-0.12420140846))
+    p = kernelFma(p, f, f32(0.14249322787))
+    p = kernelFma(p, f, f32(-0.16668057665))
+    p = kernelFma(p, f, f32(0.20000714765))
+    p = kernelFma(p, f, f32(-0.24999993993))
+    p = kernelFma(p, f, f32(0.33333331174))
+    val exponent = f32FromI32(i32(e))
+    var y = kernelFma(f * z, p, exponent * f32(-0.00021219444005469057))
+    y = kernelFma(z, f32(-0.5), y)
+    (f + y) + exponent * f32(0.693359375)
+}

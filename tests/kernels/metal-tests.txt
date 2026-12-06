@@ -17,3 +17,8 @@ attention_decode_test
 requant_test
 token_step_test
 step_test
+inkling_small_test
+moe_route_edges_test
+controller_mix_test
+tail_fused_test
+abla_tail_test

@@ -85,7 +85,8 @@ trusted fun testRmsnormThree(backend: Backend, n: int): bool {
     true
 }
 
-// rmsnorm_three matches rmsnorm bit for bit only in the CUDA set; a set without it skips it.
+// rmsnorm_three matches rmsnorm bit for bit (in the cuda set and the metal set, whose two run the same row code); a set
+// without it skips it.
 fun verifyThree(backend: Backend): bool {
     if (!testSetHas("rmsnorm_three")) {
         println("rmsnorm_three: not in the ${testPlatform().kernelSet()} kernel set, not checked")

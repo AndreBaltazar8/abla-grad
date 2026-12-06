@@ -5,36 +5,11 @@
 // for angles below 2^22 pi/2, like CUDA's powf and sincosf.
 import "abla/float"
 import "abla/kernel"
+import "math.ab"
 import "reduce.ab"
 
 // The launch name of the kernel below (its entry is metal_<name>).
 val metalRopeKernel = "rope"
-
-// ln(value) for a positive normal float: e ln 2 + ln m with m in [sqrt(1/2), sqrt(2)), ln(1 + f) as f - f^2 / 2 +
-// f^3 P(f) and ln 2 in two parts (Cephes' logf).
-fun metalLn(value: f32): f32 {
-    val bits = int(f32ToBits(value))
-    var e = ((bits >> 23) & 255) - 127
-    var m = f32FromBits(u32((bits & 8388607) | 1065353216))
-    if (m > f32(1.41421356)) {
-        m = m * f32(0.5)
-        e += 1
-    }
-    val f = m - f32(1.0)
-    val z = f * f
-    var p = kernelFma(f32(0.070376836292), f, f32(-0.11514610310))
-    p = kernelFma(p, f, f32(0.11676998740))
-    p = kernelFma(p, f, f32(-0.12420140846))
-    p = kernelFma(p, f, f32(0.14249322787))
-    p = kernelFma(p, f, f32(-0.16668057665))
-    p = kernelFma(p, f, f32(0.20000714765))
-    p = kernelFma(p, f, f32(-0.24999993993))
-    p = kernelFma(p, f, f32(0.33333331174))
-    val exponent = f32FromI32(i32(e))
-    var y = kernelFma(f * z, p, exponent * f32(-0.00021219444005469057))
-    y = kernelFma(z, f32(-0.5), y)
-    (f + y) + exponent * f32(0.693359375)
-}
 
 // x[first] and x[second] rotated by theta: first' = first cos - second sin, second' = first sin + second cos.
 private fun metalRotate(x: KernelF32Buffer, first: int, second: int, theta: f32) {

@@ -1,12 +1,20 @@
 // The elementwise kernels of the metal kernel set (registry.ab): four elements a thread, 256 threads to a threadgroup,
 // read as one 16-byte load of each input when the four are inside and aligned (else a checked float at a time), stored
-// a float at a time. Same math as the CUDA set's (src/kernels/elementwise.ab), within f32 rounding of exp.
+// a float at a time. Same math as the CUDA set's (src/kernels/elementwise.ab, inkling_small.ab), within f32 rounding of
+// exp and tanh (math.ab).
 import "abla/kernel"
 import "abla/simd"
+import "math.ab"
 
 // The launch names of the kernels below (their entries are metal_<name>).
 val metalAddKernel = "add"
 val metalSiluMulKernel = "silu_mul"
+val metalCopyF32Kernel = "copy_f32"
+val metalScaleF32Kernel = "scale_f32"
+val metalSoftcapKernel = "softcap"
+val metalSigmoidMulKernel = "sigmoid_mul"
+val metalControlMixKernel = "control_mix"
+val metalSituKernel = "situ"
 
 // Whether elements i to i + 3 of a and b are inside n and the buffers, from a 16-byte boundary.
 fun metalPairFast(a: KernelF32Buffer, b: KernelF32Buffer, i: int, n: int): bool =
@@ -55,6 +63,163 @@ trusted fun metal_silu_mul(gate: KernelF32Buffer, up: KernelF32Buffer, out: Kern
         var j = i
         while (j < n && j < i + 4) {
             out.store(j, metalSilu(gate.load(j), up.load(j)))
+            j += 1
+        }
+    }
+}
+
+// Whether elements i to i + 3 of x are inside n and the buffer, from a 16-byte boundary.
+fun metalQuadFast(x: KernelF32Buffer, i: int,
+    n: int): bool = i + 4 <= n && i + 4 <= x.size() && x.isAligned(i, 16)
+
+// cur - tanh(forget) cur + tanh(gain) message, the controller's mix of the current state and the message.
+fun metalControlMix(cur: f32, message: f32, gain: f32, forget: f32): f32 =
+    kernelFma(metalTanh(gain), message, kernelFma(-metalTanh(forget), cur, cur))
+
+// SiTU: beta tanh(g / beta) sigmoid(g) times lb tanh(u / lb) (u itself when lb <= 0).
+fun metalSitu(g: f32, u: f32, beta: f32, lb: f32): f32 {
+    val act = beta * metalTanh(g / beta) * metalSigmoid(g)
+    val lin = if (lb > f32(0.0)) lb * metalTanh(u / lb) else u
+    act * lin
+}
+
+/** dst[i] = src[i] for i < n. */
+@kernel
+trusted fun metal_copy_f32(src: KernelF32Buffer, dst: KernelF32Buffer, n: int) {
+    val i = metalQuadStart()
+    if (i >= n) return
+    if (metalQuadFast(src, i, n)) {
+        val v = src.load4Aligned(i)
+        dst.store(i, v.get(0))
+        dst.store(i + 1, v.get(1))
+        dst.store(i + 2, v.get(2))
+        dst.store(i + 3, v.get(3))
+    } else {
+        var j = i
+        while (j < n && j < i + 4) {
+            dst.store(j, src.load(j))
+            j += 1
+        }
+    }
+}
+
+/** x[i] *= s for i < n. */
+@kernel
+trusted fun metal_scale_f32(x: KernelF32Buffer, s: f32, n: int) {
+    val i = metalQuadStart()
+    if (i >= n) return
+    if (metalQuadFast(x, i, n)) {
+        val v = x.load4Aligned(i)
+        x.store(i, v.get(0) * s)
+        x.store(i + 1, v.get(1) * s)
+        x.store(i + 2, v.get(2) * s)
+        x.store(i + 3, v.get(3) * s)
+    } else {
+        var j = i
+        while (j < n && j < i + 4) {
+            x.store(j, x.load(j) * s)
+            j += 1
+        }
+    }
+}
+
+private fun metalCap(x: f32, cap: f32): f32 = cap * metalTanh(x / cap)
+
+/** x[i] = cap * tanh(x[i] / cap) for i < n. */
+@kernel
+trusted fun metal_softcap(x: KernelF32Buffer, cap: f32, n: int) {
+    val i = metalQuadStart()
+    if (i >= n) return
+    if (metalQuadFast(x, i, n)) {
+        val v = x.load4Aligned(i)
+        x.store(i, metalCap(v.get(0), cap))
+        x.store(i + 1, metalCap(v.get(1), cap))
+        x.store(i + 2, metalCap(v.get(2), cap))
+        x.store(i + 3, metalCap(v.get(3), cap))
+    } else {
+        var j = i
+        while (j < n && j < i + 4) {
+            x.store(j, metalCap(x.load(j), cap))
+            j += 1
+        }
+    }
+}
+
+private fun metalGated(a: f32, g: f32): f32 = a / (f32(1.0) + kernelExp(-g))
+
+/** out[i] = a[i] * sigmoid(g[i]) for i < n; out may be a or g. */
+@kernel
+trusted fun metal_sigmoid_mul(a: KernelF32Buffer, g: KernelF32Buffer, out: KernelF32Buffer,
+    n: int) {
+    val i = metalQuadStart()
+    if (i >= n) return
+    if (metalPairFast(a, g, i, n)) {
+        val x = a.load4Aligned(i)
+        val y = g.load4Aligned(i)
+        out.store(i, metalGated(x.get(0), y.get(0)))
+        out.store(i + 1, metalGated(x.get(1), y.get(1)))
+        out.store(i + 2, metalGated(x.get(2), y.get(2)))
+        out.store(i + 3, metalGated(x.get(3), y.get(3)))
+    } else {
+        var j = i
+        while (j < n && j < i + 4) {
+            out.store(j, metalGated(a.load(j), g.load(j)))
+            j += 1
+        }
+    }
+}
+
+/** out[i] = cur[i] - tanh(forget[i]) cur[i] + tanh(gain[i]) message[i] for i < n. */
+@kernel
+trusted fun metal_control_mix(cur: KernelF32Buffer, message: KernelF32Buffer, gain: KernelF32Buffer,
+    forget: KernelF32Buffer, out: KernelF32Buffer, n: int) {
+    val i = metalQuadStart()
+    if (i >= n) return
+    if (metalPairFast(cur, message, i, n) && metalPairFast(gain, forget, i, n)) {
+        val c = cur.load4Aligned(i)
+        val m = message.load4Aligned(i)
+        val g = gain.load4Aligned(i)
+        val f = forget.load4Aligned(i)
+        out.store(i, metalControlMix(c.get(0), m.get(0), g.get(0), f.get(0)))
+        out.store(i + 1, metalControlMix(c.get(1), m.get(1), g.get(1), f.get(1)))
+        out.store(i + 2, metalControlMix(c.get(2), m.get(2), g.get(2), f.get(2)))
+        out.store(i + 3, metalControlMix(c.get(3), m.get(3), g.get(3), f.get(3)))
+    } else {
+        var j = i
+        while (j < n && j < i + 4) {
+            out.store(j, metalControlMix(cur.load(j), message.load(j), gain.load(j),
+                forget.load(j)))
+            j += 1
+        }
+    }
+}
+
+/**
+ * out[slot * nFf + j] = situ(gateUp[slot][j], gateUp[slot][nFf + j]) for the nUsed slots of nFf gate values then nFf
+ * up values each. Four outputs a thread; with nFf a multiple of 4 they share a slot and are one 16-byte load of each
+ * half when it is aligned.
+ */
+@kernel
+trusted fun metal_situ(gateUp: KernelF32Buffer, out: KernelF32Buffer, nUsed: int, nFf: int,
+    beta: f32, lb: f32) {
+    val i = metalQuadStart()
+    val total = nUsed * nFf
+    if (i >= total) return
+    val slot = i / nFf
+    val gateAt = i + slot * nFf
+    if (nFf % 4 == 0 && i + 4 <= total && gateAt + nFf + 4 <= gateUp.size() &&
+        gateUp.isAligned(gateAt, 16)) {
+        val g = gateUp.load4Aligned(gateAt)
+        val u = gateUp.load4Aligned(gateAt + nFf)
+        out.store(i, metalSitu(g.get(0), u.get(0), beta, lb))
+        out.store(i + 1, metalSitu(g.get(1), u.get(1), beta, lb))
+        out.store(i + 2, metalSitu(g.get(2), u.get(2), beta, lb))
+        out.store(i + 3, metalSitu(g.get(3), u.get(3), beta, lb))
+    } else {
+        var j = i
+        while (j < total && j < i + 4) {
+            val at = j + (j / nFf) * nFf
+            out.store(j, metalSitu(gateUp.load(at), gateUp.load(at + nFf), beta, lb))
             j += 1
         }
     }

@@ -1,0 +1,180 @@
+// The loop controller's kernels of the metal kernel set (registry.ab): controller_gain_forget_mix and depth_mix, with
+// the CUDA set's meaning (src/kernels/tail_fused.ab, src/kernels/depth_mix.ab), within f32 rounding of exp and tanh.
+import "abla/float"
+import "abla/kernel"
+import "abla/simd"
+import "elementwise.ab"
+import "quant.ab"
+import "reduce.ab"
+
+// The launch names of the kernels below (their entries are metal_<name>).
+val metalControllerGainForgetMixKernel = "controller_gain_forget_mix"
+val metalDepthMixKernel = "depth_mix"
+
+/**
+ * For each of the `tokens` tokens t (1 to 5): g = gain row d . gate[t] and f = forget row d . gate[t] (rank 64), then
+ * out[t * n + d] = cur[t * curStride + d] - tanh(f) cur + tanh(g) msg[t * msgStride + d]. One SIMD group a row d: lane l
+ * holds columns l and l + 32 of both rows, simd_sum meets the dots (every lane gets them), and lane t keeps token t's,
+ * so the tokens' mixes run in parallel lanes after the loop.
+ */
+@kernel
+fun metal_controller_gain_forget_mix(gain: KernelF32Buffer, forget: KernelF32Buffer,
+    gate: KernelF32Buffer,
+    cur: KernelF32Buffer, curStride: int, msg: KernelF32Buffer, msgStride: int,
+    out: KernelF32Buffer, n: int,
+    tokens: int) {
+    val d = metalRow()
+    if (d >= n) return
+    val lane = kernelSubgroupLane()
+    val at = d * 64 + lane
+    val g0 = gain.load(at)
+    val g1 = gain.load(at + 32)
+    val f0 = forget.load(at)
+    val f1 = forget.load(at + 32)
+    var mine = f32(0.0)
+    var mineForget = f32(0.0)
+    var t = 0
+    while (t < tokens) {
+        val a = gate.load(t * 64 + lane)
+        val b = gate.load(t * 64 + 32 + lane)
+        val g = kernelSubgroupSum(kernelFma(g1, b, g0 * a))
+        val f = kernelSubgroupSum(kernelFma(f1, b, f0 * a))
+        if (lane == t) {
+            mine = g
+            mineForget = f
+        }
+        t += 1
+    }
+    if (lane < tokens) {
+        val c = cur.load(lane * curStride + d)
+        out.store(lane * n + d, metalControlMix(c, msg.load(lane * msgStride + d), mine,
+            mineForget))
+    }
+}
+
+// Element `index` of state `s`: bank row `s` (n floats each) below nBank, else cur.
+private fun metalStateLoad(bank: KernelF32Buffer, cur: KernelF32Buffer, s: int, nBank: int, n: int,
+    index: int): f32 = if (s < nBank) bank.load(s * n + index) else cur.load(index)
+
+// Elements index to index + 3 of state `s`, one 16-byte load when `fast` (the caller has shown the states inside and
+// aligned).
+private trusted fun metalState4(bank: KernelF32Buffer, cur: KernelF32Buffer, s: int, nBank: int,
+    n: int,
+    index: int, fast: bool): f32x4 =
+    if (s < nBank) metalX4(bank, s * n + index, fast) else metalX4(cur, index, fast)
+
+/**
+ * out[q] = sum over the nBank + 1 states (the bank's rows, then cur) of softmax_s(score_s) * state_s / rms(state_s),
+ * score_s = (state_s / rms(state_s)) . queries[q] / sqrt(n), rms = sqrt(mean of squares + eps). One threadgroup of
+ * 256 threads a query: each SIMD group scores every 8th state (simd_sum of the squares and the dot), the first takes
+ * the softmax over up to 64 states (two a lane, simd_max and simd_sum), and every thread mixes its elements (4 at a
+ * time when n is a multiple of 4). out may be cur when nQuery is 1: each thread reads only the elements of cur it
+ * writes after the barriers.
+ */
+@kernel
+trusted fun metal_depth_mix(bank: KernelF32Buffer, nBank: int, cur: KernelF32Buffer,
+    queries: KernelF32Buffer,
+    nQuery: int, out: KernelF32Buffer, n: int, eps: f32) {
+    val q = kernelGroupId()
+    if (q >= nQuery || nBank >= 64) return
+    val scores = kernelSharedF32(64)
+    val inverse = kernelSharedF32(64)
+    val local = kernelLocalId()
+    val lane = kernelSubgroupLane()
+    val warp = local >> 5
+    val warps = kernelGroupSize() >> 5
+    val states = nBank + 1
+    val base = q * n
+    val packed = n % 4 == 0
+    val fast = packed && nBank * n <= bank.size() && n <= cur.size() && base + n <=
+        queries.size() &&
+        bank.isAligned(0, 16) && cur.isAligned(0, 16) && queries.isAligned(base, 16)
+    val scale = kernelSqrt(metalF32(n))
+    var s = warp
+    while (s < states) {
+        var sumSquares = f32(0.0)
+        var dot = f32(0.0)
+        if (packed) {
+            var j = lane * 4
+            while (j < n) {
+                val v = metalState4(bank, cur, s, nBank, n, j, fast)
+                val x = metalX4(queries, base + j, fast)
+                sumSquares = metalSquaresOf4(sumSquares, v)
+                dot = metalDot4x4(dot, v, x)
+                j += 128
+            }
+        } else {
+            var j = lane
+            while (j < n) {
+                val v = metalStateLoad(bank, cur, s, nBank, n, j)
+                sumSquares = kernelFma(v, v, sumSquares)
+                dot = kernelFma(v, queries.load(base + j), dot)
+                j += 32
+            }
+        }
+        sumSquares = kernelSubgroupSum(sumSquares)
+        dot = kernelSubgroupSum(dot)
+        if (lane == 0) {
+            val inv = kernelRsqrt(sumSquares / metalF32(n) + eps)
+            inverse.store(s, inv)
+            scores.store(s, dot * inv / scale)
+        }
+        s += warps
+    }
+    kernelBarrier()
+    if (warp == 0) {
+        val none = f32FromBits(u32(4286578688))
+        val second = lane + 32
+        val a = if (lane < states) scores.load(lane) else none
+        val b = if (second < states) scores.load(second) else none
+        val maximum = kernelSubgroupMax(if (b > a) b else a)
+        val pa = if (lane < states) kernelExp(a - maximum) else f32(0.0)
+        val pb = if (second < states) kernelExp(b - maximum) else f32(0.0)
+        val total = kernelSubgroupSum(pa + pb)
+        if (lane < states) scores.store(lane, pa / total * inverse.load(lane))
+        if (second < states) scores.store(second, pb / total * inverse.load(second))
+    }
+    kernelBarrier()
+    val threads = kernelGroupSize()
+    if (packed) {
+        var j = local * 4
+        while (j < n) {
+            var sum0 = f32(0.0)
+            var sum1 = f32(0.0)
+            var sum2 = f32(0.0)
+            var sum3 = f32(0.0)
+            var r = 0
+            while (r < nBank) {
+                val v = metalX4(bank, r * n + j, fast)
+                val weight = scores.load(r)
+                sum0 = kernelFma(weight, v.get(0), sum0)
+                sum1 = kernelFma(weight, v.get(1), sum1)
+                sum2 = kernelFma(weight, v.get(2), sum2)
+                sum3 = kernelFma(weight, v.get(3), sum3)
+                r += 1
+            }
+            val v = metalX4(cur, j, fast)
+            val weight = scores.load(nBank)
+            out.store(base + j, kernelFma(weight, v.get(0), sum0))
+            out.store(base + j + 1, kernelFma(weight, v.get(1), sum1))
+            out.store(base + j + 2, kernelFma(weight, v.get(2), sum2))
+            out.store(base + j + 3, kernelFma(weight, v.get(3), sum3))
+            j += threads * 4
+        }
+    } else {
+        var j = local
+        while (j < n) {
+            var sum = f32(0.0)
+            var r = 0
+            while (r < nBank) {
+                sum = kernelFma(scores.load(r), bank.load(r * n + j), sum)
+                r += 1
+            }
+            out.store(base + j, kernelFma(scores.load(nBank), cur.load(j), sum))
+            j += threads
+        }
+    }
+}
+
+// sum + v.x^2 + v.y^2 + v.z^2 + v.w^2, an fma each.
+private fun metalSquaresOf4(sum: f32, v: f32x4): f32 = metalDot4x4(sum, v, v)

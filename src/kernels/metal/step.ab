@@ -1,10 +1,19 @@
-// step_advance and step_record of the metal kernel set (registry.ab). The step buffer is u32 words: [0] the token,
-// [1] the position, [2] and [3] reserved, then the token log from word 4 (src/kernels/step.ab). One thread each.
+// The step-buffer kernels of the metal kernel set (registry.ab): step_advance and step_record (one thread each), and
+// scale_tau and tap_store_step (four elements a thread, as elementwise.ab), which read the position from the step
+// buffer. The step buffer is u32 words: [0] the token, [1] the position, [2] and [3] reserved, then the token log from
+// word 4 (src/kernels/step.ab).
 import "abla/kernel"
+import "abla/simd"
+import "elementwise.ab"
+import "math.ab"
+import "reduce.ab"
 
 // The launch names of the kernels below (their entries are metal_<name>).
 val metalStepAdvanceKernel = "step_advance"
 val metalStepRecordKernel = "step_record"
+val metalScaleTauKernel = "scale_tau"
+val metalTapStoreStepKernel = "tap_store_step"
+val metalTapStoreStepTapRingKernel = "tap_store_step_tap_ring"
 
 /** step[1] += 1: the next position. */
 @kernel
@@ -16,4 +25,77 @@ fun metal_step_advance(step: KernelU32Buffer) {
 @kernel
 fun metal_step_record(step: KernelU32Buffer) {
     if (kernelGlobalId() == 0) step.store(4 + step.load(1), step.load(0))
+}
+
+// 1 + alpha ln(max((pos + 1) / logFloor, 1)): ln(1) when the ratio is below 1 or NaN (fmaxf's choice), infinity for an
+// infinite ratio.
+private fun metalTau(pos: int, logFloor: f32, alpha: f32): f32 {
+    val ratio = (metalF32(pos) + f32(1.0)) / logFloor
+    val clamped = if (ratio > f32(1.0)) ratio else f32(1.0)
+    val ln = if (clamped < f32(3.4028235e38)) metalLn(clamped) else clamped
+    kernelFma(alpha, ln, f32(1.0))
+}
+
+/** x[i] *= tau(step[1]) for i < n, tau(pos) = 1 + alpha ln(max((pos + 1) / logFloor, 1)). */
+@kernel
+trusted fun metal_scale_tau(x: KernelF32Buffer, step: KernelU32Buffer, logFloor: f32, alpha: f32,
+    n: int) {
+    val i = metalQuadStart()
+    if (i >= n) return
+    val tau = metalTau(step.load(1), logFloor, alpha)
+    if (metalQuadFast(x, i, n)) {
+        val v = x.load4Aligned(i)
+        x.store(i, v.get(0) * tau)
+        x.store(i + 1, v.get(1) * tau)
+        x.store(i + 2, v.get(2) * tau)
+        x.store(i + 3, v.get(3) * tau)
+    } else {
+        var j = i
+        while (j < n && j < i + 4) {
+            x.store(j, x.load(j) * tau)
+            j += 1
+        }
+    }
+}
+
+// dst[at + j] = src[j] for this thread's four elements j < n, from i: one 16-byte load of src when they are inside and
+// aligned.
+private trusted fun metalCopyQuad(src: KernelF32Buffer, i: int, n: int, dst: KernelF32Buffer,
+    at: int) {
+    if (metalQuadFast(src, i, n)) {
+        val v = src.load4Aligned(i)
+        dst.store(at + i, v.get(0))
+        dst.store(at + i + 1, v.get(1))
+        dst.store(at + i + 2, v.get(2))
+        dst.store(at + i + 3, v.get(3))
+    } else {
+        var j = i
+        while (j < n && j < i + 4) {
+            dst.store(at + j, src.load(j))
+            j += 1
+        }
+    }
+}
+
+/** tap[step[1]][slot][i] = src[i] for i < n: a hidden state into the tap record of the position (tap [position][slots][n]). */
+@kernel
+fun metal_tap_store_step(src: KernelF32Buffer, tap: KernelF32Buffer, step: KernelU32Buffer, n: int,
+    slot: int,
+    slots: int) {
+    val i = metalQuadStart()
+    if (i >= n) return
+    metalCopyQuad(src, i, n, tap, (step.load(1) * slots + slot) * n)
+}
+
+/**
+ * tap_store_step into the drafter's ring of 2048 positions (INKLING_DRAFT_RING, src/kernels/kv_layout.ab): the record
+ * of position step[1] mod 2048.
+ */
+@kernel
+fun metal_tap_store_step_tap_ring(src: KernelF32Buffer, tap: KernelF32Buffer, step: KernelU32Buffer,
+    n: int,
+    slot: int, slots: int) {
+    val i = metalQuadStart()
+    if (i >= n) return
+    metalCopyQuad(src, i, n, tap, ((step.load(1) % 2048) * slots + slot) * n)
 }

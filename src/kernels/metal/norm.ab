@@ -1,13 +1,21 @@
-// rmsnorm of the metal kernel set (registry.ab): one threadgroup of 256 threads (eight SIMD groups) a row, the squares
-// summed with fma, simd_sum and the groups' partials met in threadgroup memory (one barrier), then the row scaled by
+// rmsnorm, rmsnorm_three and l2clip of the metal kernel set (registry.ab).
+//
+// rmsnorm and rmsnorm_three give each row one threadgroup of 256 threads (eight SIMD groups): the squares summed with
+// fma, simd_sum and the groups' partials met in threadgroup memory (one barrier), then the row scaled by
 // rsqrt(mean + eps) (times the weights unless they are absent). Rows of a multiple of 4 that start on a 16-byte
-// boundary are read 16 bytes a thread at a time; other rows a float at a time.
+// boundary are read 16 bytes a thread at a time; other rows a float at a time. Both run the same row code, so
+// rmsnorm_three's rows have rmsnorm's bits.
+//
+// l2clip gives each row one SIMD group (4 to a threadgroup): rows are attention heads (128) or relative positions (16).
 import "abla/kernel"
 import "abla/simd"
+import "quant.ab"
 import "reduce.ab"
 
-// The launch name of the kernel below (its entry is metal_<name>).
+// The launch names of the kernels below (their entries are metal_<name>).
 val metalRmsnormKernel = "rmsnorm"
+val metalRmsnormThreeKernel = "rmsnorm_three"
+val metalL2ClipKernel = "l2clip"
 
 // sum + v.x^2 + v.y^2 + v.z^2 + v.w^2, an fma each.
 private fun metalSquares4(sum: f32, v: f32x4): f32 {
@@ -20,29 +28,24 @@ private fun metalSquares4(sum: f32, v: f32x4): f32 {
 private fun metalWeight(w: KernelF32Buffer, i: int,
     weighted: bool): f32 = if (weighted) w.load(i) else f32(1.0)
 
-/**
- * y[row * n + i] = x[row * n + i] / sqrt(mean of the row's squares + eps) * w[i] (no w[i] when w is absent), the row
- * being this threadgroup's. y may be x: every thread writes only what it read.
- */
-@kernel
-trusted fun metal_rmsnorm(x: KernelF32Buffer, w: KernelF32Buffer, y: KernelF32Buffer, n: int,
-    eps: f32) {
-    val partials = kernelSharedF32(32)
-    val start = kernelGroupId() * n
+// y[yStart + i] = x[xStart + i] / sqrt(mean of the row's squares + eps) * w[i] for i < n, by the whole threadgroup
+// (`partials` its 32 shared floats, used once). y may be x: every thread writes only what it read.
+private trusted fun metalRmsnormRow(x: KernelF32Buffer, xStart: int, w: KernelF32Buffer,
+    y: KernelF32Buffer, yStart: int, n: int, eps: f32, partials: KernelF32Buffer) {
     val local = kernelLocalId()
     val threads = kernelGroupSize()
-    val fast = n % 4 == 0 && start + n <= x.size() && x.isAligned(start, 16)
+    val fast = n % 4 == 0 && xStart >= 0 && xStart + n <= x.size() && x.isAligned(xStart, 16)
     var sum = f32(0.0)
     if (fast) {
         var i = local * 4
         while (i < n) {
-            sum = metalSquares4(sum, x.load4Aligned(start + i))
+            sum = metalSquares4(sum, x.load4Aligned(xStart + i))
             i += threads * 4
         }
     } else {
         var i = local
         while (i < n) {
-            val value = x.load(start + i)
+            val value = x.load(xStart + i)
             sum = kernelFma(value, value, sum)
             i += threads
         }
@@ -52,18 +55,104 @@ trusted fun metal_rmsnorm(x: KernelF32Buffer, w: KernelF32Buffer, y: KernelF32Bu
     if (fast) {
         var i = local * 4
         while (i < n) {
-            val v = x.load4Aligned(start + i)
-            y.store(start + i, v.get(0) * factor * metalWeight(w, i, weighted))
-            y.store(start + i + 1, v.get(1) * factor * metalWeight(w, i + 1, weighted))
-            y.store(start + i + 2, v.get(2) * factor * metalWeight(w, i + 2, weighted))
-            y.store(start + i + 3, v.get(3) * factor * metalWeight(w, i + 3, weighted))
+            val v = x.load4Aligned(xStart + i)
+            y.store(yStart + i, v.get(0) * factor * metalWeight(w, i, weighted))
+            y.store(yStart + i + 1, v.get(1) * factor * metalWeight(w, i + 1, weighted))
+            y.store(yStart + i + 2, v.get(2) * factor * metalWeight(w, i + 2, weighted))
+            y.store(yStart + i + 3, v.get(3) * factor * metalWeight(w, i + 3, weighted))
             i += threads * 4
         }
     } else {
         var i = local
         while (i < n) {
-            y.store(start + i, x.load(start + i) * factor * metalWeight(w, i, weighted))
+            y.store(yStart + i, x.load(xStart + i) * factor * metalWeight(w, i, weighted))
             i += threads
+        }
+    }
+}
+
+/**
+ * y[row * n + i] = x[row * n + i] / sqrt(mean of the row's squares + eps) * w[i] (no w[i] when w is absent), the row
+ * being this threadgroup's. y may be x.
+ */
+@kernel
+fun metal_rmsnorm(x: KernelF32Buffer, w: KernelF32Buffer, y: KernelF32Buffer, n: int,
+    eps: f32) {
+    val partials = kernelSharedF32(32)
+    val start = kernelGroupId() * n
+    metalRmsnormRow(x, start, w, y, start, n, eps, partials)
+}
+
+/** out[j * n + i] = rmsnorm(x_j)[i] * w_j[i] for the three rows j, threadgroup j each (q, k and v's inputs). */
+@kernel
+fun metal_rmsnorm_three(x0: KernelF32Buffer, x1: KernelF32Buffer, x2: KernelF32Buffer,
+    w0: KernelF32Buffer, w1: KernelF32Buffer, w2: KernelF32Buffer, out: KernelF32Buffer, n: int,
+    eps: f32) {
+    val partials = kernelSharedF32(32)
+    val row = kernelGroupId()
+    if (row == 0) metalRmsnormRow(x0, 0, w0, out, 0, n, eps, partials)
+    else if (row == 1) metalRmsnormRow(x1, 0, w1, out, n, n, eps, partials)
+    else if (row == 2) metalRmsnormRow(x2, 0, w2, out, 2 * n, n, eps, partials)
+}
+
+// Element `index` of x, times scale's when the launch passed scales (`scaled`).
+private fun metalScaled(x: KernelF32Buffer, scale: KernelF32Buffer, index: int, scaled: bool): f32 =
+    if (scaled) x.load(index) * scale.load(index) else x.load(index)
+
+private fun metalScaled4(x: f32x4, scale: KernelF32Buffer, index: int, k: int, scaled: bool): f32 =
+    if (scaled) x.get(k) * scale.load(index + k) else x.get(k)
+
+/**
+ * y[row] = v * t / max(|v|, t) with v = x[row] (times scale[row] when the launch passed scales), for the rows x dim
+ * floats, one SIMD group a row. y may be x.
+ */
+@kernel
+trusted fun metal_l2clip(x: KernelF32Buffer, scale: KernelF32Buffer, y: KernelF32Buffer, rows: int,
+    dim: int,
+    t: f32) {
+    val row = metalRow()
+    if (row >= rows) return
+    val lane = kernelSubgroupLane()
+    val start = row * dim
+    val scaled = scale.size() > 0
+    val fast = dim % 4 == 0 && metalInputFastAt(x, start, dim)
+    var sum = f32(0.0)
+    if (fast) {
+        var d = lane * 4
+        while (d < dim) {
+            val v = x.load4Aligned(start + d)
+            val a = metalScaled4(v, scale, start + d, 0, scaled)
+            val b = metalScaled4(v, scale, start + d, 1, scaled)
+            val c = metalScaled4(v, scale, start + d, 2, scaled)
+            val e = metalScaled4(v, scale, start + d, 3, scaled)
+            sum = kernelFma(e, e, kernelFma(c, c, kernelFma(b, b, kernelFma(a, a, sum))))
+            d += 128
+        }
+    } else {
+        var d = lane
+        while (d < dim) {
+            val v = metalScaled(x, scale, start + d, scaled)
+            sum = kernelFma(v, v, sum)
+            d += 32
+        }
+    }
+    val norm = kernelSqrt(kernelSubgroupSum(sum))
+    val factor = t / (if (norm > t) norm else t)
+    if (fast) {
+        var d = lane * 4
+        while (d < dim) {
+            val v = x.load4Aligned(start + d)
+            y.store(start + d, metalScaled4(v, scale, start + d, 0, scaled) * factor)
+            y.store(start + d + 1, metalScaled4(v, scale, start + d, 1, scaled) * factor)
+            y.store(start + d + 2, metalScaled4(v, scale, start + d, 2, scaled) * factor)
+            y.store(start + d + 3, metalScaled4(v, scale, start + d, 3, scaled) * factor)
+            d += 128
+        }
+    } else {
+        var d = lane
+        while (d < dim) {
+            y.store(start + d, metalScaled(x, scale, start + d, scaled) * factor)
+            d += 32
         }
     }
 }

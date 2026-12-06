@@ -1,0 +1,173 @@
+// The Inkling layer tail's kernels of the metal kernel set (registry.ab): moe_combine, conv_step, conv_step_residual
+// and moe_combine_conv_residual, with the CUDA set's order of fmas (src/kernels/inkling_small.ab, tail_fused.ab,
+// abla_tail.ab), so the fused kernels move the history on with the same bits as the separate ones. One thread a
+// channel (a convolution reads its history rows a channel apart, so a SIMD group's loads are contiguous); moe_combine
+// four rows a thread, one 16-byte load of each expert's four outputs when they are aligned.
+import "abla/kernel"
+import "abla/simd"
+import "elementwise.ab"
+import "quant.ab"
+
+// The launch names of the kernels below (their entries are metal_<name>).
+val metalMoeCombineKernel = "moe_combine"
+val metalConvStepKernel = "conv_step"
+val metalConvStepResidualKernel = "conv_step_residual"
+val metalMoeCombineConvResidualKernel = "moe_combine_conv_residual"
+
+// sum over the nUsed experts i of weights[i] * expertOut[i * rows + r], an fma each in expert order.
+private fun metalCombine(expertOut: KernelF32Buffer, weights: KernelF32Buffer, r: int, rows: int,
+    nUsed: int): f32 {
+    var sum = f32(0.0)
+    var i = 0
+    while (i < nUsed) {
+        sum = kernelFma(weights.load(i), expertOut.load(i * rows + r), sum)
+        i += 1
+    }
+    sum
+}
+
+/** out[r] = sum over the nUsed experts i of weights[i] * expertOut[i * rows + r], for r < rows. */
+@kernel
+trusted fun metal_moe_combine(expertOut: KernelF32Buffer, weights: KernelF32Buffer,
+    out: KernelF32Buffer, rows: int,
+    nUsed: int) {
+    val r = metalQuadStart()
+    if (r >= rows) return
+    if (rows % 4 == 0 && nUsed * rows <= expertOut.size() && expertOut.isAligned(0, 16)) {
+        var s0 = f32(0.0)
+        var s1 = f32(0.0)
+        var s2 = f32(0.0)
+        var s3 = f32(0.0)
+        var i = 0
+        while (i < nUsed) {
+            val v = expertOut.load4Aligned(i * rows + r)
+            val weight = weights.load(i)
+            s0 = kernelFma(weight, v.get(0), s0)
+            s1 = kernelFma(weight, v.get(1), s1)
+            s2 = kernelFma(weight, v.get(2), s2)
+            s3 = kernelFma(weight, v.get(3), s3)
+            i += 1
+        }
+        out.store(r, s0)
+        out.store(r + 1, s1)
+        out.store(r + 2, s2)
+        out.store(r + 3, s3)
+    } else {
+        var j = r
+        while (j < rows && j < r + 4) {
+            out.store(j, metalCombine(expertOut, weights, j, rows, nUsed))
+            j += 1
+        }
+    }
+}
+
+// Inkling's 4-tap convolution of channel c (metalConv): the three history rows and the taps in registers, the taps
+// one 16-byte load.
+private trusted fun metalConv4(current: f32, history: KernelF32Buffer, w: KernelF32Buffer,
+    dyn: KernelF32Buffer,
+    dynamic: bool, c: int, channels: int, head: int): f32 {
+    val h0 = history.load(c)
+    val h1 = history.load(channels + c)
+    val h2 = history.load(2 * channels + c)
+    val k = w.load4Aligned(c * 4)
+    var sum = kernelFma(k.get(0), h0, current)
+    sum = kernelFma(k.get(1), h1, sum)
+    sum = kernelFma(k.get(2), h2, sum)
+    sum = kernelFma(k.get(3), current, sum)
+    if (dynamic) {
+        val d = metalX4(dyn, head * 4, metalInputFastAt(dyn, head * 4, 4))
+        sum = kernelFma(d.get(0), current, sum)
+        sum = kernelFma(d.get(1), h2, sum)
+        sum = kernelFma(d.get(2), h1, sum)
+        sum = kernelFma(d.get(3), h0, sum)
+    }
+    history.store(c, h1)
+    history.store(channels + c, h2)
+    history.store(2 * channels + c, current)
+    sum
+}
+
+// Element k of channel c's window: history row k (of `channels` floats) below nConv - 1, else current.
+private fun metalWindow(history: KernelF32Buffer, current: f32, k: int, c: int, channels: int,
+    nConv: int): f32 =
+    if (k + 1 < nConv) history.load(k * channels + c) else current
+
+// metalConv for any nConv (2 to 64), reading the history as it goes.
+private fun metalConvAny(current: f32, history: KernelF32Buffer, w: KernelF32Buffer,
+    dyn: KernelF32Buffer,
+    dynamic: bool, c: int, channels: int, nConv: int, head: int): f32 {
+    var sum = current
+    var k = 0
+    while (k < nConv) {
+        sum = kernelFma(w.load(c * nConv + k), metalWindow(history, current, k, c, channels, nConv),
+            sum)
+        k += 1
+    }
+    if (dynamic) {
+        var lag = 0
+        while (lag < nConv) {
+            val value = metalWindow(history, current, nConv - 1 - lag, c, channels, nConv)
+            sum = kernelFma(dyn.load(head * nConv + lag), value, sum)
+            lag += 1
+        }
+    }
+    k = 0
+    while (k + 1 < nConv) {
+        history.store(k * channels + c, metalWindow(history, current, k + 1, c, channels, nConv))
+        k += 1
+    }
+    sum
+}
+
+// The short causal depthwise convolution of channel c over its window, the history's nConv - 1 rows (oldest first)
+// then current: current + sum_k w[c * nConv + k] window[k], plus (when `dynamic`) sum_lag dyn[head * nConv + lag]
+// window[nConv - 1 - lag]; the history then moves on by one and takes current.
+private fun metalConv(current: f32, history: KernelF32Buffer, w: KernelF32Buffer,
+    dyn: KernelF32Buffer, dynamic: bool,
+    c: int, channels: int, nConv: int, head: int): f32 =
+    if (nConv == 4 && 3 * channels <= history.size() && metalInputFastAt(w, c * 4, 4))
+        metalConv4(current, history, w, dyn, dynamic, c, channels, head)
+    else metalConvAny(current, history, w, dyn, dynamic, c, channels, nConv, head)
+
+/**
+ * out[c] = conv(x)[c] * outScale for c < channels, with the dynamic taps of channel c's head (channels / heads
+ * channels a head) when dyn is present; the history moves on by one. x may be out.
+ */
+@kernel
+fun metal_conv_step(x: KernelF32Buffer, history: KernelF32Buffer, w: KernelF32Buffer,
+    dyn: KernelF32Buffer,
+    out: KernelF32Buffer, channels: int, nConv: int, heads: int, outScale: f32) {
+    val c = kernelGlobalId()
+    if (c >= channels || nConv > 64) return
+    val head = c / (channels / heads)
+    val sum = metalConv(x.load(c), history, w, dyn, dyn.size() > 0, c, channels, nConv, head)
+    out.store(c, sum * outScale)
+}
+
+/** out[c] = conv(x)[c] * outScale + residual[c] for c < channels (no dynamic taps); the history moves on by one. */
+@kernel
+fun metal_conv_step_residual(x: KernelF32Buffer, history: KernelF32Buffer, w: KernelF32Buffer,
+    out: KernelF32Buffer,
+    residual: KernelF32Buffer, channels: int, nConv: int, outScale: f32) {
+    val c = kernelGlobalId()
+    if (c >= channels || nConv > 64) return
+    val sum = metalConv(x.load(c), history, w, history, false, c, channels, nConv, 0)
+    out.store(c, kernelFma(sum, outScale, residual.load(c)))
+}
+
+/**
+ * out[c] = conv(current)[c] * outScale + residual[c] for c < rows, current being moe_combine's weighted sum of the
+ * nUsed experts' outputs at c; the history moves on by one.
+ */
+@kernel
+fun metal_moe_combine_conv_residual(expertOut: KernelF32Buffer, weights: KernelF32Buffer,
+    history: KernelF32Buffer,
+    w: KernelF32Buffer, out: KernelF32Buffer, residual: KernelF32Buffer, rows: int, nUsed: int,
+    nConv: int,
+    outScale: f32) {
+    val c = kernelGlobalId()
+    if (c >= rows || nConv > 64) return
+    val current = metalCombine(expertOut, weights, c, rows, nUsed)
+    val sum = metalConv(current, history, w, history, false, c, rows, nConv, 0)
+    out.store(c, kernelFma(sum, outScale, residual.load(c)))
+}

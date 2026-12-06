@@ -113,10 +113,16 @@ fun registry(): string {
         if (mismatched.spec != null || mismatched.error != "invalid launch shape or arguments for kernel $name of the metal kernel set")
             return "$name with n != problem[0] gives \"${mismatched.error}\""
     }
-    val missing = metalLaunchCheck("rmsnorm_three",
+    val three = metalLaunchCheck("rmsnorm_three",
         KernelArgs([P, P, P, P, P, P, P, U, F], [4096, 4096, 4096, 8192, 8192, 8192, 12288, 16, ONE_AND_A_HALF],
             [64, 64, 64, 64, 64, 64, 192, 0, 0]), [3])
-    if (missing.spec != null || missing.error != "the metal kernel set has no kernel rmsnorm_three")
+    val threeGeometry = three.geometry ?? return "rmsnorm_three gives \"${three.error}\""
+    if (threeGeometry.gridX != 3 || threeGeometry.threads != 256)
+        return "rmsnorm_three runs ${threeGeometry.gridX} groups of ${threeGeometry.threads}"
+    val missing = metalLaunchCheck("kv_store_step",
+        KernelArgs([P, P, P, P, P, U, U, U], [4096, 4096, 8192, 8192, 12288, 2, 8, 5], [64, 64, 320, 320, 16, 0, 0, 0]),
+        [16])
+    if (missing.spec != null || missing.error != "the metal kernel set has no kernel kv_store_step")
         return "a launch name the set lacks gives \"${missing.error}\""
     ""
 }

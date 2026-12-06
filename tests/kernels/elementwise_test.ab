@@ -247,6 +247,133 @@ fun runOddPairs(var backend: Backend, var skipped: array<string>): bool {
     ok
 }
 
+// The other elementwise kernels on a count that is no multiple of 4 and on inputs one float off a 16-byte boundary;
+// softcap with cap 1 (tanh past both of its forms); situ on slots of an odd width.
+fun runOddUnary(var backend: Backend, var skipped: array<string>): bool {
+    val n = 1003
+    val a = testSignal(n + 1, 25)
+    val b = testSignal(n + 1, 26)
+    val c = testSignal(n + 1, 27)
+    val d = testSignal(n + 1, 28)
+    val da = uploadFloats(backend, a) ?? return false
+    val db = uploadFloats(backend, b) ?? return false
+    val dc = uploadFloats(backend, c) ?? return false
+    val dd = uploadFloats(backend, d) ?? return false
+    val dout = uploadFloats(backend, testSignal(n + 1, 29)) ?? return false
+    var ok = true
+    for (shift in [0, 1]) {
+        val count = n - shift
+        val at = shift * 4
+        if (has("copy_f32", skipped)) {
+            if (!backend.launch("copy_f32", kernelArgs().pointer(da, at).pointer(dout).u32(count), [count])) return false
+            val expected: array<f64> = []
+            for (i in 0 until count) expected.append(f32ToF64(a[i + shift]))
+            ok = ok && close("copy_f32 n=$count shift=$shift", downloadFloats(backend, dout, count) ?? [], expected)
+        }
+        if (has("sigmoid_mul", skipped)) {
+            if (!backend.launch("sigmoid_mul", kernelArgs().pointer(da, at).pointer(db, at).pointer(dout).u32(count), [count])) return false
+            val expected: array<f64> = []
+            for (i in 0 until count) expected.append(f32ToF64(a[i + shift]) * sigmoid(f32ToF64(b[i + shift])))
+            ok = ok && close("sigmoid_mul n=$count shift=$shift", downloadFloats(backend, dout, count) ?? [], expected)
+        }
+        if (has("scale_f32", skipped)) {
+            val ds = uploadFloats(backend, a) ?? return false
+            if (!backend.launch("scale_f32", kernelArgs().pointer(ds, at).f32(-1.5).u32(count), [count])) return false
+            // The floats outside the shifted range keep their values.
+            val expected: array<f64> = []
+            for (i in 0 until n + 1) {
+                val inside = i >= shift && i < shift + count
+                expected.append(if (inside) f32ToF64(a[i]) * -1.5 else f32ToF64(a[i]))
+            }
+            ok = ok && close("scale_f32 n=$count shift=$shift", downloadFloats(backend, ds, n + 1) ?? [], expected)
+        }
+        if (has("softcap", skipped)) {
+            val ds = uploadFloats(backend, a) ?? return false
+            if (!backend.launch("softcap", kernelArgs().pointer(ds, at).f32(1.0).u32(count), [count])) return false
+            val expected: array<f64> = []
+            for (i in 0 until n + 1) {
+                val inside = i >= shift && i < shift + count
+                expected.append(if (inside) tanh64(f32ToF64(a[i])) else f32ToF64(a[i]))
+            }
+            ok = ok && close("softcap cap=1 n=$count shift=$shift", downloadFloats(backend, ds, n + 1) ?? [], expected)
+        }
+        if (has("control_mix", skipped)) {
+            if (!backend.launch("control_mix", kernelArgs().pointer(da, at).pointer(db, at).pointer(dc, at).pointer(dd, at)
+                .pointer(dout).u32(count), [count])) return false
+            val expected: array<f64> = []
+            for (i in 0 until count) {
+                val x = f32ToF64(a[i + shift])
+                expected.append(x - tanh64(f32ToF64(d[i + shift])) * x + tanh64(f32ToF64(c[i + shift])) * f32ToF64(b[i + shift]))
+            }
+            ok = ok && close("control_mix n=$count shift=$shift", downloadFloats(backend, dout, count) ?? [], expected)
+        }
+    }
+    if (has("situ", skipped)) {
+        val nUsed = 5
+        val nFf = 13
+        val gu = testSignal(nUsed * 2 * nFf, 30)
+        val dgu = uploadFloats(backend, gu) ?? return false
+        val dsitu = uploadFloats(backend, testSignal(nUsed * nFf, 31)) ?? return false
+        if (!backend.launch("situ", kernelArgs().pointer(dgu).pointer(dsitu).u32(nUsed).u32(nFf).f32(4.0).f32(25.0), [nUsed * nFf])) return false
+        val expected: array<f64> = []
+        for (slot in 0 until nUsed) {
+            for (j in 0 until nFf) {
+                val g = f32ToF64(gu[slot * 2 * nFf + j])
+                val u = f32ToF64(gu[slot * 2 * nFf + nFf + j])
+                expected.append(4.0 * tanh64(g / 4.0) * sigmoid(g) * 25.0 * tanh64(u / 25.0))
+            }
+        }
+        ok = ok && close("situ nFf=$nFf", downloadFloats(backend, dsitu, nUsed * nFf) ?? [], expected)
+    }
+    ok
+}
+
+// l2clip on attention-head rows (128) more than a threadgroup's 4 rows, with scales; on odd rows in place; on rows
+// shorter than a SIMD group that the threshold leaves alone.
+fun runL2ClipEdges(var backend: Backend, var skipped: array<string>): bool {
+    if (!has("l2clip", skipped)) return true
+    val rowCounts = [6, 5, 9]
+    val dims = [128, 17, 4]
+    val thresholds = [2.0, 3.0, 100.0]
+    for (index in 0 until 3) {
+        val rows = rowCounts[index]
+        val dim = dims[index]
+        val t = thresholds[index]
+        val useScale = index != 1
+        val inPlace = index == 1
+        val x = testSignal(rows * dim, 32 + index)
+        val scale = testSignal(rows * dim, 35 + index)
+        val dx = uploadFloats(backend, x) ?? return false
+        val dscale = uploadFloats(backend, scale) ?? return false
+        val dy = uploadFloats(backend, testSignal(rows * dim, 38)) ?? return false
+        var args = kernelArgs().pointer(dx)
+        if (useScale) args.pointer(dscale)
+        else args.u64(0)
+        if (inPlace) args.pointer(dx)
+        else args.pointer(dy)
+        args.u32(rows)
+        args.u32(dim)
+        args.f32(f64ToF32(t))
+        if (!backend.launch("l2clip", args, [rows])) return false
+        val expected: array<f64> = []
+        for (row in 0 until rows) {
+            val values: array<f64> = []
+            var sum = 0.0
+            for (d in 0 until dim) {
+                val at = row * dim + d
+                val value = if (useScale) f32ToF64(x[at]) * f32ToF64(scale[at]) else f32ToF64(x[at])
+                values.append(value)
+                sum = sum + value * value
+            }
+            val norm = sqrt(sum)
+            val factor = t / (if (norm > t) norm else t)
+            for (d in 0 until dim) expected.append(values[d] * factor)
+        }
+        val got = (if (inPlace) downloadFloats(backend, dx, rows * dim) else downloadFloats(backend, dy, rows * dim)) ?? return false
+        if (!close("l2clip rows=$rows dim=$dim", got, expected)) return false
+    }
+    true
+}
 // kv_store at Llama 3.2 1B's KV shape (8 heads of 64) deep into a 2048 context.
 fun runKvStoreLlama(var backend: Backend, var skipped: array<string>): bool {
     if (!has("kv_store", skipped)) return true
@@ -333,8 +460,9 @@ fun main: int {
         return 1
     }
     var skipped: array<string> = []
-    if (!run(backend, skipped) || !runOddPairs(backend, skipped) || !runKvStoreLlama(backend, skipped) ||
-        !runArgmaxEdges(backend, skipped)) return failed()
+    if (!run(backend, skipped) || !runOddPairs(backend, skipped) || !runOddUnary(backend, skipped) ||
+        !runL2ClipEdges(backend, skipped) || !runKvStoreLlama(backend, skipped) || !runArgmaxEdges(backend, skipped))
+        return failed()
     if (skipped.size > 0) println("elementwise: not in the ${testPlatform().kernelSet()} kernel set, not checked: ${skipped.join(", ")}")
     println("elementwise kernel test passed")
     0

@@ -1,6 +1,9 @@
 // The rank-64 gain/forget dots use the standalone FP32 warp reduction. Check
-// equivalence to the three individual launches and the mathematical result.
+// equivalence to the three individual launches (bit for bit in the CUDA set's
+// order only) and the mathematical result, for one token and for five.
 import "abla/float"
+import "abla/float/text"
+import "abla/io"
 import "abla/math"
 import "../../src/backend/backend.ab"
 import "../device_platform.ab"
@@ -12,9 +15,8 @@ private fun referenceTanh(x: f64): f64 {
     (e - 1.0) / (e + 1.0)
 }
 
-fun main: int {
+fun check(var backend: Backend, rows: int): bool {
     val n = 21
-    val rows = 5
     val curStride = n + 2
     val msgStride = n + 3
     val gain = testSignal(n * 64, 7)
@@ -23,28 +25,30 @@ fun main: int {
     for (i in 0 until gate.size) gate[i] = gate[i] / 16.0
     val cur = testSignal(rows * curStride, 19)
     val msg = testSignal(rows * msgStride, 23)
-    var backend = testPlatform().createBackend(0) ?? return 1
-    val wg = uploadFloats(backend, gain) ?? return 1
-    val wf = uploadFloats(backend, forget) ?? return 1
-    val dx = uploadFloats(backend, gate) ?? return 1
-    val dc = uploadFloats(backend, cur) ?? return 1
-    val dm = uploadFloats(backend, msg) ?? return 1
-    val g = backend.allocate(n * 4) ?? return 1
-    val f = backend.allocate(n * 4) ?? return 1
-    val ref = backend.allocate(rows * n * 4) ?? return 1
-    val out = backend.allocate(rows * n * 4) ?? return 1
+    val wg = uploadFloats(backend, gain) ?? return false
+    val wf = uploadFloats(backend, forget) ?? return false
+    val dx = uploadFloats(backend, gate) ?? return false
+    val dc = uploadFloats(backend, cur) ?? return false
+    val dm = uploadFloats(backend, msg) ?? return false
+    val g = backend.allocate(n * 4) ?? return false
+    val f = backend.allocate(n * 4) ?? return false
+    val ref = backend.allocate(rows * n * 4) ?? return false
+    val out = backend.allocate(rows * n * 4) ?? return false
     val args = kernelArgs().pointer(wg).pointer(wf).pointer(dx).pointer(dc).u32(curStride).pointer(dm).u32(msgStride).pointer(out).u32(n).u32(rows)
-    if (!backend.launch("controller_gain_forget_mix", args, [n])) return 1
+    if (!backend.launch("controller_gain_forget_mix", args, [n])) return false
     for (t in 0 until rows) {
         if (!opMatvec(backend, "f32", wg, 0, dx, t * 64 * 4, g, 0, n, 64) ||
             !opMatvec(backend, "f32", wf, 0, dx, t * 64 * 4, f, 0, n, 64) ||
-            !opControlMix(backend, dc, t * curStride * 4, dm, t * msgStride * 4, g, 0, f, 0, ref, t * n * 4, n)) return 1
+            !opControlMix(backend, dc, t * curStride * 4, dm, t * msgStride * 4, g, 0, f, 0, ref, t * n * 4, n)) return false
     }
-    val separate = downloadFloats(backend, ref, rows * n) ?? return 1
-    val fused = downloadFloats(backend, out, rows * n) ?? return 1
+    val separate = downloadFloats(backend, ref, rows * n) ?? return false
+    val fused = downloadFloats(backend, out, rows * n) ?? return false
     for (t in 0 until rows) for (r in 0 until n) {
         val i = t * n + r
-        if (f32ToBits(separate[i]) != f32ToBits(fused[i])) return 1
+        if (testCudaOrder() && f32ToBits(separate[i]) != f32ToBits(fused[i])) {
+            println("controller_gain_forget_mix (${rows} tokens): element $i differs from the separate launches")
+            return false
+        }
         var a = 0.0
         var b = 0.0
         for (c in 0 until 64) {
@@ -53,7 +57,22 @@ fun main: int {
         }
         val x = f32ToF64(cur[t * curStride + r])
         val expected = x - referenceTanh(b) * x + referenceTanh(a) * f32ToF64(msg[t * msgStride + r])
-        if (!(fabs(f32ToF64(fused[i]) - expected) <= 0.000001 + 0.000002 * fabs(expected))) return 1
+        for (value in [fused[i], separate[i]]) {
+            if (!(fabs(f32ToF64(value) - expected) <= 0.000001 + 0.000002 * fabs(expected))) {
+                println("controller_gain_forget_mix (${rows} tokens): element $i is $value, expected $expected")
+                return false
+            }
+        }
     }
+    true
+}
+
+fun main: int {
+    var backend = testPlatform().createBackend(0) ?? return 1
+    if (!check(backend, 5) || !check(backend, 1)) {
+        println("controller mix test FAILED (${testPlatform().lastError()})")
+        return 1
+    }
+    println("controller mix test passed")
     0
 }
