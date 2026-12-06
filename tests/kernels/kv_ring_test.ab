@@ -7,8 +7,16 @@ import "../device_platform.ab"
 import "../../src/kernels/kv_layout.ab"
 import "support.ab"
 
+// kv_store_batch<suffix>, or with a kernel set that lacks it the same rows by kv_store<suffix>, one a launch.
 private fun store(var backend: Backend, suffix: string, src: DeviceBuffer, key: DeviceBuffer, value: DeviceBuffer,
     pos: int, count: int, ctx: int): bool {
+    if (!testSetHas("kv_store_batch" + suffix)) {
+        for (row in 0 until count) {
+            if (!backend.launch("kv_store" + suffix, kernelArgs().pointer(src, row * 256).pointer(src, row * 256)
+                .pointer(key).pointer(value).u32(pos + row).u32(2).u32(32).u32(ctx), [64])) return false
+        }
+        return true
+    }
     val args = kernelArgs().pointer(src).pointer(src).pointer(key).pointer(value)
         .u32(pos).u32(2).u32(32).u32(ctx).u32(count)
     backend.launch("kv_store_batch" + suffix, args, [64, count])

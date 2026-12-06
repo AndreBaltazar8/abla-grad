@@ -7,6 +7,20 @@ import "../device_platform.ab"
 import "../../src/kernels/kv_layout.ab"
 import "support.ab"
 
+// kv_store_batch<suffix> of `count` rows of two heads of 128 from position pos, or with a kernel set that lacks it the
+// same rows by kv_store<suffix>, one a launch.
+private fun store(var backend: Backend, suffix: string, input: DeviceBuffer, keys: DeviceBuffer, values: DeviceBuffer,
+    pos: int, ctx: int, count: int): bool {
+    if (testSetHas("kv_store_batch" + suffix)) return backend.launch("kv_store_batch" + suffix, kernelArgs()
+        .pointer(input).pointer(input).pointer(keys).pointer(values).u32(pos).u32(2).u32(128).u32(ctx).u32(count),
+        [256, count])
+    for (row in 0 until count) {
+        if (!backend.launch("kv_store" + suffix, kernelArgs().pointer(input, row * 1024).pointer(input, row * 1024)
+            .pointer(keys).pointer(values).u32(pos + row).u32(2).u32(128).u32(ctx), [256])) return false
+    }
+    true
+}
+
 private fun check(var backend: Backend): bool {
     val ctx = INKLING_KV_RING + 1
     val src: array<f32> = []
@@ -26,8 +40,7 @@ private fun check(var backend: Backend): bool {
         val keys = backend.allocate(if (suffix == "_q8") slots * 256 / 32 * 36 else bytes) ?? return false
         val values = backend.allocate(keys.bytes) ?? return false
         val out = backend.allocate(256 * 4) ?? return false
-        if (!backend.launch("kv_store_batch" + suffix, kernelArgs().pointer(input).pointer(input).pointer(keys).pointer(values)
-            .u32(ctx - 2).u32(2).u32(128).u32(ctx).u32(2), [256, 2])) return false
+        if (!store(backend, suffix, input, keys, values, ctx - 2, ctx, 2)) return false
         if (!backend.launch("attention_decode_rel_step" + suffix, kernelArgs().pointer(query).pointer(keys).pointer(values)
             .pointer(table).pointer(out).pointer(step).u32(2).u32(2).u32(128).u32(2).u32(2).u32(ctx).f32(0.00390625), [2])) return false
         val got = downloadWords(backend, out, 256) ?? return false

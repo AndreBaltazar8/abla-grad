@@ -9,6 +9,7 @@ import "attention.ab"
 import "controller.ab"
 import "elementwise.ab"
 import "fused.ab"
+import "kv_cache.ab"
 import "matvec.ab"
 import "matvec_k.ab"
 import "matvec_nvfp4.ab"
@@ -139,18 +140,33 @@ fun metalRopeShape(args: KernelArgs, problem: array<int>): bool {
         problem[0] / pairs == args.words[2] && metalPositiveFinite(args.words[6]) && args.words[7] <= 1
 }
 
-// kv_store (k, v, kCache, vCache, pos, nKvHead, dim, maxCtx): a problem of nKvHead x dim elements.
+// kv_store (k, v, kCache, vCache, pos, nKvHead, dim, maxCtx) and kv_store_step (k, v, kCache, vCache, step, nKvHead,
+// dim, maxCtx): a problem of nKvHead x dim elements.
 fun metalKvStoreShape(args: KernelArgs, problem: array<int>): bool = args.words[5] * args.words[6] == problem[0]
 
-// attention_decode (q, k, v, out, nHead, nKvHead, dim, first, last, maxCtx, scale): a problem of nHead heads, kv heads
-// dividing them, 1 <= dim <= 256, first <= last < maxCtx.
-fun metalAttentionShape(args: KernelArgs, problem: array<int>): bool {
-    val head = args.words[4]
-    val kvHead = args.words[5]
-    val dim = args.words[6]
-    head == problem[0] && kvHead > 0 && head % kvHead == 0 && dim > 0 && dim <= 256 &&
-        args.words[7] <= args.words[8] && args.words[8] < args.words[9]
-}
+// kv_store_q8, kv_store_step_q8: heads of whole q8 blocks besides, so a block's 32 elements are one SIMD group's.
+fun metalQ8KvStoreShape(args: KernelArgs, problem: array<int>): bool =
+    metalKvStoreShape(args, problem) && args.words[6] % 32 == 0
+
+// A problem of nHead heads, kv heads dividing them, 1 <= dim <= 256.
+fun metalAttentionHeads(nHead: int, nKvHead: int, dim: int, problem: array<int>): bool =
+    nHead == problem[0] && nKvHead > 0 && nHead % nKvHead == 0 && dim > 0 && dim <= 256
+
+// attention_decode (q, k, v, out, nHead, nKvHead, dim, first, last, maxCtx, scale): the heads, first <= last < maxCtx.
+fun metalAttentionShape(args: KernelArgs, problem: array<int>): bool =
+    metalAttentionHeads(args.words[4], args.words[5], args.words[6], problem) && args.words[7] <= args.words[8] &&
+        args.words[8] < args.words[9]
+
+// attention_decode_rel (q, k, v, table, out, nHead, nKvHead, dim, first, last, pos, extent, maxCtx, scale): the heads,
+// first <= last < maxCtx and last <= pos.
+fun metalRelativeAttentionShape(args: KernelArgs, problem: array<int>): bool =
+    metalAttentionHeads(args.words[5], args.words[6], args.words[7], problem) && args.words[8] <= args.words[9] &&
+        args.words[9] < args.words[12] && args.words[9] <= args.words[10]
+
+// attention_decode_rel_step (q, k, v, table, out, step, nHead, nKvHead, dim, window, extent, maxCtx, scale): the heads
+// and a context of at least one position.
+fun metalRelativeAttentionStepShape(args: KernelArgs, problem: array<int>): bool =
+    metalAttentionHeads(args.words[6], args.words[7], args.words[8], problem) && args.words[11] > 0
 
 // argmax (x, n, out): one launch over at least one element.
 fun metalArgmaxShape(args: KernelArgs, problem: array<int>): bool = problem[0] == 1 && args.words[1] > 0
@@ -246,8 +262,16 @@ private val metalArgsRope = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_
     KERNEL_ARG_U32, KERNEL_ARG_F32, KERNEL_ARG_U32]
 private val metalArgsKvStore = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
+private val metalArgsKvStoreStep = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
 private val metalArgsAttention = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32]
+private val metalArgsRelativeAttention = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32]
+private val metalArgsRelativeAttentionStep = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32]
 private val metalArgsArgmax = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER]
 private val metalArgsRequant = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32]
 private val metalArgsCopy = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
@@ -285,6 +309,11 @@ private val metalArgsControllerNormDown = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTE
 // Packed weights and tables are bytes (KernelU8Buffer); the other pointers are f32.
 private val metalBytesFirst = [1]
 private val metalBytesFirstTwo = [1, 1]
+// The KV caches (arguments 2 and 3 of a store, 1 and 2 of an attention): f16 caches are u16 elements, q8 caches and
+// every cache an attention reads are bytes.
+private val metalKvHalves = [0, 0, 2, 2]
+private val metalKvBytes = [0, 0, 1, 1]
+private val metalAttentionBytes = [0, 1, 1]
 
 val metalKernelSpecs = [
     // elementwise.ab
@@ -316,9 +345,46 @@ val metalKernelSpecs = [
     metalKernel(metalRelTableKernel, metalArgsRelTable, metalRelTableShape, metalElementwiseGeometry),
     // rope.ab
     metalKernel(metalRopeKernel, metalArgsRope, metalRopeShape, metalElementwiseGeometry, nullablePointer = 1),
-    // attention.ab
+    // kv_cache.ab
     metalKernel(metalKvStoreKernel, metalArgsKvStore, metalKvStoreShape, metalElementwiseGeometry),
-    metalKernel(metalAttentionDecodeKernel, metalArgsAttention, metalAttentionShape, metalGroupGeometry),
+    metalKernel(metalKvStoreRingKernel, metalArgsKvStore, metalKvStoreShape, metalElementwiseGeometry),
+    metalKernel(metalKvStoreF16Kernel, metalArgsKvStore, metalKvStoreShape, metalElementwiseGeometry,
+        elementBytes = metalKvHalves),
+    metalKernel(metalKvStoreRingF16Kernel, metalArgsKvStore, metalKvStoreShape, metalElementwiseGeometry,
+        elementBytes = metalKvHalves),
+    metalKernel(metalKvStoreQ8Kernel, metalArgsKvStore, metalQ8KvStoreShape, metalElementwiseGeometry,
+        elementBytes = metalKvBytes),
+    metalKernel(metalKvStoreStepKernel, metalArgsKvStoreStep, metalKvStoreShape, metalElementwiseGeometry),
+    metalKernel(metalKvStoreStepRingKernel, metalArgsKvStoreStep, metalKvStoreShape, metalElementwiseGeometry),
+    metalKernel(metalKvStoreStepF16Kernel, metalArgsKvStoreStep, metalKvStoreShape, metalElementwiseGeometry,
+        elementBytes = metalKvHalves),
+    metalKernel(metalKvStoreStepRingF16Kernel, metalArgsKvStoreStep, metalKvStoreShape, metalElementwiseGeometry,
+        elementBytes = metalKvHalves),
+    metalKernel(metalKvStoreStepQ8Kernel, metalArgsKvStoreStep, metalQ8KvStoreShape, metalElementwiseGeometry,
+        elementBytes = metalKvBytes),
+    // attention.ab
+    metalKernel(metalAttentionDecodeKernel, metalArgsAttention, metalAttentionShape, metalGroupGeometry,
+        elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionDecodeRelKernel, metalArgsRelativeAttention, metalRelativeAttentionShape,
+        metalGroupGeometry, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionDecodeRelRingKernel, metalArgsRelativeAttention, metalRelativeAttentionShape,
+        metalGroupGeometry, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionDecodeRelF16Kernel, metalArgsRelativeAttention, metalRelativeAttentionShape,
+        metalGroupGeometry, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionDecodeRelQ8Kernel, metalArgsRelativeAttention, metalRelativeAttentionShape,
+        metalGroupGeometry, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionDecodeRelRingF16Kernel, metalArgsRelativeAttention, metalRelativeAttentionShape,
+        metalGroupGeometry, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionDecodeRelStepKernel, metalArgsRelativeAttentionStep, metalRelativeAttentionStepShape,
+        metalGroupGeometry, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionDecodeRelStepRingKernel, metalArgsRelativeAttentionStep,
+        metalRelativeAttentionStepShape, metalGroupGeometry, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionDecodeRelStepF16Kernel, metalArgsRelativeAttentionStep,
+        metalRelativeAttentionStepShape, metalGroupGeometry, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionDecodeRelStepQ8Kernel, metalArgsRelativeAttentionStep,
+        metalRelativeAttentionStepShape, metalGroupGeometry, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionDecodeRelStepRingF16Kernel, metalArgsRelativeAttentionStep,
+        metalRelativeAttentionStepShape, metalGroupGeometry, elementBytes = metalAttentionBytes),
     // argmax.ab
     metalKernel(metalArgmaxKernel, metalArgsArgmax, metalArgmaxShape, metalSingleGroupGeometry),
     // step.ab

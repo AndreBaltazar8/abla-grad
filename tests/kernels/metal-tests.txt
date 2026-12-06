@@ -14,6 +14,9 @@ gather_row_f32_test
 rmsnorm_test
 rope_test
 attention_decode_test
+attention_decode_rel_test
+kv_ring_test
+kv_precision_test
 requant_test
 token_step_test
 step_test

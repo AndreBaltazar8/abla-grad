@@ -11,39 +11,10 @@ import "reduce.ab"
 // The launch name of the kernel below (its entry is metal_<name>).
 val metalRequantQ8ToQ6KKernel = "requant_q8_to_q6k"
 
-// The integer nearest v (ties to even), saturating at +-(2^22 - 1), 0 for NaN: v plus 1.5 * 2^23 has it in its low
-// mantissa bits.
-fun metalNearest(v: f32): int {
-    val bounded = if (v > f32(4194303.0)) f32(4194303.0) else if (v <
-        f32(-4194303.0)) f32(-4194303.0)
-        else if (v == v) v else f32(0.0)
-    int(f32ToBits(bounded + f32(12582912.0))) - 1262485504
-}
-
 fun metalClampInt(v: int, low: int,
     high: int): int = if (v < low) low else if (v > high) high else v
 
 fun metalAbs(v: f32): f32 = if (v < f32(0.0)) -v else v
-
-// The binary16 bits nearest value (ties to even), subnormals, infinities and NaN included.
-fun metalF16Bits(value: f32): int {
-    val bits = int(f32ToBits(value))
-    val sign = (bits >> 16) & 32768
-    val magnitude = bits & 2147483647
-    if (magnitude >= 2139095040) return sign | (if (magnitude > 2139095040) 32256 else 31744)
-    if (magnitude >= 1199566848) return sign | 31744
-    if (magnitude >= 947912704) {
-        val rebiased = magnitude - 939524096
-        return sign | ((rebiased + 4095 + ((rebiased >> 13) & 1)) >> 13)
-    }
-    if (magnitude <= 855638016) return sign
-    val shift = 126 - (magnitude >> 23)
-    val mantissa = (magnitude & 8388607) | 8388608
-    val whole = mantissa >> shift
-    val rest = mantissa & ((1 << shift) - 1)
-    val half = 1 << (shift - 1)
-    sign | (whole + (if (rest > half || (rest == half && (whole & 1) == 1)) 1 else 0))
-}
 
 // Value i (0 to 15) of sub-block `sub` of the 256 values whose eight Q8_0 blocks start at byte `from`.
 private fun metalQ8Value(src: KernelU8Buffer, from: int, sub: int, i: int): f32 {

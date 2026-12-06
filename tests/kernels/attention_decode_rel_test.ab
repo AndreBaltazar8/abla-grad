@@ -1,7 +1,157 @@
+// attention_decode_rel and attention_decode_rel_step over every non-FP8 KV cache against the FP64 reference: the
+// shared support's small GQA case, then caches that kv_store fills, of Inkling's head of 128 and the edges a stream
+// meets (heads of 3, 32, 64 and 256 floats), a context of 3000, the sliding ring after one and two wraps, the step's
+// windows and a step past the context.
+import "abla/io"
+import "abla/float"
+import "abla/math"
 import "../../src/backend/backend.ab"
+import "../../src/kernels/kv_layout.ab"
 import "device_test_support.ab"
 import "attention_decode_test_support.ab"
+import "support.ab"
 
-fun verify(backend: Backend): bool = testAttention(backend, true, 3, 13) && testAttention(backend, true, 2, 4)
+// Element d of KV head h at position j, as a code / 64 with |code| <= 127 and every 32nd element +-127: exact in an
+// f32, an f16 and a q8 block (scale 127 / 64 / 127 = 1 / 64), so every cache holds the same values.
+private fun kvCode(j: int, h: int, d: int, seed: int): int {
+    if (d % 32 == 0) return if ((j + h + seed) % 2 == 0) 127 else -127
+    (j * 31 + h * 17 + d * 7 + seed * 13) % 255 - 127
+}
 
-fun main: int = runCudaKernelTest("attention_decode_rel (GQA, long and short windows)", verify)
+private fun kvValue(j: int, h: int, d: int, seed: int): f32 = f32FromInt(kvCode(j, h, d, seed)) / 64.0
+
+private fun cacheBytes(suffix: string, elements: int): int {
+    if (suffix == "_q8") return elements / 32 * 36
+    if (suffix == "_f16" || suffix == "_ring_f16") return elements * 2
+    elements * 4
+}
+
+// attention_decode_rel<suffix> over positions first..last (or attention_decode_rel_step<suffix> at pos over its last
+// `window`, first and last ignored) of a cache that kv_store<suffix> filled with positions 0..pos.
+private fun checkCache(var backend: Backend, suffix: string, step: bool, heads: int, kvHeads: int, dim: int,
+    context: int, first: int, last: int, pos: int, window: int): bool {
+    val name = (if (step) "attention_decode_rel_step" else "attention_decode_rel") + suffix
+    val label = "$name heads $heads/$kvHeads dim $dim pos $pos"
+    val ring = suffix == "_ring" || suffix == "_ring_f16"
+    val slots = if (ring) INKLING_KV_RING else context
+    val extent = 9
+    val scale = f64ToF32(1.0 / sqrt(f64FromInt(dim)))
+    val width = kvHeads * dim
+    val q: array<f32> = []
+    for (i in 0 until heads * dim) q.append(f32FromInt((i * 7 + i / 7) % 43 - 21) / 16.0)
+    val table: array<f32> = []
+    for (i in 0 until heads * (extent + 1)) table.append(f32FromInt((i * 17) % 23 - 13) / 4.0)
+    val k: array<f32> = []
+    val v: array<f32> = []
+    for (j in 0 until pos + 1) for (h in 0 until kvHeads) for (d in 0 until dim) {
+        k.append(kvValue(j, h, d, 1))
+        v.append(kvValue(j, h, d, 2))
+    }
+    val dq = uploadFloats(backend, q) ?? return false
+    val dt = uploadFloats(backend, table) ?? return false
+    val dk = uploadFloats(backend, k) ?? return false
+    val dv = uploadFloats(backend, v) ?? return false
+    val kCache = backend.allocate(cacheBytes(suffix, kvHeads * slots * dim)) ?? return false
+    val vCache = backend.allocate(kCache.bytes) ?? return false
+    for (j in 0 until pos + 1) {
+        if (!backend.launch("kv_store" + suffix, kernelArgs().pointer(dk, j * width * 4).pointer(dv, j * width * 4)
+            .pointer(kCache).pointer(vCache).u32(j).u32(kvHeads).u32(dim).u32(context), [width])) return false
+    }
+    val sentinel: array<f32> = []
+    for (i in 0 until heads * dim) sentinel.append(7.0)
+    val out = uploadFloats(backend, sentinel) ?? return false
+    var from = first
+    var to = last
+    if (step) {
+        from = if (window > 0 && pos + 1 > window) pos + 1 - window else 0
+        to = pos
+        val ds = uploadWords(backend, [0, pos, 0, 0]) ?? return false
+        if (!backend.launch(name, kernelArgs().pointer(dq).pointer(kCache).pointer(vCache).pointer(dt).pointer(out)
+            .pointer(ds).u32(heads).u32(kvHeads).u32(dim).u32(window).u32(extent).u32(context).f32(scale),
+            [heads])) return false
+    } else if (!backend.launch(name, kernelArgs().pointer(dq).pointer(kCache).pointer(vCache).pointer(dt).pointer(out)
+        .u32(heads).u32(kvHeads).u32(dim).u32(first).u32(last).u32(pos).u32(extent).u32(context).f32(scale),
+        [heads])) return false
+    val got = downloadFloats(backend, out, heads * dim) ?? return false
+    for (head in 0 until heads) {
+        val kvHead = head / (heads / kvHeads)
+        val scores: array<f64> = []
+        var largest = 0.0
+        for (j in from until to + 1) {
+            var dot = 0.0
+            for (d in 0 until dim) dot += f32ToF64(q[head * dim + d]) * f32ToF64(kvValue(j, kvHead, d, 1))
+            val distance = if (pos - j < extent) pos - j else extent
+            val score = dot * f32ToF64(scale) + f32ToF64(table[head * (extent + 1) + distance])
+            if (score > largest) largest = score
+            scores.append(score)
+        }
+        var denominator = exp(-largest)
+        for (i in 0 until scores.size) {
+            scores[i] = exp(scores[i] - largest)
+            denominator += scores[i]
+        }
+        for (d in 0 until dim) {
+            var result = 0.0
+            for (j in from until to + 1) result += scores[j - from] * f32ToF64(kvValue(j, kvHead, d, 2))
+            if (!testNear(label, head * dim + d, got[head * dim + d], result / denominator)) return false
+        }
+    }
+    true
+}
+
+// attention_decode_rel_step<suffix> at a position past the context leaves out as it was.
+private fun checkPastContext(var backend: Backend, suffix: string): bool {
+    val ring = suffix == "_ring" || suffix == "_ring_f16"
+    val slots = if (ring) INKLING_KV_RING else 8
+    val q = uploadFloats(backend, testSignal(3 * 64, 5)) ?? return false
+    val table = uploadFloats(backend, testSignal(3 * 4, 6)) ?? return false
+    val cache = backend.allocate(cacheBytes(suffix, slots * 64)) ?? return false
+    val sentinel = testSignal(3 * 64, 7)
+    val out = uploadFloats(backend, sentinel) ?? return false
+    val step = uploadWords(backend, [0, 8, 0, 0]) ?? return false
+    if (!backend.launch("attention_decode_rel_step" + suffix, kernelArgs().pointer(q).pointer(cache).pointer(cache)
+        .pointer(table).pointer(out).pointer(step).u32(3).u32(1).u32(64).u32(0).u32(3).u32(8).f32(0.125), [3]))
+        return false
+    val got = downloadFloats(backend, out, 3 * 64) ?? return false
+    for (i in 0 until got.size) if (f32ToBits(got[i]) != f32ToBits(sentinel[i])) {
+        eprintln("attention_decode_rel_step$suffix at a position past the context changed output $i")
+        return false
+    }
+    true
+}
+
+fun verifyCaches(var backend: Backend): bool {
+    for (suffix in ["", "_ring", "_f16", "_q8", "_ring_f16"]) {
+        // Inkling's heads (6 of 128 over 2 KV heads): a window inside the context, short of pos, then the step.
+        if (!checkCache(backend, suffix, false, 6, 2, 128, 64, 5, 60, 63, 0) ||
+            !checkCache(backend, suffix, true, 6, 2, 128, 40, 0, 0, 39, 0) ||
+            !checkCache(backend, suffix, true, 6, 2, 128, 40, 0, 0, 39, 1) ||
+            !checkCache(backend, suffix, true, 6, 2, 128, 40, 0, 0, 39, 7) ||
+            // A head of 256 (eight elements a lane) and one of 32 (streams of 8 lanes).
+            !checkCache(backend, suffix, false, 4, 1, 256, 50, 0, 49, 49, 0) ||
+            !checkCache(backend, suffix, true, 8, 4, 32, 30, 0, 0, 29, 0) ||
+            !checkPastContext(backend, suffix)) return false
+        // Heads that are not whole q8 blocks: 3 floats (streams of one lane) and 65.
+        if (suffix != "_q8" && (!checkCache(backend, suffix, false, 4, 2, 3, 20, 2, 19, 19, 0) ||
+            !checkCache(backend, suffix, true, 3, 1, 65, 21, 0, 0, 20, 6))) return false
+    }
+    // The sliding ring after one wrap (the step's window of 1024) and after two (the whole ring).
+    for (suffix in ["_ring", "_ring_f16"]) {
+        if (!checkCache(backend, suffix, true, 6, 2, 128, 2048, 0, 0, 1700, 1024) ||
+            !checkCache(backend, suffix, false, 6, 2, 128, 4096, 3100 - INKLING_KV_RING + 1, 3100, 3100, 0) ||
+            !checkCache(backend, suffix, true, 3, 1, 64, 4096, 0, 0, 3101, INKLING_KV_RING)) return false
+    }
+    // A context of 3000 from position 0.
+    checkCache(backend, "", false, 6, 2, 128, 3000, 0, 2999, 2999, 0) &&
+        checkCache(backend, "_f16", true, 6, 2, 128, 3000, 0, 0, 2999, 0) &&
+        checkCache(backend, "_q8", true, 6, 2, 128, 3000, 0, 0, 2999, 0)
+}
+
+fun verify(backend: Backend): bool {
+    if (!testAttention(backend, true, 3, 13) || !testAttention(backend, true, 2, 4) ||
+        !testAttention(backend, true, 0, 16, 0)) return false
+    var device = backend
+    verifyCaches(device)
+}
+
+fun main: int = runCudaKernelTest("attention_decode_rel (GQA, every KV cache, long and short windows)", verify)

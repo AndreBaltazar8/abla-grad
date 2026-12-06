@@ -124,10 +124,11 @@ fun registry(): string {
     val threeGeometry = three.geometry ?? return "rmsnorm_three gives \"${three.error}\""
     if (threeGeometry.gridX != 3 || threeGeometry.threads != 256)
         return "rmsnorm_three runs ${threeGeometry.gridX} groups of ${threeGeometry.threads}"
-    val missing = metalLaunchCheck("kv_store_step",
-        KernelArgs([P, P, P, P, P, U, U, U], [4096, 4096, 8192, 8192, 12288, 2, 8, 5], [64, 64, 320, 320, 16, 0, 0, 0]),
+    // The metal set has no FP8 KV kernels (its backends report supportsFp8Kv() false).
+    val missing = metalLaunchCheck("kv_store_step_fp8",
+        KernelArgs([P, P, P, P, P, U, U, U], [4096, 4096, 8192, 8192, 12288, 2, 8, 5], [64, 64, 80, 80, 16, 0, 0, 0]),
         [16])
-    if (missing.spec != null || missing.error != "the metal kernel set has no kernel kv_store_step")
+    if (missing.spec != null || missing.error != "the metal kernel set has no kernel kv_store_step_fp8")
         return "a launch name the set lacks gives \"${missing.error}\""
     ""
 }

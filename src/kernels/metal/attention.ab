@@ -1,32 +1,37 @@
-// kv_store and attention_decode of the metal kernel set (registry.ab), for the f32 cache [kvHead][maxCtx][dim] (the
-// pointers at the layer's slab), as the CUDA set's (src/kernels/elementwise.ab, src/kernels/attention_decode.ab).
+// The single-pass decode attention of the metal kernel set (registry.ab): attention_decode and the relative-position
+// attention_decode_rel and attention_decode_rel_step, over every non-FP8 KV cache of kv_cache.ab (f32, f16 or q8, the
+// full context or the sliding ring), as the CUDA set's src/kernels/attention_decode.ab. The relative kernels add
+// table[head][min(pos - j, extent)] to position j's score and a sink, a zero logit, to the softmax.
 //
-// attention_decode gives each query head one threadgroup of 256 threads, cut into streams of `lanes` lanes (the
-// smallest power of two with 4 lanes >= dim, at most 32: a head of 64 is two streams a SIMD group, one of 128 a whole
-// SIMD group). A stream takes every streams-th position from `first`: its lanes hold the query's elements sub,
-// sub + lanes, ... (up to 8) in registers, a butterfly over the stream's lanes meets the score, and an online softmax
-// keeps the stream's maximum, its sum of weights and its weighted values. The streams' partials meet in threadgroup
-// memory after one barrier, each output element in its own thread.
+// Each query head gets one threadgroup of 256 threads, cut into streams of `lanes` lanes (the smallest power of two
+// with 4 lanes >= dim, at most 32: a head of 64 is two streams a SIMD group, one of 128 a whole SIMD group). A stream
+// takes every streams-th position from `first`: its lanes hold the query's elements sub, sub + lanes, ... (up to 8) in
+// registers, a butterfly over the stream's lanes meets the score, and an online softmax keeps the stream's maximum,
+// its sum of weights and its weighted values. The streams' partials meet in threadgroup memory after one barrier, each
+// output element in its own thread. The caches are bytes for every format, so one body reads them all.
 import "abla/float"
 import "abla/kernel"
+import "kv_cache.ab"
+import "quant.ab"
 import "reduce.ab"
 
 // The launch names of the kernels below (their entries are metal_<name>).
-val metalKvStoreKernel = "kv_store"
 val metalAttentionDecodeKernel = "attention_decode"
+val metalAttentionDecodeRelKernel = "attention_decode_rel"
+val metalAttentionDecodeRelRingKernel = "attention_decode_rel_ring"
+val metalAttentionDecodeRelF16Kernel = "attention_decode_rel_f16"
+val metalAttentionDecodeRelQ8Kernel = "attention_decode_rel_q8"
+val metalAttentionDecodeRelRingF16Kernel = "attention_decode_rel_ring_f16"
+val metalAttentionDecodeRelStepKernel = "attention_decode_rel_step"
+val metalAttentionDecodeRelStepRingKernel = "attention_decode_rel_step_ring"
+val metalAttentionDecodeRelStepF16Kernel = "attention_decode_rel_step_f16"
+val metalAttentionDecodeRelStepQ8Kernel = "attention_decode_rel_step_q8"
+val metalAttentionDecodeRelStepRingF16Kernel = "attention_decode_rel_step_ring_f16"
 
-/** kCache[head][pos][d] = k[head * dim + d] and the same for v, for the nKvHead x dim elements. */
-@kernel
-fun metal_kv_store(k: KernelF32Buffer, v: KernelF32Buffer, kCache: KernelF32Buffer,
-    vCache: KernelF32Buffer,
-    pos: int, nKvHead: int, dim: int, maxCtx: int) {
-    val i = kernelGlobalId()
-    if (i >= nKvHead * dim) return
-    val head = i / dim
-    val at = (head * maxCtx + pos) * dim + (i - head * dim)
-    kCache.store(at, k.load(i))
-    vCache.store(at, v.load(i))
-}
+// The cache formats.
+fun metalKvF32(): int = 0
+fun metalKvF16(): int = 1
+fun metalKvQ8(): int = 2
 
 // The lanes of one attention stream for a head of `dim` floats.
 fun metalAttentionLanes(dim: int): int {
@@ -35,25 +40,44 @@ fun metalAttentionLanes(dim: int): int {
     lanes
 }
 
-// buffer[at + d] for d < dim, else 0 (past the head).
-private fun metalHeadLoad(buffer: KernelF32Buffer, at: int, d: int, dim: int): f32 =
-    if (d < dim) buffer.load(at + d) else f32(0.0)
+// Whether `elements` elements of the cache from its start are inside it and its start is aligned for each element's
+// loads, so they need no checks.
+private fun metalKvFast(cache: KernelU8Buffer, format: int, elements: int): bool {
+    if (format == metalKvF32()) return elements * 4 <= cache.size() && cache.isAligned(0, 4)
+    if (format == metalKvF16()) return elements * 2 <= cache.size() && cache.isAligned(0, 2)
+    (elements + 31) / 32 * 36 <= cache.size() && cache.isAligned(0, 4)
+}
+
+// Element `e` of the cache, unchecked when `fast` (metalKvFast covers it).
+private trusted fun metalKvLoad(cache: KernelU8Buffer, format: int, e: int, fast: bool): f32 {
+    if (format == metalKvF32()) return f32FromBits(u32(metalU32(cache, e * 4, fast)))
+    if (format == metalKvF16()) return kernelF16ToF32(metalU16(cache, e * 2, fast))
+    val base = (e >> 5) * 36
+    val at = base + 4 + (e & 31)
+    val code = if (fast) cache.loadUnchecked(at) else cache.load(at)
+    f32FromBits(u32(metalU32(cache, base, fast))) * metalS8F32(code)
+}
+
+// Element d of the row at element `at` for d < dim, else 0 (past the head).
+private fun metalHeadLoad(cache: KernelU8Buffer, format: int, at: int, d: int, dim: int,
+    fast: bool): f32 = if (d < dim) metalKvLoad(cache, format, at + d, fast) else f32(0.0)
+
+private fun metalQueryLoad(q: KernelF32Buffer, at: int, d: int, dim: int): f32 =
+    if (d < dim) q.load(at + d) else f32(0.0)
 
 private fun metalHeadStore(buffer: KernelF32Buffer, at: int, d: int, dim: int, value: f32) {
     if (d < dim) buffer.store(at + d, value)
 }
 
 /**
- * out[head] = softmax over positions first..last of scale * q[head] . kCache[kvHead][j] applied to vCache[kvHead][j],
- * kvHead = head / (nHead / nKvHead), for the threadgroup's head (dim <= 256).
+ * out[head] = softmax over positions first..last of scale * q[head] . k[j] (plus, when `relative`, the table's bias of
+ * pos - j and the sink) applied to v[j], for the threadgroup's head; kvHead = head / (nHead / nKvHead), dim <= 256.
+ * partials (2048 floats) and stats (512) are the kernel's threadgroup memory.
  */
-@kernel
-fun metal_attention_decode(q: KernelF32Buffer, kCache: KernelF32Buffer, vCache: KernelF32Buffer,
-    out: KernelF32Buffer, nHead: int, nKvHead: int, dim: int, first: int, last: int, maxCtx: int,
-    scale: f32) {
-    // streams x dim weighted values (at most 256 x 4 or 8 x 256), and each stream's maximum and sum.
-    val partials = kernelSharedF32(2048)
-    val stats = kernelSharedF32(512)
+private fun metalAttendHead(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: KernelU8Buffer,
+    table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int, dim: int, first: int,
+    last: int, pos: int, extent: int, maxCtx: int, ring: bool, format: int, relative: bool,
+    scale: f32, partials: KernelF32Buffer, stats: KernelF32Buffer) {
     val head = kernelGroupId()
     val local = kernelLocalId()
     val lanes = metalAttentionLanes(dim)
@@ -61,15 +85,20 @@ fun metal_attention_decode(q: KernelF32Buffer, kCache: KernelF32Buffer, vCache: 
     val stream = local / lanes
     val sub = local - stream * lanes
     val wide = dim > 4 * lanes
+    val slots = metalKvSlots(maxCtx, ring)
+    val kvBase = (head / (nHead / nKvHead)) * slots
+    val kFast = metalKvFast(kCache, format, (kvBase + slots) * dim)
+    val vFast = metalKvFast(vCache, format, (kvBase + slots) * dim)
+    val bias = head * (extent + 1)
     val qAt = head * dim
-    val q0 = metalHeadLoad(q, qAt, sub, dim)
-    val q1 = metalHeadLoad(q, qAt, sub + lanes, dim)
-    val q2 = metalHeadLoad(q, qAt, sub + 2 * lanes, dim)
-    val q3 = metalHeadLoad(q, qAt, sub + 3 * lanes, dim)
-    val q4 = metalHeadLoad(q, qAt, sub + 4 * lanes, dim)
-    val q5 = metalHeadLoad(q, qAt, sub + 5 * lanes, dim)
-    val q6 = metalHeadLoad(q, qAt, sub + 6 * lanes, dim)
-    val q7 = metalHeadLoad(q, qAt, sub + 7 * lanes, dim)
+    val q0 = metalQueryLoad(q, qAt, sub, dim)
+    val q1 = metalQueryLoad(q, qAt, sub + lanes, dim)
+    val q2 = metalQueryLoad(q, qAt, sub + 2 * lanes, dim)
+    val q3 = metalQueryLoad(q, qAt, sub + 3 * lanes, dim)
+    val q4 = metalQueryLoad(q, qAt, sub + 4 * lanes, dim)
+    val q5 = metalQueryLoad(q, qAt, sub + 5 * lanes, dim)
+    val q6 = metalQueryLoad(q, qAt, sub + 6 * lanes, dim)
+    val q7 = metalQueryLoad(q, qAt, sub + 7 * lanes, dim)
     var a0 = f32(0.0)
     var a1 = f32(0.0)
     var a2 = f32(0.0)
@@ -81,49 +110,64 @@ fun metal_attention_decode(q: KernelF32Buffer, kCache: KernelF32Buffer, vCache: 
     var largest = f32FromBits(u32(4286578688))
     var total = f32(0.0)
     var j = first + stream
-    var at = ((head / (nHead / nKvHead)) * maxCtx + j) * dim
+    // The ring has more slots than a group has streams, so one subtraction keeps a stream's slot in it.
+    var slot = if (ring) j % slots else j
     // Every lane runs the same rounds, so the butterfly's shuffles see the whole SIMD group.
     val rounds = (last - first + streams) / streams
     var round = 0
     while (round < rounds) {
         val valid = j <= last
+        val at = (kvBase + slot) * dim
         var dot = f32(0.0)
         if (valid) {
-            dot = kernelFma(q0, metalHeadLoad(kCache, at, sub, dim), dot)
-            dot = kernelFma(q1, metalHeadLoad(kCache, at, sub + lanes, dim), dot)
-            dot = kernelFma(q2, metalHeadLoad(kCache, at, sub + 2 * lanes, dim), dot)
-            dot = kernelFma(q3, metalHeadLoad(kCache, at, sub + 3 * lanes, dim), dot)
+            dot = kernelFma(q0, metalHeadLoad(kCache, format, at, sub, dim, kFast), dot)
+            dot = kernelFma(q1, metalHeadLoad(kCache, format, at, sub + lanes, dim, kFast), dot)
+            dot = kernelFma(q2, metalHeadLoad(kCache, format, at, sub + 2 * lanes, dim, kFast), dot)
+            dot = kernelFma(q3, metalHeadLoad(kCache, format, at, sub + 3 * lanes, dim, kFast), dot)
             if (wide) {
-                dot = kernelFma(q4, metalHeadLoad(kCache, at, sub + 4 * lanes, dim), dot)
-                dot = kernelFma(q5, metalHeadLoad(kCache, at, sub + 5 * lanes, dim), dot)
-                dot = kernelFma(q6, metalHeadLoad(kCache, at, sub + 6 * lanes, dim), dot)
-                dot = kernelFma(q7, metalHeadLoad(kCache, at, sub + 7 * lanes, dim), dot)
+                dot = kernelFma(q4, metalHeadLoad(kCache, format, at, sub + 4 * lanes, dim, kFast),
+                    dot)
+                dot = kernelFma(q5, metalHeadLoad(kCache, format, at, sub + 5 * lanes, dim, kFast),
+                    dot)
+                dot = kernelFma(q6, metalHeadLoad(kCache, format, at, sub + 6 * lanes, dim, kFast),
+                    dot)
+                dot = kernelFma(q7, metalHeadLoad(kCache, format, at, sub + 7 * lanes, dim, kFast),
+                    dot)
             }
         }
-        val score = metalLanesSum(dot, lanes) * scale
+        var score = metalLanesSum(dot, lanes) * scale
         if (valid) {
+            if (relative) {
+                val distance = pos - j
+                score = score + table.load(bias + (if (distance < extent) distance else extent))
+            }
             val next = if (score > largest) score else largest
             val history = if (total == f32(0.0)) f32(0.0) else kernelExp(largest - next)
             val current = kernelExp(score - next)
             total = kernelFma(total, history, current)
             largest = next
-            a0 = kernelFma(current, metalHeadLoad(vCache, at, sub, dim), a0 * history)
-            a1 = kernelFma(current, metalHeadLoad(vCache, at, sub + lanes, dim), a1 * history)
-            a2 = kernelFma(current, metalHeadLoad(vCache, at, sub + 2 * lanes, dim), a2 * history)
-            a3 = kernelFma(current, metalHeadLoad(vCache, at, sub + 3 * lanes, dim), a3 * history)
+            a0 = kernelFma(current, metalHeadLoad(vCache, format, at, sub, dim, vFast),
+                a0 * history)
+            a1 = kernelFma(current, metalHeadLoad(vCache, format, at, sub + lanes, dim, vFast),
+                a1 * history)
+            a2 = kernelFma(current, metalHeadLoad(vCache, format, at, sub + 2 * lanes, dim, vFast),
+                a2 * history)
+            a3 = kernelFma(current, metalHeadLoad(vCache, format, at, sub + 3 * lanes, dim, vFast),
+                a3 * history)
             if (wide) {
-                a4 = kernelFma(current, metalHeadLoad(vCache, at, sub + 4 * lanes, dim),
-                    a4 * history)
-                a5 = kernelFma(current, metalHeadLoad(vCache, at, sub + 5 * lanes, dim),
-                    a5 * history)
-                a6 = kernelFma(current, metalHeadLoad(vCache, at, sub + 6 * lanes, dim),
-                    a6 * history)
-                a7 = kernelFma(current, metalHeadLoad(vCache, at, sub + 7 * lanes, dim),
-                    a7 * history)
+                a4 = kernelFma(current,
+                    metalHeadLoad(vCache, format, at, sub + 4 * lanes, dim, vFast), a4 * history)
+                a5 = kernelFma(current,
+                    metalHeadLoad(vCache, format, at, sub + 5 * lanes, dim, vFast), a5 * history)
+                a6 = kernelFma(current,
+                    metalHeadLoad(vCache, format, at, sub + 6 * lanes, dim, vFast), a6 * history)
+                a7 = kernelFma(current,
+                    metalHeadLoad(vCache, format, at, sub + 7 * lanes, dim, vFast), a7 * history)
             }
         }
         j += streams
-        at += streams * dim
+        slot += streams
+        if (ring && slot >= slots) slot -= slots
         round += 1
     }
     if (sub == 0) {
@@ -143,14 +187,15 @@ fun metal_attention_decode(q: KernelF32Buffer, kCache: KernelF32Buffer, vCache: 
     }
     kernelBarrier()
     if (local < dim) {
-        var best = stats.load(0)
-        var s = 1
+        // The sink is a logit of 0 next to the positions: it bounds the maximum from below and adds e^-best.
+        var best = if (relative) f32(0.0) else stats.load(0)
+        var s = 0
         while (s < streams) {
             val other = stats.load(s)
             if (other > best) best = other
             s += 1
         }
-        var sum = f32(0.0)
+        var sum = if (relative) kernelExp(-best) else f32(0.0)
         var weighted = f32(0.0)
         s = 0
         while (s < streams) {
@@ -162,4 +207,138 @@ fun metal_attention_decode(q: KernelF32Buffer, kCache: KernelF32Buffer, vCache: 
         }
         out.store(qAt + local, weighted / sum)
     }
+}
+
+// attention_decode_rel at the position step[1] over its last `window` positions (all for 0); nothing when step[1] is
+// past the context.
+private fun metalAttendStep(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: KernelU8Buffer,
+    table: KernelF32Buffer, out: KernelF32Buffer, step: KernelU32Buffer, nHead: int, nKvHead: int,
+    dim: int, window: int, extent: int, maxCtx: int, ring: bool, format: int, scale: f32,
+    partials: KernelF32Buffer, stats: KernelF32Buffer) {
+    val pos = step.load(1)
+    if (pos >= maxCtx) return
+    val first = if (window > 0 && pos + 1 > window) pos + 1 - window else 0
+    metalAttendHead(q, kCache, vCache, table, out, nHead, nKvHead, dim, first, pos, pos, extent,
+        maxCtx, ring, format, true, scale, partials, stats)
+}
+
+/** attention_decode over an f32 cache: no table (out stands in for it, unread), no sink. */
+@kernel
+fun metal_attention_decode(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: KernelU8Buffer,
+    out: KernelF32Buffer, nHead: int, nKvHead: int, dim: int, first: int, last: int, maxCtx: int,
+    scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendHead(q, kCache, vCache, out, out, nHead, nKvHead, dim, first, last, last, 0, maxCtx,
+        false, metalKvF32(), false, scale, partials, stats)
+}
+
+/** attention_decode_rel over an f32 cache: positions first..last <= pos, the table's bias of pos - j, the sink. */
+@kernel
+fun metal_attention_decode_rel(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: KernelU8Buffer,
+    table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int, dim: int, first: int,
+    last: int, pos: int, extent: int, maxCtx: int, scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendHead(q, kCache, vCache, table, out, nHead, nKvHead, dim, first, last, pos, extent,
+        maxCtx, false, metalKvF32(), true, scale, partials, stats)
+}
+
+/** attention_decode_rel over the f32 sliding ring. */
+@kernel
+fun metal_attention_decode_rel_ring(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    dim: int, first: int, last: int, pos: int, extent: int, maxCtx: int, scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendHead(q, kCache, vCache, table, out, nHead, nKvHead, dim, first, last, pos, extent,
+        maxCtx, true, metalKvF32(), true, scale, partials, stats)
+}
+
+/** attention_decode_rel over an f16 cache. */
+@kernel
+fun metal_attention_decode_rel_f16(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    dim: int, first: int, last: int, pos: int, extent: int, maxCtx: int, scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendHead(q, kCache, vCache, table, out, nHead, nKvHead, dim, first, last, pos, extent,
+        maxCtx, false, metalKvF16(), true, scale, partials, stats)
+}
+
+/** attention_decode_rel over a q8 cache. */
+@kernel
+fun metal_attention_decode_rel_q8(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    dim: int, first: int, last: int, pos: int, extent: int, maxCtx: int, scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendHead(q, kCache, vCache, table, out, nHead, nKvHead, dim, first, last, pos, extent,
+        maxCtx, false, metalKvQ8(), true, scale, partials, stats)
+}
+
+/** attention_decode_rel over the f16 sliding ring. */
+@kernel
+fun metal_attention_decode_rel_ring_f16(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    dim: int, first: int, last: int, pos: int, extent: int, maxCtx: int, scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendHead(q, kCache, vCache, table, out, nHead, nKvHead, dim, first, last, pos, extent,
+        maxCtx, true, metalKvF16(), true, scale, partials, stats)
+}
+
+/** attention_decode_rel at pos = step[1] over the f32 cache, the last `window` positions (0: all). */
+@kernel
+fun metal_attention_decode_rel_step(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, step: KernelU32Buffer,
+    nHead: int, nKvHead: int, dim: int, window: int, extent: int, maxCtx: int, scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendStep(q, kCache, vCache, table, out, step, nHead, nKvHead, dim, window, extent,
+        maxCtx, false, metalKvF32(), scale, partials, stats)
+}
+
+/** attention_decode_rel_step over the f32 sliding ring. */
+@kernel
+fun metal_attention_decode_rel_step_ring(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, step: KernelU32Buffer,
+    nHead: int, nKvHead: int, dim: int, window: int, extent: int, maxCtx: int, scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendStep(q, kCache, vCache, table, out, step, nHead, nKvHead, dim, window, extent,
+        maxCtx, true, metalKvF32(), scale, partials, stats)
+}
+
+/** attention_decode_rel_step over an f16 cache. */
+@kernel
+fun metal_attention_decode_rel_step_f16(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, step: KernelU32Buffer,
+    nHead: int, nKvHead: int, dim: int, window: int, extent: int, maxCtx: int, scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendStep(q, kCache, vCache, table, out, step, nHead, nKvHead, dim, window, extent,
+        maxCtx, false, metalKvF16(), scale, partials, stats)
+}
+
+/** attention_decode_rel_step over a q8 cache. */
+@kernel
+fun metal_attention_decode_rel_step_q8(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, step: KernelU32Buffer,
+    nHead: int, nKvHead: int, dim: int, window: int, extent: int, maxCtx: int, scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendStep(q, kCache, vCache, table, out, step, nHead, nKvHead, dim, window, extent,
+        maxCtx, false, metalKvQ8(), scale, partials, stats)
+}
+
+/** attention_decode_rel_step over the f16 sliding ring. */
+@kernel
+fun metal_attention_decode_rel_step_ring_f16(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, step: KernelU32Buffer,
+    nHead: int, nKvHead: int, dim: int, window: int, extent: int, maxCtx: int, scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendStep(q, kCache, vCache, table, out, step, nHead, nKvHead, dim, window, extent,
+        maxCtx, true, metalKvF16(), scale, partials, stats)
 }

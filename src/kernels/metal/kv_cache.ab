@@ -1,0 +1,146 @@
+// The KV caches of the metal kernel set (registry.ab) and the kernels that store into them: each layer's slab is
+// [kvHead][slots][dim] elements, slots = maxCtx, or the sliding ring's 1536 (INKLING_KV_RING, src/kernels/kv_layout.ab)
+// where position j is in slot j mod 1536. An element is an f32, an f16 (rounded to nearest, ties to even, as CUDA's
+// cvt.rn.f16.f32), or one of the 32 consecutive elements of a q8 block of 36 bytes: the f32 scale max |x| / 127, then
+// the 32 signed bytes x / scale rounded to nearest even (0 when the scale is 0), as the CUDA set's kv_layout.ab.
+//
+// A store gives each of the nKvHead x dim elements one thread, 256 to a group. A q8 store needs a head of whole blocks
+// (dim a multiple of 32): then a SIMD group's 32 lanes are one block, and simd_max meets its scale.
+import "abla/float"
+import "abla/kernel"
+import "quant.ab"
+
+// The launch names of the kernels below (their entries are metal_<name>).
+val metalKvStoreKernel = "kv_store"
+val metalKvStoreRingKernel = "kv_store_ring"
+val metalKvStoreF16Kernel = "kv_store_f16"
+val metalKvStoreQ8Kernel = "kv_store_q8"
+val metalKvStoreRingF16Kernel = "kv_store_ring_f16"
+val metalKvStoreStepKernel = "kv_store_step"
+val metalKvStoreStepRingKernel = "kv_store_step_ring"
+val metalKvStoreStepF16Kernel = "kv_store_step_f16"
+val metalKvStoreStepQ8Kernel = "kv_store_step_q8"
+val metalKvStoreStepRingF16Kernel = "kv_store_step_ring_f16"
+
+// The slots of the sliding ring (INKLING_KV_RING).
+fun metalKvRing(): int = 1536
+
+// The slots a KV head has: maxCtx, or the ring's.
+fun metalKvSlots(maxCtx: int, ring: bool): int = if (ring) metalKvRing() else maxCtx
+
+// The element of position `pos` and this thread's element i (head i / dim, channel i mod dim) of the cache.
+private fun metalKvAt(i: int, pos: int, dim: int, maxCtx: int, ring: bool): int {
+    val head = i / dim
+    val slot = if (ring) pos % metalKvRing() else pos
+    (head * metalKvSlots(maxCtx, ring) + slot) * dim + (i - head * dim)
+}
+
+// x into a q8 cache at element `at`. Every lane of the SIMD group calls it, its 32 lanes the 32 elements of one block
+// (those of a thread past the problem, `valid` false, count 0): simd_max meets the block's scale, lanes 0 to 3 store
+// its bytes and every lane its code.
+private fun metalQ8Put(cache: KernelU8Buffer, at: int, x: f32, valid: bool) {
+    val magnitude = if (valid) f32FromBits(u32(int(f32ToBits(x)) & 2147483647)) else f32(0.0)
+    val scale = kernelSubgroupMax(magnitude) / f32(127.0)
+    if (!valid) return
+    val base = (at >> 5) * 36
+    val lane = at & 31
+    if (lane < 4) cache.store(base + lane, int(f32ToBits(scale)) >> (lane * 8))
+    cache.store(base + 4 + lane, if (scale == f32(0.0)) 0 else metalNearest(x / scale))
+}
+
+private fun metalKvPutF32(k: KernelF32Buffer, v: KernelF32Buffer, kCache: KernelF32Buffer,
+    vCache: KernelF32Buffer, pos: int, nKvHead: int, dim: int, maxCtx: int, ring: bool) {
+    val i = kernelGlobalId()
+    if (i >= nKvHead * dim) return
+    val at = metalKvAt(i, pos, dim, maxCtx, ring)
+    kCache.store(at, k.load(i))
+    vCache.store(at, v.load(i))
+}
+
+private fun metalKvPutF16(k: KernelF32Buffer, v: KernelF32Buffer, kCache: KernelU16Buffer,
+    vCache: KernelU16Buffer, pos: int, nKvHead: int, dim: int, maxCtx: int, ring: bool) {
+    val i = kernelGlobalId()
+    if (i >= nKvHead * dim) return
+    val at = metalKvAt(i, pos, dim, maxCtx, ring)
+    kCache.store(at, metalF16Bits(k.load(i)))
+    vCache.store(at, metalF16Bits(v.load(i)))
+}
+
+private fun metalKvPutQ8(k: KernelF32Buffer, v: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, pos: int, nKvHead: int, dim: int, maxCtx: int) {
+    val i = kernelGlobalId()
+    val valid = i < nKvHead * dim
+    val at = metalKvAt(i, pos, dim, maxCtx, false)
+    metalQ8Put(kCache, at, k.load(i), valid)
+    metalQ8Put(vCache, at, v.load(i), valid)
+}
+
+/** kCache[head][pos][d] = k[head * dim + d] and the same for v, for the nKvHead x dim elements. */
+@kernel
+fun metal_kv_store(k: KernelF32Buffer, v: KernelF32Buffer, kCache: KernelF32Buffer,
+    vCache: KernelF32Buffer, pos: int, nKvHead: int, dim: int, maxCtx: int) {
+    metalKvPutF32(k, v, kCache, vCache, pos, nKvHead, dim, maxCtx, false)
+}
+
+/** kv_store into the sliding ring: slot pos mod 1536 of each head's 1536. */
+@kernel
+fun metal_kv_store_ring(k: KernelF32Buffer, v: KernelF32Buffer, kCache: KernelF32Buffer,
+    vCache: KernelF32Buffer, pos: int, nKvHead: int, dim: int, maxCtx: int) {
+    metalKvPutF32(k, v, kCache, vCache, pos, nKvHead, dim, maxCtx, true)
+}
+
+/** kv_store into f16 caches (u16 elements). */
+@kernel
+fun metal_kv_store_f16(k: KernelF32Buffer, v: KernelF32Buffer, kCache: KernelU16Buffer,
+    vCache: KernelU16Buffer, pos: int, nKvHead: int, dim: int, maxCtx: int) {
+    metalKvPutF16(k, v, kCache, vCache, pos, nKvHead, dim, maxCtx, false)
+}
+
+/** kv_store into f16 sliding rings. */
+@kernel
+fun metal_kv_store_ring_f16(k: KernelF32Buffer, v: KernelF32Buffer, kCache: KernelU16Buffer,
+    vCache: KernelU16Buffer, pos: int, nKvHead: int, dim: int, maxCtx: int) {
+    metalKvPutF16(k, v, kCache, vCache, pos, nKvHead, dim, maxCtx, true)
+}
+
+/** kv_store into q8 caches (bytes, dim a multiple of 32). */
+@kernel
+fun metal_kv_store_q8(k: KernelF32Buffer, v: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, pos: int, nKvHead: int, dim: int, maxCtx: int) {
+    metalKvPutQ8(k, v, kCache, vCache, pos, nKvHead, dim, maxCtx)
+}
+
+/** kv_store at the position step[1]. */
+@kernel
+fun metal_kv_store_step(k: KernelF32Buffer, v: KernelF32Buffer, kCache: KernelF32Buffer,
+    vCache: KernelF32Buffer, step: KernelU32Buffer, nKvHead: int, dim: int, maxCtx: int) {
+    metalKvPutF32(k, v, kCache, vCache, step.load(1), nKvHead, dim, maxCtx, false)
+}
+
+/** kv_store_ring at the position step[1]. */
+@kernel
+fun metal_kv_store_step_ring(k: KernelF32Buffer, v: KernelF32Buffer, kCache: KernelF32Buffer,
+    vCache: KernelF32Buffer, step: KernelU32Buffer, nKvHead: int, dim: int, maxCtx: int) {
+    metalKvPutF32(k, v, kCache, vCache, step.load(1), nKvHead, dim, maxCtx, true)
+}
+
+/** kv_store_f16 at the position step[1]. */
+@kernel
+fun metal_kv_store_step_f16(k: KernelF32Buffer, v: KernelF32Buffer, kCache: KernelU16Buffer,
+    vCache: KernelU16Buffer, step: KernelU32Buffer, nKvHead: int, dim: int, maxCtx: int) {
+    metalKvPutF16(k, v, kCache, vCache, step.load(1), nKvHead, dim, maxCtx, false)
+}
+
+/** kv_store_ring_f16 at the position step[1]. */
+@kernel
+fun metal_kv_store_step_ring_f16(k: KernelF32Buffer, v: KernelF32Buffer, kCache: KernelU16Buffer,
+    vCache: KernelU16Buffer, step: KernelU32Buffer, nKvHead: int, dim: int, maxCtx: int) {
+    metalKvPutF16(k, v, kCache, vCache, step.load(1), nKvHead, dim, maxCtx, true)
+}
+
+/** kv_store_q8 at the position step[1]. */
+@kernel
+fun metal_kv_store_step_q8(k: KernelF32Buffer, v: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, step: KernelU32Buffer, nKvHead: int, dim: int, maxCtx: int) {
+    metalKvPutQ8(k, v, kCache, vCache, step.load(1), nKvHead, dim, maxCtx)
+}
