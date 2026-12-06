@@ -149,7 +149,28 @@ fun cmdLogits(platform: Platform, args: array<string>): int {
     var vocab = 0
     if (architecture == "qwen4exp") {
         var model = qwen4Load(backend, positional[0], context) ?? return qwen4LoadFailed(platform)
-        for (position in 0 until ids.size) {
+        // --prefill: the batched forward, QWEN4_MAX_BATCH tokens at a time
+        var position = 0
+        while (prefill && position < ids.size) {
+            val count = if (ids.size - position < QWEN4_MAX_BATCH) ids.size - position else QWEN4_MAX_BATCH
+            val chunk: array<int> = []
+            for (i in 0 until count) chunk.append(ids[position + i])
+            if (!model.forwardBatch(backend, chunk, count)) {
+                println("logits: ${qwen4LastError()} (${platform.lastError()})")
+                return 1
+            }
+            for (i in 0 until count) {
+                if (position + i < from) continue
+                val row = model.readBatchLogits(backend, i)
+                if (row == null) {
+                    println("logits: ${qwen4LastError()}")
+                    return 1
+                }
+                for (value in row) all.append(value)
+            }
+            position = position + count
+        }
+        for (position in 0 until (if (prefill) 0 else ids.size)) {
             if (!model.forward(backend, ids[position], position)) {
                 println("logits: ${qwen4LastError()} (${platform.lastError()})")
                 return 1

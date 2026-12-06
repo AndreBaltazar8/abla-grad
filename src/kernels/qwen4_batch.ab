@@ -1,0 +1,609 @@
+// Qwen4 kernels over T tokens at once (T <= 8): the prompt in chunks, and draft verification. Token t sits at position
+// step[1] + t. Each matrix is read once for all T tokens; the recurrent layers run their tokens in order inside one
+// launch and update their state only when told to (`commit`), so a verification can be rolled back to its accepted
+// prefix. Each kernel matches its single-token twin in qwen4.ab, token by token.
+import "qwen4.ab"
+
+val kernelQwen4Batch = kernelQwen4 + "\n" + """
+#define Q4_MAXT 8
+
+// y[t][row] = W[row] . x[t] for t < T, x and y token strides in floats; TPR threads a row as in q4_mv.
+template <int TYPE, int TPR>
+static __device__ __forceinline__ void q4_mm(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols,
+    unsigned T, unsigned xStride, unsigned yStride) {
+    constexpr unsigned V = TYPE == 0 ? 16 : TYPE == 1 ? 8 : 4;
+    constexpr unsigned RPB = 256 / TPR;
+    __shared__ float partial[8][Q4_MAXT];
+    const unsigned t0 = threadIdx.x % TPR, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const unsigned row = blockIdx.x * RPB + threadIdx.x / TPR;
+    float sums[Q4_MAXT];
+    #pragma unroll
+    for (unsigned t = 0; t < Q4_MAXT; ++t) sums[t] = 0.0f;
+    if (row < rows) {
+        const unsigned char *r = w + row * q4_row_bytes<TYPE>(cols);
+        for (unsigned ch = t0; ch < cols / V; ch += TPR) {
+            #pragma unroll
+            for (unsigned t = 0; t < Q4_MAXT; ++t)
+                if (t < T) sums[t] += q4_chunk<TYPE>(r, cols, ch, x + static_cast<unsigned long long>(t) * xStride);
+        }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < Q4_MAXT; ++t)
+        for (unsigned width = 16; width; width /= 2) sums[t] += __shfl_xor_sync(0xffffffffu, sums[t], width);
+    if (TPR == 32) {
+        if (lane == 0 && row < rows) {
+            #pragma unroll
+            for (unsigned t = 0; t < Q4_MAXT; ++t) if (t < T) y[static_cast<unsigned long long>(t) * yStride + row] = sums[t];
+        }
+        return;
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (unsigned t = 0; t < Q4_MAXT; ++t) partial[warp][t] = sums[t];
+    }
+    __syncthreads();
+    if (t0 < T && row < rows) {
+        // thread t0 of the row's group writes token t0
+        float total = 0.0f;
+        const unsigned first = (threadIdx.x / TPR) * (TPR / 32);
+        for (unsigned i = 0; i < TPR / 32; ++i) total += partial[first + i][t0];
+        y[static_cast<unsigned long long>(t0) * yStride + row] = total;
+    }
+}
+
+#define Q4_MM(NAME, TYPE, TPR) \
+extern "C" __global__ void NAME(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols, unsigned T, \
+    unsigned xStride, unsigned yStride) { q4_mm<TYPE, TPR>(w, x, y, rows, cols, T, xStride, yStride); }
+Q4_MM(qwen4_mm_q8r_32, 0, 32)
+Q4_MM(qwen4_mm_q8r_128, 0, 128)
+Q4_MM(qwen4_mm_q8r_256, 0, 256)
+Q4_MM(qwen4_mm_bf16_32, 1, 32)
+Q4_MM(qwen4_mm_bf16_128, 1, 128)
+Q4_MM(qwen4_mm_bf16_256, 1, 256)
+Q4_MM(qwen4_mm_f32_32, 2, 32)
+Q4_MM(qwen4_mm_f32_128, 2, 128)
+Q4_MM(qwen4_mm_f32_256, 2, 256)
+
+// res[t][c][i] = emb[t][i].
+extern "C" __global__ void qwen4_hc_init_b(const float *emb, float *res, unsigned n, unsigned hc, unsigned T, unsigned embStride) {
+    const unsigned long long item = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned long long per = static_cast<unsigned long long>(n) * hc;
+    if (item >= per * T) return;
+    const unsigned t = item / per, i = (item % per) % n;
+    res[item] = emb[static_cast<unsigned long long>(t) * embStride + i];
+}
+
+// qwen4_hc_post_norm for token blockIdx.y: res [T][hc][n], block [T][n], inject token stride injStride, xn [T][hc][n].
+extern "C" __global__ void qwen4_hc_post_norm_b(float *res, const float *block, const float *inject, const float *w, float *xn,
+    float scale, unsigned n, float eps, unsigned flags, unsigned hc, unsigned injStride) {
+    __shared__ float scratch[33];
+    const unsigned t = blockIdx.y;
+    const unsigned long long base = (static_cast<unsigned long long>(t) * hc + blockIdx.x) * n;
+    const float *blk = block + static_cast<unsigned long long>(t) * n;
+    const float g = (flags & 1u) ? q4_sigmoid(inject[static_cast<unsigned long long>(t) * injStride + blockIdx.x] * scale) * 2.0f : 0.0f;
+    float sum = 0.0f;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = res[base + i];
+        if (flags & 1u) {
+            v = v + blk[i] * g;
+            res[base + i] = v;
+        }
+        sum = fmaf(v, v, sum);
+    }
+    if (!(flags & 2u)) return;
+    const float inv = 1.0f / sqrtf(q4_block_sum(sum, scratch) / float(n) + eps);
+    const unsigned long long wbase = static_cast<unsigned long long>(blockIdx.x) * n;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) xn[base + i] = (res[base + i] * inv) * w[wbase + i];
+}
+
+// qwen4_hc_up_pre for token blockIdx.y: lo token stride loStride, xn [T][hc][n], mixed [T][n].
+template <int TYPE>
+static __device__ __forceinline__ void q4_hc_up_pre_b(const unsigned char *w, const float *lo, const float *xn, float *mixed,
+    unsigned n, unsigned cols, float scale, unsigned loStride) {
+    const unsigned t = blockIdx.y;
+    q4_hc_up_pre<TYPE>(w, lo + static_cast<unsigned long long>(t) * loStride, xn + static_cast<unsigned long long>(t) * 4 * n,
+        mixed + static_cast<unsigned long long>(t) * n, n, cols, scale);
+}
+extern "C" __global__ void qwen4_hc_up_pre_b_q8r(const unsigned char *w, const float *lo, const float *xn, float *mixed, unsigned n,
+    unsigned cols, float scale, unsigned loStride) { q4_hc_up_pre_b<0>(w, lo, xn, mixed, n, cols, scale, loStride); }
+extern "C" __global__ void qwen4_hc_up_pre_b_bf16(const unsigned char *w, const float *lo, const float *xn, float *mixed, unsigned n,
+    unsigned cols, float scale, unsigned loStride) { q4_hc_up_pre_b<1>(w, lo, xn, mixed, n, cols, scale, loStride); }
+
+// Rows of n with the weight row blockIdx.x % wrows: the [hc] grouped norms over T tokens.
+extern "C" __global__ void qwen4_rmsnorm_rows_b(const float *x, const float *w, float *y, unsigned n, float eps, unsigned wrows) {
+    __shared__ float scratch[33];
+    const unsigned long long base = static_cast<unsigned long long>(blockIdx.x) * n;
+    const unsigned long long wbase = static_cast<unsigned long long>(blockIdx.x % wrows) * n;
+    float sum = 0.0f;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) { float v = x[base + i]; sum = fmaf(v, v, sum); }
+    const float scale = 1.0f / sqrtf(q4_block_sum(sum, scratch) / float(n) + eps);
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) y[base + i] = (x[base + i] * scale) * w[wbase + i];
+}
+
+// The causal conv over T tokens in order: out[t][ch] = silu(sum of the kernel over the history and x[0..t]); the history
+// keeps the last kern - 1 of x[0..commit) (unchanged when commit is 0).
+extern "C" __global__ void qwen4_conv_silu_b(const float *x, float *hist, const float *w, float *out, unsigned channels, unsigned kern,
+    unsigned T, unsigned xStride, unsigned outStride, unsigned commit) {
+    const unsigned ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= channels) return;
+    const unsigned h = kern - 1;
+    float *row = hist + static_cast<unsigned long long>(ch) * h;
+    const float *wr = w + static_cast<unsigned long long>(ch) * kern;
+    float window[16];
+    for (unsigned k = 0; k < h; ++k) window[k] = row[k];
+    for (unsigned t = 0; t < T; ++t) {
+        const float current = x[static_cast<unsigned long long>(t) * xStride + ch];
+        float sum = 0.0f;
+        for (unsigned k = 0; k < h; ++k) sum += window[k] * wr[k];
+        sum += current * wr[h];
+        out[static_cast<unsigned long long>(t) * outStride + ch] = q4_silu(sum);
+        for (unsigned k = 0; k + 1 < h; ++k) window[k] = window[k + 1];
+        if (h) window[h - 1] = current;
+        if (t + 1 == commit) for (unsigned k = 0; k < h; ++k) row[k] = window[k];
+    }
+}
+
+// qwen4_gdn_step over T tokens in order, the state rows in registers; written back after token commit - 1 (not when
+// commit is 0). conv, ba and out have token strides.
+extern "C" __global__ void __launch_bounds__(256) qwen4_gdn_step_b(const float *conv, float *state, const float *ba,
+    const float *dtBias, const float *ssmA, float *out, unsigned nk, unsigned nv, unsigned T, unsigned convStride,
+    unsigned baStride, unsigned outStride, unsigned commit) {
+    const unsigned dk = 128;
+    __shared__ __align__(16) float qs[128];
+    __shared__ __align__(16) float ks[128];
+    __shared__ float scratch[33];
+    const unsigned h = blockIdx.x, kh = h % nk;
+    const unsigned t0 = threadIdx.x, warp = t0 / 32, lane = t0 % 32;
+    float *head = state + static_cast<unsigned long long>(h) * dk * dk;
+    float4 rows4[4];
+    for (unsigned r = 0; r < 4; ++r) {
+        const unsigned j = blockIdx.y * 32 + warp * 4 + r;
+        rows4[r] = reinterpret_cast<const float4 *>(head + static_cast<unsigned long long>(j) * dk)[lane];
+    }
+    const float eps = 1e-6f / float(dk);
+    const float inv = 1.0f / sqrtf(float(dk));
+    for (unsigned t = 0; t < T; ++t) {
+        const float *c = conv + static_cast<unsigned long long>(t) * convStride;
+        const float *qsrc = c + static_cast<unsigned long long>(kh) * dk;
+        const float *ksrc = c + static_cast<unsigned long long>(nk + kh) * dk;
+        const float *vsrc = c + static_cast<unsigned long long>(2 * nk) * dk + static_cast<unsigned long long>(h) * dk;
+        const float qv = t0 < dk ? qsrc[t0] : 0.0f;
+        const float kv = t0 < dk ? ksrc[t0] : 0.0f;
+        const float qsum = q4_block_sum(qv * qv, scratch);
+        const float ksum = q4_block_sum(kv * kv, scratch);
+        __syncthreads();
+        if (t0 < dk) {
+            qs[t0] = (qv * (1.0f / sqrtf(qsum / float(dk) + eps))) * inv;
+            ks[t0] = (kv * (1.0f / sqrtf(ksum / float(dk) + eps))) * inv;
+        }
+        __syncthreads();
+        const float *bat = ba + static_cast<unsigned long long>(t) * baStride;
+        const float alpha = bat[nv + h] + dtBias[h];
+        const float decay = expf((alpha > 20.0f ? alpha : log1pf(expf(alpha))) * ssmA[h]);
+        const float b = q4_sigmoid(bat[h]);
+        const float4 k4 = reinterpret_cast<const float4 *>(ks)[lane];
+        const float4 q4 = reinterpret_cast<const float4 *>(qs)[lane];
+        for (unsigned r = 0; r < 4; ++r) {
+            const unsigned j = blockIdx.y * 32 + warp * 4 + r;
+            float4 m = rows4[r];
+            m.x *= decay; m.y *= decay; m.z *= decay; m.w *= decay;
+            float dot = m.x * k4.x + m.y * k4.y + m.z * k4.z + m.w * k4.w;
+            for (unsigned width = 16; width; width /= 2) dot += __shfl_xor_sync(0xffffffffu, dot, width);
+            const float delta = (vsrc[j] - dot) * b;
+            m.x = fmaf(k4.x, delta, m.x); m.y = fmaf(k4.y, delta, m.y); m.z = fmaf(k4.z, delta, m.z); m.w = fmaf(k4.w, delta, m.w);
+            rows4[r] = m;
+            float o = m.x * q4.x + m.y * q4.y + m.z * q4.z + m.w * q4.w;
+            for (unsigned width = 16; width; width /= 2) o += __shfl_xor_sync(0xffffffffu, o, width);
+            if (lane == 0) out[static_cast<unsigned long long>(t) * outStride + static_cast<unsigned long long>(h) * dk + j] = o * inv;
+        }
+        if (t + 1 == commit) {
+            for (unsigned r = 0; r < 4; ++r) {
+                const unsigned j = blockIdx.y * 32 + warp * 4 + r;
+                reinterpret_cast<float4 *>(head + static_cast<unsigned long long>(j) * dk)[lane] = rows4[r];
+            }
+        }
+    }
+}
+
+// qwen4_gdn_out for token blockIdx.y.
+extern "C" __global__ void qwen4_gdn_out_b(float *o, const float *w, const float *z, unsigned dk, float eps, unsigned oStride,
+    unsigned zStride) {
+    __shared__ float scratch[33];
+    const unsigned long long at = static_cast<unsigned long long>(blockIdx.y) * oStride + static_cast<unsigned long long>(blockIdx.x) * dk + threadIdx.x;
+    const unsigned long long zt = static_cast<unsigned long long>(blockIdx.y) * zStride + static_cast<unsigned long long>(blockIdx.x) * dk + threadIdx.x;
+    const float x = o[at];
+    const float inv = 1.0f / sqrtf(q4_block_sum(x * x, scratch) / float(dk) + eps);
+    o[at] = (x * inv) * w[threadIdx.x] / (1.0f + expf(-z[zt]));
+}
+
+// NeoX rotation of the first ropeDim values of each of nHeads heads of token blockIdx.y, at position step[1] + t.
+extern "C" __global__ void qwen4_rope_b(float *x, const unsigned *step, unsigned nHeads, unsigned headDim, unsigned ropeDim,
+    float freqBase, unsigned xStride) {
+    const unsigned long long item = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned pairs = ropeDim / 2;
+    if (item >= static_cast<unsigned long long>(nHeads) * pairs) return;
+    const unsigned head = item / pairs, pair = item % pairs;
+    float *row = x + static_cast<unsigned long long>(blockIdx.y) * xStride + static_cast<unsigned long long>(head) * headDim;
+    const float theta = float(step[1] + blockIdx.y) / powf(freqBase, float(pair) / float(pairs));
+    float sn, cs;
+    sincosf(theta, &sn, &cs);
+    const float a = row[pair], b = row[pair + pairs];
+    row[pair] = a * cs - b * sn;
+    row[pair + pairs] = a * sn + b * cs;
+}
+
+// qwen4_idx_store for T tokens in order (one block of dim threads), so a block completed inside the batch pools the
+// keys stored before it.
+extern "C" __global__ void qwen4_idx_store_b(const float *kraw, unsigned short *raw, unsigned short *pooled, const float *norm,
+    const unsigned *step, unsigned dim, unsigned ratio, unsigned ropeDim, float freqBase, float eps, unsigned T, unsigned kStride) {
+    __shared__ float scratch[33];
+    __shared__ float vals[256];
+    const unsigned t0 = threadIdx.x;
+    for (unsigned t = 0; t < T; ++t) {
+        const unsigned pos = step[1] + t;
+        raw[static_cast<unsigned long long>(pos) * dim + t0] = q4_to_half(kraw[static_cast<unsigned long long>(t) * kStride + t0]);
+        if ((pos + 1) % ratio != 0) continue;
+        const unsigned first = pos + 1 - ratio;
+        float sum = 0.0f;
+        for (unsigned r = 0; r < ratio; ++r) sum += q4_from_half(raw[static_cast<unsigned long long>(first + r) * dim + t0]);
+        const float mean = sum * (1.0f / float(ratio));
+        const float squares = q4_block_sum(mean * mean, scratch);
+        const float y = mean * (1.0f / sqrtf(squares / float(dim) + eps)) * norm[t0];
+        __syncthreads();
+        vals[t0] = y;
+        __syncthreads();
+        float out = y;
+        const unsigned pairs = ropeDim / 2;
+        if (t0 < ropeDim) {
+            const unsigned pair = t0 % pairs;
+            const float theta = float(first) / powf(freqBase, float(pair) / float(pairs));
+            float sn, cs;
+            sincosf(theta, &sn, &cs);
+            const float a = vals[pair], b = vals[pair + pairs];
+            out = t0 < pairs ? a * cs - b * sn : a * sn + b * cs;
+        }
+        pooled[static_cast<unsigned long long>(pos / ratio) * dim + t0] = q4_to_half(out);
+    }
+}
+
+// qwen4_idx_score for token blockIdx.y (query token stride qStride, scores [T][scoreStride]).
+extern "C" __global__ void qwen4_idx_score_b(const float *q, const unsigned short *pooled, float *score, const unsigned *step,
+    unsigned nHeads, unsigned dim, unsigned ratio, unsigned budget, float scale, unsigned qStride, unsigned scoreStride) {
+    const unsigned t = blockIdx.y;
+    const unsigned visible = (step[1] + t + 1) / ratio;
+    if (visible <= budget) return;
+    const unsigned block = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (block >= visible) return;
+    const unsigned short *key = pooled + static_cast<unsigned long long>(block) * dim;
+    const float *qt = q + static_cast<unsigned long long>(t) * qStride;
+    float k[8];
+    #pragma unroll
+    for (unsigned i = 0; i < 8; ++i) k[i] = lane + 32 * i < dim ? q4_from_half(key[lane + 32 * i]) : 0.0f;
+    float total = 0.0f;
+    for (unsigned hh = 0; hh < nHeads; ++hh) {
+        const float *qh = qt + static_cast<unsigned long long>(hh) * dim;
+        float dot = 0.0f;
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) if (lane + 32 * i < dim) dot = fmaf(qh[lane + 32 * i], k[i], dot);
+        for (unsigned width = 16; width; width /= 2) dot += __shfl_xor_sync(0xffffffffu, dot, width);
+        total += fmaxf(dot, 0.0f);
+    }
+    if (lane == 0) score[static_cast<unsigned long long>(t) * scoreStride + block] = total * scale;
+}
+
+// qwen4_idx_select for token blockIdx.x (scores [T][scoreStride], selections [T][selStride]).
+extern "C" __global__ void qwen4_idx_select_b(const float *scores, unsigned *sels, const unsigned *step, unsigned ratio, unsigned budget,
+    unsigned scoreStride, unsigned selStride) {
+    __shared__ unsigned histogram[256];
+    __shared__ unsigned prefix, mask, want, taken, ties;
+    const unsigned tok = blockIdx.x;
+    const float *score = scores + static_cast<unsigned long long>(tok) * scoreStride;
+    unsigned *sel = sels + static_cast<unsigned long long>(tok) * selStride;
+    const unsigned pos = step[1] + tok, visible = (pos + 1) / ratio, t = threadIdx.x;
+    if (visible <= budget) {
+        if (t == 0) sel[0] = 0;
+        return;
+    }
+    if (t == 0) {
+        prefix = 0;
+        mask = 0;
+        want = budget;
+        taken = 0;
+        ties = 0;
+    }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (unsigned i = t; i < 256; i += blockDim.x) histogram[i] = 0;
+        __syncthreads();
+        for (unsigned i = t; i < visible; i += blockDim.x) {
+            const unsigned bits = __float_as_uint(score[i]);
+            if ((bits & mask) == prefix) atomicAdd(&histogram[(bits >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (t == 0) {
+            unsigned above = 0;
+            for (int digit = 255; digit >= 0; --digit) {
+                if (above + histogram[digit] >= want) {
+                    want -= above;
+                    prefix |= static_cast<unsigned>(digit) << shift;
+                    mask |= 255u << shift;
+                    break;
+                }
+                above += histogram[digit];
+            }
+        }
+        __syncthreads();
+    }
+    for (unsigned i = t; i < visible; i += blockDim.x) {
+        const unsigned bits = __float_as_uint(score[i]);
+        bool keep = bits > prefix;
+        if (bits == prefix) keep = atomicAdd(&ties, 1u) < want;
+        if (keep) {
+            const unsigned slot = atomicAdd(&taken, 1u);
+            for (unsigned r = 0; r < ratio; ++r) sel[1 + slot * ratio + r] = i * ratio + r;
+        }
+    }
+    const unsigned tail = (pos + 1) % ratio;
+    if (t < tail) sel[1 + budget * ratio + t] = pos - t;
+    if (t == 0) sel[0] = budget * ratio + tail;
+}
+
+// The routed experts of T tokens: slot s (of nUsed * T) is expert ids[s] for token s / nUsed, x token stride xStride.
+extern "C" __global__ void __launch_bounds__(128) qwen4_q4k_gate_up_b(const unsigned char *gate, const unsigned char *up,
+    const float *x, float *act, unsigned rows, unsigned cols, const unsigned *ids, unsigned long long gateStride,
+    unsigned long long upStride, unsigned nUsed, unsigned xStride) {
+    const unsigned row = blockIdx.x * 4 + threadIdx.x / 32;
+    const unsigned slot = blockIdx.y;
+    if (row >= rows) return;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned blocks = cols / 256;
+    const unsigned long long expert = ids[slot];
+    const unsigned long long rowOffset = static_cast<unsigned long long>(row) * blocks * 144;
+    const float *xs = x + static_cast<unsigned long long>(slot / nUsed) * xStride;
+    float g = q4k_row_dot(gate + expert * gateStride + rowOffset, xs, blocks, lane);
+    float u = q4k_row_dot(up + expert * upStride + rowOffset, xs, blocks, lane);
+    for (unsigned width = 16; width; width /= 2) {
+        g += __shfl_xor_sync(0xffffffffu, g, width);
+        u += __shfl_xor_sync(0xffffffffu, u, width);
+    }
+    if (lane == 0) act[static_cast<unsigned long long>(slot) * rows + row] = g / (1.0f + expf(-g)) * u;
+}
+
+// qwen4_moe_route for token blockIdx.x (logits token stride logitStride; ids and weights [T][k]).
+extern "C" __global__ void qwen4_moe_route_b(const float *logits, unsigned nExpert, unsigned k, unsigned *ids, float *weights,
+    unsigned logitStride) {
+    __shared__ float p[256];
+    __shared__ float scratch[33];
+    __shared__ float bestV[8];
+    __shared__ unsigned bestI[8];
+    const unsigned t = threadIdx.x;
+    const float *lg = logits + static_cast<unsigned long long>(blockIdx.x) * logitStride;
+    unsigned *id = ids + blockIdx.x * k;
+    float *wt = weights + blockIdx.x * k;
+    float v = t < nExpert ? lg[t] : __int_as_float(0xff800000);
+    float m = v;
+    for (unsigned width = 16; width; width /= 2) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, width));
+    if (t % 32 == 0) scratch[t / 32] = m;
+    __syncthreads();
+    if (t == 0) { float x = scratch[0]; for (unsigned i = 1; i < blockDim.x / 32; ++i) x = fmaxf(x, scratch[i]); scratch[32] = x; }
+    __syncthreads();
+    const float mx = scratch[32];
+    const float e = t < nExpert ? expf(v - mx) : 0.0f;
+    const float total = q4_block_sum(e, scratch);
+    p[t] = t < nExpert ? e / total : -1.0f;
+    __syncthreads();
+    float chosen = 0.0f;
+    for (unsigned slot = 0; slot < k; ++slot) {
+        float bv = p[t];
+        unsigned bi = t;
+        for (unsigned width = 16; width; width /= 2) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, width);
+            const unsigned oi = __shfl_xor_sync(0xffffffffu, bi, width);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (t % 32 == 0) { bestV[t / 32] = bv; bestI[t / 32] = bi; }
+        __syncthreads();
+        if (t == 0) {
+            float wv = bestV[0]; unsigned wi = bestI[0];
+            for (unsigned i = 1; i < blockDim.x / 32; ++i)
+                if (bestV[i] > wv || (bestV[i] == wv && bestI[i] < wi)) { wv = bestV[i]; wi = bestI[i]; }
+            id[slot] = wi;
+            wt[slot] = wv;
+            chosen += wv;
+            p[wi] = -2.0f;
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        const float sum = fmaxf(chosen, 6.103515625e-5f);
+        for (unsigned slot = 0; slot < k; ++slot) wt[slot] = wt[slot] / sum;
+    }
+}
+
+// out[t][r] = sum over i of weights[t][i] * down[t * nUsed + i][r] + shared[t][r] * sigmoid(gate[t]): the routed
+// experts' mix and the gated shared expert (moe_combine then qwen4_shexp_add), for token blockIdx.y.
+extern "C" __global__ void qwen4_moe_out_b(const float *down, const float *weights, const float *shared, const float *gateLogit,
+    float *out, unsigned rows, unsigned nUsed, unsigned sharedStride, unsigned gateStride, unsigned outStride) {
+    const unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned t = blockIdx.y;
+    if (r >= rows) return;
+    float sum = 0.0f;
+    for (unsigned i = 0; i < nUsed; ++i)
+        sum += weights[t * nUsed + i] * down[(static_cast<unsigned long long>(t) * nUsed + i) * rows + r];
+    out[static_cast<unsigned long long>(t) * outStride + r] =
+        sum + shared[static_cast<unsigned long long>(t) * sharedStride + r] * q4_sigmoid(gateLogit[static_cast<unsigned long long>(t) * gateStride]);
+}
+
+// out[t][i] = silu(x[t][i]) * x[t][half + i]: the shared expert's gate and up, filled by one matmul as [gate | up].
+extern "C" __global__ void qwen4_silu_pair_b(const float *x, float *out, unsigned half, unsigned xStride, unsigned outStride) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= half) return;
+    const float *xt = x + static_cast<unsigned long long>(blockIdx.y) * xStride;
+    const float g = xt[i];
+    out[static_cast<unsigned long long>(blockIdx.y) * outStride + i] = g / (1.0f + expf(-g)) * xt[half + i];
+}
+
+// qwen4_ple_gate for token blockIdx.y: keyn, queryn, gated [T][hc][n]; value [T][n].
+extern "C" __global__ void qwen4_ple_gate_b(const float *keyn, const float *queryn, const float *value, float *gated, unsigned n,
+    unsigned hc) {
+    __shared__ float scratch[33];
+    const unsigned t = blockIdx.y;
+    const unsigned long long base = (static_cast<unsigned long long>(t) * hc + blockIdx.x) * n;
+    const float *val = value + static_cast<unsigned long long>(t) * n;
+    float sum = 0.0f;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) sum += keyn[base + i] * queryn[base + i];
+    float s = q4_block_sum(sum, scratch) * (1.0f / sqrtf(float(n)));
+    const float sgn = s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f);
+    const float gate = q4_sigmoid(sgn * sqrtf(fmaxf(fabsf(s), 1e-6f)));
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) gated[base + i] = val[i] * gate;
+}
+
+// qwen4_ple_conv over T tokens in order (normalized, gated, res [T][channels]); the history keeps tokens [0, commit).
+extern "C" __global__ void qwen4_ple_conv_b(const float *normalized, float *hist, const unsigned short *w, const float *gated,
+    float *res, unsigned channels, unsigned kern, unsigned dil, unsigned T, unsigned commit) {
+    const unsigned ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= channels) return;
+    const unsigned h = (kern - 1) * dil;
+    float *row = hist + static_cast<unsigned long long>(ch) * h;
+    float window[32];
+    for (unsigned k = 0; k < h; ++k) window[k] = row[k];
+    for (unsigned t = 0; t < T; ++t) {
+        const unsigned long long at = static_cast<unsigned long long>(t) * channels + ch;
+        const float current = normalized[at];
+        float sum = 0.0f;
+        for (unsigned k = 0; k + 1 < kern; ++k) sum += q4_bf16(w, static_cast<unsigned long long>(ch) * kern + k) * window[k * dil];
+        sum += q4_bf16(w, static_cast<unsigned long long>(ch) * kern + kern - 1) * current;
+        for (unsigned k = 0; k + 1 < h; ++k) window[k] = window[k + 1];
+        if (h) window[h - 1] = current;
+        res[at] = res[at] + (gated[at] + q4_silu(sum));
+        if (t + 1 == commit) for (unsigned k = 0; k < h; ++k) row[k] = window[k];
+    }
+}
+"""
+
+val kernelQwen4AttnBatch = kernelQwen4AttentionStep + "\n" + """
+// qwen4_attn_prep for token blockIdx.y at position step[1] + t (qfull, k, v, q, qgate token strides).
+extern "C" __global__ void qwen4_attn_prep_b(const float *qfull, const float *k, const float *v, const float *qNorm, const float *kNorm,
+    float *q, float *qgate, kv_element *kCache, kv_element *vCache, const unsigned *step, unsigned nHead, unsigned nKvHead,
+    unsigned dim, unsigned ropeDim, float freqBase, float eps, unsigned maxCtx, unsigned qfullStride, unsigned kvStride, unsigned qStride) {
+    __shared__ float sums[8];
+    __shared__ float vals[256];
+    const unsigned tok = blockIdx.y;
+    const unsigned t = threadIdx.x, pos = step[1] + tok;
+    const bool isQ = blockIdx.x < nHead;
+    const unsigned h = isQ ? blockIdx.x : blockIdx.x - nHead;
+    float x;
+    if (isQ) {
+        const unsigned long long base = static_cast<unsigned long long>(tok) * qfullStride + static_cast<unsigned long long>(h) * 2 * dim;
+        x = qfull[base + t];
+        qgate[static_cast<unsigned long long>(tok) * qStride + static_cast<unsigned long long>(h) * dim + t] = qfull[base + dim + t];
+    } else {
+        x = k[static_cast<unsigned long long>(tok) * kvStride + static_cast<unsigned long long>(h) * dim + t];
+    }
+    float sum = x * x;
+    for (unsigned width = 16; width; width /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, width);
+    if (t % 32 == 0) sums[t / 32] = sum;
+    __syncthreads();
+    float total = 0.0f;
+    for (unsigned i = 0; i < blockDim.x / 32; ++i) total += sums[i];
+    const float y = (x * (1.0f / sqrtf(total / float(dim) + eps))) * (isQ ? qNorm : kNorm)[t];
+    vals[t] = y;
+    __syncthreads();
+    float out = y;
+    const unsigned pairs = ropeDim / 2;
+    if (t < ropeDim) {
+        const unsigned pair = t % pairs;
+        const float theta = float(pos) / powf(freqBase, float(pair) / float(pairs));
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        const float a = vals[pair], b = vals[pair + pairs];
+        out = t < pairs ? a * cs - b * sn : a * sn + b * cs;
+    }
+    if (isQ) {
+        q[static_cast<unsigned long long>(tok) * qStride + static_cast<unsigned long long>(h) * dim + t] = out;
+    } else {
+        const unsigned long long at = (static_cast<unsigned long long>(h) * KV_STRIDE(maxCtx) + KV_SLOT(pos)) * dim + t;
+        kv_put(kCache, at, out);
+        kv_put(vCache, at, v[static_cast<unsigned long long>(tok) * kvStride + static_cast<unsigned long long>(h) * dim + t]);
+    }
+}
+
+// qwen4_attention_sel for token blockIdx.y at position step[1] + t (q, out token stride qStride; sels [T][selStride]).
+extern "C" __global__ void qwen4_attention_sel_b(
+    const float *q, const kv_element *k, const kv_element *v, float *out, const unsigned *step, const unsigned *sels,
+    unsigned nHead, unsigned nKvHead, unsigned dim, unsigned maxCtx, float scale, unsigned qStride, unsigned selStride, unsigned useSel) {
+    const unsigned tok = blockIdx.y;
+    const unsigned pos = step[1] + tok;
+    if (pos >= maxCtx) return;
+    const float *qt = q + static_cast<unsigned long long>(tok) * qStride;
+    float *ot = out + static_cast<unsigned long long>(tok) * qStride;
+    const unsigned *sel = sels + static_cast<unsigned long long>(tok) * selStride;
+    const unsigned count = useSel ? sel[0] : 0;
+    if (count == 0) {
+        attention<false>(qt, k, v, nullptr, ot, nHead, nKvHead, dim, 0, pos, 0, 0, maxCtx, scale);
+        return;
+    }
+    const unsigned head = blockIdx.x;
+    const unsigned warp = threadIdx.x / 32;
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned kvHead = head / (nHead / nKvHead);
+    const unsigned long long cacheBase = static_cast<unsigned long long>(kvHead) * KV_STRIDE(maxCtx) * dim;
+    const unsigned long long headBase = static_cast<unsigned long long>(head) * dim;
+    const float *query = qt + headBase;
+    __shared__ float warpMax[8];
+    __shared__ float warpSum[8];
+    __shared__ float partials[8][256];
+    __shared__ float weights[8];
+    __shared__ float denominator;
+    float accumulated[8] = {};
+    float m = -__int_as_float(0x7f800000);
+    float total = 0.0f;
+    for (unsigned i = warp; i < count; i += 8) {
+        const unsigned long long base = cacheBase + KV_SLOT(static_cast<unsigned long long>(sel[1 + i])) * dim;
+        float score = 0.0f;
+        #pragma unroll
+        for (unsigned e = 0; e < 8; ++e) {
+            const unsigned index = lane + e * 32;
+            if (index < dim) score = fmaf(query[index], kv_load(k, base + index), score);
+        }
+        for (unsigned width = 16; width; width /= 2) score += __shfl_down_sync(0xffffffffu, score, width);
+        score = __shfl_sync(0xffffffffu, score, 0) * scale;
+        const float next = fmaxf(m, score);
+        const float history = total == 0.0f ? 0.0f : expf(m - next);
+        const float current = expf(score - next);
+        total = total * history + current;
+        m = next;
+        #pragma unroll
+        for (unsigned e = 0; e < 8; ++e) {
+            const unsigned index = lane + e * 32;
+            if (index < dim) accumulated[e] = fmaf(current, kv_load(v, base + index), accumulated[e] * history);
+        }
+    }
+    if (lane == 0) {
+        warpSum[warp] = total;
+        warpMax[warp] = m;
+    }
+    #pragma unroll
+    for (unsigned e = 0; e < 8; ++e) {
+        const unsigned index = lane + e * 32;
+        if (index < dim) partials[warp][index] = accumulated[e];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float largest = warpMax[0];
+        for (unsigned i = 0; i < 8; ++i) largest = fmaxf(largest, warpMax[i]);
+        float sum = 0.0f;
+        for (unsigned i = 0; i < 8; ++i) {
+            const float weight = warpSum[i] == 0.0f ? 0.0f : expf(warpMax[i] - largest);
+            weights[i] = weight;
+            sum = fmaf(weight, warpSum[i], sum);
+        }
+        denominator = sum;
+    }
+    __syncthreads();
+    if (threadIdx.x < dim) {
+        float weighted = 0.0f;
+        for (unsigned i = 0; i < 8; ++i) weighted = fmaf(weights[i], partials[i][threadIdx.x], weighted);
+        ot[headBase + threadIdx.x] = weighted / denominator;
+    }
+}
+"""

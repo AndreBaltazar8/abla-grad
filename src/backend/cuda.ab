@@ -34,6 +34,7 @@ import "../kernels/abla_q8.ab"
 import "abla/kernel"
 import "../kernels/rope.ab"
 import "../kernels/qwen4.ab"
+import "../kernels/qwen4_batch.ab"
 import "../kernels/attention_decode.ab"
 import "../kernels/prefill_matmul.ab"
 import "../kernels/prefill_nvfp4_i8.ab"
@@ -789,6 +790,62 @@ private fun q4GateUpShape(args: KernelArgs, problem: array<int>): bool =
 private fun q4GdnOutShape(args: KernelArgs, problem: array<int>): bool = problem[0] > 0 && args.words[3] == 128
 private fun q4AttnPrepShape(args: KernelArgs, problem: array<int>): bool =
     problem[0] == args.words[10] + args.words[11] && args.words[12] == 256 && args.words[13] % 2 == 0 && args.words[13] <= args.words[12]
+// The batched Qwen4 kernels (src/kernels/qwen4_batch.ab): T tokens, 1 <= T <= 8.
+private fun q4T(t: int): bool = t >= 1 && t <= 8
+private fun q4MmShape(args: KernelArgs, problem: array<int>): bool =
+    q4MvShape(args, problem) && q4T(args.words[5]) && args.words[6] % 4 == 0
+private val q4MmArgs = [q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4U]
+private fun q4Any(args: KernelArgs, problem: array<int>): bool = problem[0] > 0
+private fun q4Tokens2(args: KernelArgs, problem: array<int>): bool = q4T(problem[1])
+private val cudaQwen4BatchKernels = [
+    CudaKernelSpec("qwen4_mm_q8r_32", kernelQwen4Batch, 8, 256, q4MmArgs, q4MmShape),
+    CudaKernelSpec("qwen4_mm_q8r_128", kernelQwen4Batch, 2, 256, q4MmArgs, q4MmShape),
+    CudaKernelSpec("qwen4_mm_q8r_256", kernelQwen4Batch, 1, 256, q4MmArgs, q4MmShape),
+    CudaKernelSpec("qwen4_mm_bf16_32", kernelQwen4Batch, 8, 256, q4MmArgs, q4MmShape),
+    CudaKernelSpec("qwen4_mm_bf16_128", kernelQwen4Batch, 2, 256, q4MmArgs, q4MmShape),
+    CudaKernelSpec("qwen4_mm_bf16_256", kernelQwen4Batch, 1, 256, q4MmArgs, q4MmShape),
+    CudaKernelSpec("qwen4_mm_f32_32", kernelQwen4Batch, 8, 256, q4MmArgs, q4MmShape),
+    CudaKernelSpec("qwen4_mm_f32_128", kernelQwen4Batch, 2, 256, q4MmArgs, q4MmShape),
+    CudaKernelSpec("qwen4_mm_f32_256", kernelQwen4Batch, 1, 256, q4MmArgs, q4MmShape),
+    CudaKernelSpec("qwen4_hc_init_b", kernelQwen4Batch, 256, 256, [q4P, q4P, q4U, q4U, q4U, q4U],
+        { args, problem -> q4T(args.words[4]) && args.words[2] * args.words[3] * args.words[4] == problem[0] }),
+    CudaKernelSpec("qwen4_hc_post_norm_b", kernelQwen4Batch, 1, 1024, [q4P, q4P, q4P, q4P, q4P, q4F, q4U, q4F, q4U, q4U, q4U], q4Tokens2, 2),
+    CudaKernelSpec("qwen4_hc_up_pre_b_q8r", kernelQwen4Batch, 2, 256, [q4P, q4P, q4P, q4P, q4U, q4U, q4F, q4U],
+        { args, problem -> q4T(problem[1]) && args.words[4] == problem[0] && args.words[5] % 256 == 0 && args.words[5] <= 1024 }, 2),
+    CudaKernelSpec("qwen4_hc_up_pre_b_bf16", kernelQwen4Batch, 2, 256, [q4P, q4P, q4P, q4P, q4U, q4U, q4F, q4U],
+        { args, problem -> q4T(problem[1]) && args.words[4] == problem[0] && args.words[5] % 256 == 0 && args.words[5] <= 1024 }, 2),
+    CudaKernelSpec("qwen4_rmsnorm_rows_b", kernelQwen4Batch, 1, 256, [q4P, q4P, q4P, q4U, q4F, q4U], { args, problem -> problem[0] > 0 && args.words[5] > 0 }),
+    CudaKernelSpec("qwen4_conv_silu_b", kernelQwen4Batch, 256, 256, [q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4U, q4U],
+        { args, problem -> args.words[4] == problem[0] && args.words[5] >= 1 && args.words[5] <= 17 && q4T(args.words[6]) && args.words[9] <= args.words[6] }),
+    CudaKernelSpec("qwen4_gdn_step_b", kernelQwen4Batch, 1, 256, [q4P, q4P, q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4U, q4U, q4U],
+        { args, problem -> args.words[7] == problem[0] && problem[1] == 4 && args.words[6] > 0 && args.words[7] % args.words[6] == 0 &&
+            q4T(args.words[8]) && args.words[12] <= args.words[8] }, 2),
+    CudaKernelSpec("qwen4_gdn_out_b", kernelQwen4Batch, 1, 128, [q4P, q4P, q4P, q4U, q4F, q4U, q4U], { args, problem -> args.words[3] == 128 && q4T(problem[1]) }, 2),
+    CudaKernelSpec("qwen4_rope_b", kernelQwen4Batch, 128, 128, [q4P, q4P, q4U, q4U, q4U, q4F, q4U],
+        { args, problem -> q4T(problem[1]) && args.words[4] % 2 == 0 && args.words[4] <= args.words[3] && args.words[2] * (args.words[4] / 2) == problem[0] }, 2),
+    CudaKernelSpec("qwen4_idx_store_b", kernelQwen4Batch, 128, 128, [q4P, q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4F, q4F, q4U, q4U],
+        { args, problem -> problem[0] == 128 && args.words[5] == 128 && args.words[6] > 1 && q4T(args.words[10]) }),
+    CudaKernelSpec("qwen4_idx_score_b", kernelQwen4Batch, 8, 256, [q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4F, q4U, q4U],
+        { args, problem -> q4T(problem[1]) && args.words[5] > 0 && args.words[5] <= 256 && args.words[6] > 1 }, 2),
+    CudaKernelSpec("qwen4_idx_select_b", kernelQwen4Batch, 1, 1024, [q4P, q4P, q4P, q4U, q4U, q4U, q4U], { args, problem -> q4T(problem[0]) && args.words[3] > 1 }),
+    CudaKernelSpec("qwen4_q4k_gate_up_b", kernelQwen4Batch, 4, 128, [q4P, q4P, q4P, q4P, q4U, q4U, q4P, KERNEL_ARG_U64, KERNEL_ARG_U64, q4U, q4U],
+        { args, problem -> args.words[4] == problem[0] && args.words[5] % 256 == 0 && args.words[9] > 0 && problem[1] % args.words[9] == 0 &&
+            q4T(problem[1] / args.words[9]) && args.words[10] % 4 == 0 }, 2),
+    CudaKernelSpec("qwen4_moe_route_b", kernelQwen4Batch, 1, 256, [q4P, q4U, q4U, q4P, q4P, q4U],
+        { args, problem -> q4T(problem[0]) && args.words[1] > 0 && args.words[1] <= 256 && args.words[2] > 0 && args.words[2] <= args.words[1] }),
+    CudaKernelSpec("qwen4_moe_out_b", kernelQwen4Batch, 256, 256, [q4P, q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4U],
+        { args, problem -> args.words[5] == problem[0] && q4T(problem[1]) }, 2),
+    CudaKernelSpec("qwen4_silu_pair_b", kernelQwen4Batch, 256, 256, [q4P, q4P, q4U, q4U, q4U],
+        { args, problem -> args.words[2] == problem[0] && q4T(problem[1]) }, 2),
+    CudaKernelSpec("qwen4_ple_gate_b", kernelQwen4Batch, 1, 256, [q4P, q4P, q4P, q4P, q4U, q4U], q4Tokens2, 2),
+    CudaKernelSpec("qwen4_ple_conv_b", kernelQwen4Batch, 256, 256, [q4P, q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4U],
+        { args, problem -> args.words[5] == problem[0] && args.words[6] >= 1 && (args.words[6] - 1) * args.words[7] <= 32 && q4T(args.words[8]) }),
+    CudaKernelSpec("qwen4_attn_prep_b", kernelQwen4AttnBatch, 1, 256,
+        [q4P, q4P, q4P, q4P, q4P, q4P, q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4F, q4F, q4U, q4U, q4U, q4U],
+        { args, problem -> q4T(problem[1]) && problem[0] == args.words[10] + args.words[11] && args.words[12] == 256 && args.words[13] % 2 == 0 }, 2),
+    CudaKernelSpec("qwen4_attention_sel_b", kernelQwen4AttnBatch, 1, 256, [q4P, q4P, q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4F, q4U, q4U, q4U],
+        { args, problem -> q4T(problem[1]) && args.words[6] == problem[0] && args.words[7] > 0 && args.words[6] % args.words[7] == 0 && args.words[8] <= 256 }, 2)
+]
 private val cudaQwen4Kernels = [
     CudaKernelSpec("qwen4_mv_pair_silu_q8r", kernelQwen4, 2, 256, [q4P, q4P, q4P, q4P, q4U, q4U], q4PairShape),
     CudaKernelSpec("qwen4_mv_pair_silu_bf16", kernelQwen4, 2, 256, [q4P, q4P, q4P, q4P, q4U, q4U], q4PairShape),
@@ -1207,6 +1264,7 @@ private val cudaDecodeAttentionKernels = cudaDecodeAttentionSpecs()
 private fun cudaKernelSpec(name: string): CudaKernelSpec? {
     for (spec in cudaKernels) if (spec.name == name) return spec
     for (spec in cudaQwen4Kernels) if (spec.name == name) return spec
+    for (spec in cudaQwen4BatchKernels) if (spec.name == name) return spec
     for (spec in cudaPrefillKernels) if (spec.name == name) return spec
     for (spec in cudaDsparkKernels) if (spec.name == name) return spec
     for (spec in cudaRingKernels) if (spec.name == name) return spec
