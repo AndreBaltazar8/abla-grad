@@ -1,57 +1,122 @@
-// attention_rel_split_step + attention_rel_merge against attention_decode_rel_step (global and sliding-window, several positions and split counts).
+// attention_rel_split_step + attention_rel_merge against attention_decode_rel_step over every non-FP8 KV cache (f32,
+// f16, q8, the f32 and f16 sliding rings, and the ring's kernel for three query heads a KV head at 128 dimensions):
+// global and sliding-window, several positions (across the ring's end too), head shapes and split counts (1 to 64).
+// attention_rel_merge_gated against the merged output times sigmoid(gate) (FP64), and a step past the context, which
+// leaves the partials as they were.
 import "abla/io"
 import "abla/float"
 import "abla/float/text"
 import "abla/math"
 import "../../src/backend/backend.ab"
 import "../device_platform.ab"
+import "../../src/kernels/kv_layout.ab"
+import "attention_cache_support.ab"
 import "support.ab"
 
-fun check(var backend: Backend, pos: int, window: int, nSplit: int): bool {
-    val nHead = 6
-    val nKvHead = 2
-    val dim = 128
-    val maxCtx = 700
+fun near(a: f64, b: f64): bool = fabs(a - b) <= 0.00001 + fabs(a) * 0.00002
+
+fun ringSuffix(suffix: string): bool = suffix == "_ring" || suffix == "_ring_f16" || suffix == "_ring_f16_128"
+
+fun check(var backend: Backend, suffix: string, nHead: int, nKvHead: int, dim: int, maxCtx: int, pos: int, window: int,
+    nSplit: int): bool {
     val extent = 600
+    val slots = if (ringSuffix(suffix)) INKLING_KV_RING else maxCtx
+    val reference = "attention_decode_rel_step" + (if (suffix == "_ring_f16_128") "_ring_f16" else suffix)
+    val split = "attention_rel_split_step" + suffix
+    val label = "$split heads $nHead/$nKvHead dim $dim pos $pos window $window splits $nSplit"
     val q = uploadFloats(backend, testSignal(nHead * dim, 31)) ?? return false
-    val k = uploadFloats(backend, testSignal(nKvHead * maxCtx * dim, 32)) ?? return false
-    val v = uploadFloats(backend, testSignal(nKvHead * maxCtx * dim, 33)) ?? return false
+    val k = testKvCache(backend, nKvHead * slots * dim, 32, suffix) ?? return false
+    val v = testKvCache(backend, nKvHead * slots * dim, 33, suffix) ?? return false
     val table = uploadFloats(backend, testSignal(nHead * (extent + 1), 34)) ?? return false
     val expected = uploadFloats(backend, testSignal(nHead * dim, 35)) ?? return false
     val got = uploadFloats(backend, testSignal(nHead * dim, 36)) ?? return false
     val part = uploadFloats(backend, testSignal(nHead * nSplit * (dim + 2), 37)) ?? return false
     val step = uploadWords(backend, [0, pos, 0, 0]) ?? return false
     val scale: f32 = 0.088388
-    if (!backend.launch("attention_decode_rel_step", kernelArgs().pointer(q).pointer(k).pointer(v).pointer(table).pointer(expected).pointer(step)
+    if (!backend.launch(reference, kernelArgs().pointer(q).pointer(k).pointer(v).pointer(table).pointer(expected).pointer(step)
             .u32(nHead).u32(nKvHead).u32(dim).u32(window).u32(extent).u32(maxCtx).f32(scale), [nHead])) return false
-    if (!backend.launch("attention_rel_split_step", kernelArgs().pointer(q).pointer(k).pointer(v).pointer(table).pointer(part).pointer(step)
+    if (!backend.launch(split, kernelArgs().pointer(q).pointer(k).pointer(v).pointer(table).pointer(part).pointer(step)
             .u32(nHead).u32(nKvHead).u32(dim).u32(window).u32(extent).u32(maxCtx).f32(scale).u32(nSplit), [nHead * nSplit])) return false
     if (!backend.launch("attention_rel_merge", kernelArgs().pointer(part).pointer(got).u32(nHead).u32(dim).u32(nSplit), [nHead])) return false
     val e = downloadFloats(backend, expected, nHead * dim) ?? return false
     val g = downloadFloats(backend, got, nHead * dim) ?? return false
     for (i in 0 until nHead * dim) {
-        val a = f32ToF64(e[i])
-        val b = f32ToF64(g[i])
-        if (!(fabs(a - b) <= 0.00001 + fabs(a) * 0.00002)) {
-            println("pos $pos window $window splits $nSplit: output $i expected $a got $b")
+        if (!near(f32ToF64(e[i]), f32ToF64(g[i]))) {
+            println("$label: output $i expected ${e[i]} got ${g[i]}")
+            return false
+        }
+    }
+    val gateValues = testSignal(nHead * dim, 38)
+    val gate = uploadFloats(backend, gateValues) ?? return false
+    val gated = uploadFloats(backend, testSignal(nHead * dim, 39)) ?? return false
+    if (!backend.launch("attention_rel_merge_gated", kernelArgs().pointer(part).pointer(gated).pointer(gate).u32(nHead).u32(dim).u32(nSplit),
+            [nHead])) return false
+    val o = downloadFloats(backend, gated, nHead * dim) ?? return false
+    for (i in 0 until nHead * dim) {
+        val wanted = f32ToF64(g[i]) / (1.0 + exp(-f32ToF64(gateValues[i])))
+        if (!near(wanted, f32ToF64(o[i]))) {
+            println("$label: gated output $i expected $wanted got ${o[i]}")
             return false
         }
     }
     true
 }
 
+// A step at the end of the context writes no partial.
+fun checkPastContext(var backend: Backend, suffix: string): bool {
+    val nHead = 6
+    val nKvHead = 2
+    val dim = 128
+    val maxCtx = 4096
+    val nSplit = 4
+    val slots = if (ringSuffix(suffix)) INKLING_KV_RING else maxCtx
+    val q = uploadFloats(backend, testSignal(nHead * dim, 31)) ?? return false
+    val k = testKvCache(backend, nKvHead * slots * dim, 32, suffix) ?? return false
+    val v = testKvCache(backend, nKvHead * slots * dim, 33, suffix) ?? return false
+    val table = uploadFloats(backend, testSignal(nHead * 65, 34)) ?? return false
+    val size = nHead * nSplit * (dim + 2)
+    val before = testSignal(size, 37)
+    val part = uploadFloats(backend, before) ?? return false
+    val step = uploadWords(backend, [0, maxCtx, 0, 0]) ?? return false
+    if (!backend.launch("attention_rel_split_step" + suffix, kernelArgs().pointer(q).pointer(k).pointer(v).pointer(table).pointer(part)
+            .pointer(step).u32(nHead).u32(nKvHead).u32(dim).u32(if (ringSuffix(suffix)) 1024 else 0).u32(64).u32(maxCtx).f32(0.088388)
+            .u32(nSplit), [nHead * nSplit])) return false
+    val after = downloadFloats(backend, part, size) ?? return false
+    for (i in 0 until size) if (f32ToBits(after[i]) != f32ToBits(before[i])) {
+        println("attention_rel_split_step$suffix at the end of the context changed partial word $i")
+        return false
+    }
+    true
+}
+
+fun fail(): int {
+    println("attention split test FAILED (${testPlatform().lastError()})")
+    1
+}
+
 fun main: int {
     var backend = testPlatform().createBackend(0) ?? return 1
     for (nSplit in [1, 8, 13]) {
         for (pos in [0, 1, 7, 8, 63, 300, 512]) {
-            for (window in [0, 128]) {
-                if (!check(backend, pos, window, nSplit)) {
-                    println("attention split test FAILED (${testPlatform().lastError()})")
-                    return 1
-                }
-            }
+            for (window in [0, 128]) if (!check(backend, "", 6, 2, 128, 700, pos, window, nSplit)) return fail()
         }
     }
+    // Every cache format at the Inkling head shape; the rings across their end with Inkling's sliding window.
+    for (suffix in ["_f16", "_q8"]) for (nSplit in [1, 16, 64]) for (pos in [0, 300, 699]) for (window in [0, 128]) {
+        if (!check(backend, suffix, 6, 2, 128, 700, pos, window, nSplit)) return fail()
+    }
+    for (suffix in ["_ring", "_ring_f16", "_ring_f16_128"]) for (nSplit in [1, 16, 64]) {
+        for (pos in [0, 1023, INKLING_KV_RING - 1, INKLING_KV_RING, 2047, 4095]) {
+            if (!check(backend, suffix, 6, 2, 128, 4096, pos, 1024, nSplit)) return fail()
+        }
+    }
+    // Other head shapes: one KV head a head, eight heads a KV head at the largest dim, a dim that is not a power of two.
+    for (suffix in ["", "_f16", "_q8"]) for (nSplit in [3, 64]) for (pos in [5, 450]) {
+        if (!check(backend, suffix, 4, 4, 64, 500, pos, 0, nSplit) ||
+            !check(backend, suffix, 8, 1, 256, 500, pos, 200, nSplit) ||
+            (suffix != "_q8" && !check(backend, suffix, 3, 1, 80, 500, pos, 0, nSplit))) return fail()
+    }
+    for (suffix in ["", "_ring", "_f16", "_q8", "_ring_f16", "_ring_f16_128"]) if (!checkPastContext(backend, suffix)) return fail()
     println("attention split test passed")
     0
 }

@@ -8,7 +8,8 @@
 // takes every streams-th position from `first`: its lanes hold the query's elements sub, sub + lanes, ... (up to 8) in
 // registers, a butterfly over the stream's lanes meets the score, and an online softmax keeps the stream's maximum,
 // its sum of weights and its weighted values. The streams' partials meet in threadgroup memory after one barrier, each
-// output element in its own thread. The caches are bytes for every format, so one body reads them all.
+// output element in its own thread. The caches are bytes for every format, so one body reads them all. The split kernels
+// of attention_split.ab run the same streams (metalAttendStreams) over a share of the positions.
 import "abla/float"
 import "abla/kernel"
 import "kv_cache.ab"
@@ -42,14 +43,14 @@ fun metalAttentionLanes(dim: int): int {
 
 // Whether `elements` elements of the cache from its start are inside it and its start is aligned for each element's
 // loads, so they need no checks.
-private fun metalKvFast(cache: KernelU8Buffer, format: int, elements: int): bool {
+fun metalKvFast(cache: KernelU8Buffer, format: int, elements: int): bool {
     if (format == metalKvF32()) return elements * 4 <= cache.size() && cache.isAligned(0, 4)
     if (format == metalKvF16()) return elements * 2 <= cache.size() && cache.isAligned(0, 2)
     (elements + 31) / 32 * 36 <= cache.size() && cache.isAligned(0, 4)
 }
 
 // Element `e` of the cache, unchecked when `fast` (metalKvFast covers it).
-private trusted fun metalKvLoad(cache: KernelU8Buffer, format: int, e: int, fast: bool): f32 {
+trusted fun metalKvLoad(cache: KernelU8Buffer, format: int, e: int, fast: bool): f32 {
     if (format == metalKvF32()) return f32FromBits(u32(metalU32(cache, e * 4, fast)))
     if (format == metalKvF16()) return kernelF16ToF32(metalU16(cache, e * 2, fast))
     val base = (e >> 5) * 36
@@ -69,24 +70,35 @@ private fun metalHeadStore(buffer: KernelF32Buffer, at: int, d: int, dim: int, v
     if (d < dim) buffer.store(at + d, value)
 }
 
+// The table entry of position j for a query at pos >= j: min(pos - j, extent).
+fun metalRelativeDistance(pos: int, j: int, extent: int): int {
+    val distance = pos - j
+    if (distance < extent) distance else extent
+}
+
+// The factor e^(largest - next) an online softmax scales its sum and values by when its maximum rises from largest to
+// next, 0 before its first position (total 0, largest -inf).
+fun metalSoftmaxHistory(total: f32, largest: f32, next: f32): f32 =
+    if (total == f32(0.0)) f32(0.0) else kernelExp(largest - next)
+
 /**
- * out[head] = softmax over positions first..last of scale * q[head] . k[j] (plus, when `relative`, the table's bias of
- * pos - j and the sink) applied to v[j], for the threadgroup's head; kvHead = head / (nHead / nKvHead), dim <= 256.
- * partials (2048 floats) and stats (512) are the kernel's threadgroup memory.
+ * The streams of one threadgroup over the positions start, start + stride, ... up to last of one head (stream s from
+ * start + s): each keeps scale * q[head] . k[j] (plus, when `relative`, the table's bias of pos - j) in an online
+ * softmax and leaves its maximum in stats[s], its sum of weights in stats[256 + s] (-inf and 0 for no position) and its
+ * weighted values, not divided by the sum, in partials[s * dim ...]. The caller meets them after a barrier. q[head] and
+ * the KV head's rows are dim <= 256 floats; partials (2048 floats) and stats (512) are threadgroup memory.
  */
-private fun metalAttendHead(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: KernelU8Buffer,
-    table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int, dim: int, first: int,
-    last: int, pos: int, extent: int, maxCtx: int, ring: bool, format: int, relative: bool,
-    scale: f32, partials: KernelF32Buffer, stats: KernelF32Buffer) {
-    val head = kernelGroupId()
+fun metalAttendStreams(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: KernelU8Buffer,
+    table: KernelF32Buffer, head: int, kvHead: int, dim: int, start: int, stride: int, last: int,
+    pos: int, extent: int, maxCtx: int, ring: bool, format: int, relative: bool, scale: f32,
+    partials: KernelF32Buffer, stats: KernelF32Buffer) {
     val local = kernelLocalId()
     val lanes = metalAttentionLanes(dim)
-    val streams = kernelGroupSize() / lanes
     val stream = local / lanes
     val sub = local - stream * lanes
     val wide = dim > 4 * lanes
     val slots = metalKvSlots(maxCtx, ring)
-    val kvBase = (head / (nHead / nKvHead)) * slots
+    val kvBase = kvHead * slots
     val kFast = metalKvFast(kCache, format, (kvBase + slots) * dim)
     val vFast = metalKvFast(vCache, format, (kvBase + slots) * dim)
     val bias = head * (extent + 1)
@@ -109,11 +121,12 @@ private fun metalAttendHead(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: 
     var a7 = f32(0.0)
     var largest = f32FromBits(u32(4286578688))
     var total = f32(0.0)
-    var j = first + stream
-    // The ring has more slots than a group has streams, so one subtraction keeps a stream's slot in it.
+    var j = start + stream
     var slot = if (ring) j % slots else j
-    // Every lane runs the same rounds, so the butterfly's shuffles see the whole SIMD group.
-    val rounds = (last - first + streams) / streams
+    val slotStride = if (ring) stride % slots else stride
+    // Every lane runs the rounds of stream 0, the most of any stream, so the butterfly's shuffles see the whole SIMD
+    // group.
+    val rounds = if (start > last) 0 else (last - start) / stride + 1
     var round = 0
     while (round < rounds) {
         val valid = j <= last
@@ -137,12 +150,9 @@ private fun metalAttendHead(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: 
         }
         var score = metalLanesSum(dot, lanes) * scale
         if (valid) {
-            if (relative) {
-                val distance = pos - j
-                score = score + table.load(bias + (if (distance < extent) distance else extent))
-            }
+            if (relative) score = score + table.load(bias + metalRelativeDistance(pos, j, extent))
             val next = if (score > largest) score else largest
-            val history = if (total == f32(0.0)) f32(0.0) else kernelExp(largest - next)
+            val history = metalSoftmaxHistory(total, largest, next)
             val current = kernelExp(score - next)
             total = kernelFma(total, history, current)
             largest = next
@@ -165,8 +175,8 @@ private fun metalAttendHead(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: 
                     metalHeadLoad(vCache, format, at, sub + 7 * lanes, dim, vFast), a7 * history)
             }
         }
-        j += streams
-        slot += streams
+        j += stride
+        slot += slotStride
         if (ring && slot >= slots) slot -= slots
         round += 1
     }
@@ -185,6 +195,22 @@ private fun metalAttendHead(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: 
         metalHeadStore(partials, row, sub + 6 * lanes, dim, a6)
         metalHeadStore(partials, row, sub + 7 * lanes, dim, a7)
     }
+}
+
+/**
+ * out[head] = softmax over positions first..last of scale * q[head] . k[j] (plus, when `relative`, the table's bias of
+ * pos - j and the sink) applied to v[j], for the threadgroup's head; kvHead = head / (nHead / nKvHead), dim <= 256.
+ * partials (2048 floats) and stats (512) are the kernel's threadgroup memory.
+ */
+private fun metalAttendHead(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: KernelU8Buffer,
+    table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int, dim: int, first: int,
+    last: int, pos: int, extent: int, maxCtx: int, ring: bool, format: int, relative: bool,
+    scale: f32, partials: KernelF32Buffer, stats: KernelF32Buffer) {
+    val head = kernelGroupId()
+    val local = kernelLocalId()
+    val streams = kernelGroupSize() / metalAttentionLanes(dim)
+    metalAttendStreams(q, kCache, vCache, table, head, head / (nHead / nKvHead), dim, first,
+        streams, last, pos, extent, maxCtx, ring, format, relative, scale, partials, stats)
     kernelBarrier()
     if (local < dim) {
         // The sink is a logit of 0 next to the positions: it bounds the maximum from below and adds e^-best.
@@ -205,7 +231,7 @@ private fun metalAttendHead(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: 
             weighted = kernelFma(weight, partials.load(s * dim + local), weighted)
             s += 1
         }
-        out.store(qAt + local, weighted / sum)
+        out.store(head * dim + local, weighted / sum)
     }
 }
 

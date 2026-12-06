@@ -97,6 +97,10 @@ fun shapes(): string {
     ""
 }
 
+// A split or grouped attention launch, and why the registry refuses it ("" if it accepts it).
+class AttentionLaunch(val name: string, val heads: int, val kvHeads: int, val dim: int, val window: int, val splits: int,
+    val groups: int, val refusal: string)
+
 fun registry(): string {
     val names: array<string> = []
     for (spec in metalKernelSpecs) {
@@ -124,7 +128,36 @@ fun registry(): string {
     val threeGeometry = three.geometry ?? return "rmsnorm_three gives \"${three.error}\""
     if (threeGeometry.gridX != 3 || threeGeometry.threads != 256)
         return "rmsnorm_three runs ${threeGeometry.gridX} groups of ${threeGeometry.threads}"
-    // The metal set has no FP8 KV kernels (its backends report supportsFp8Kv() false).
+    // attention_rel_split_step* and attention_rel_grouped_step* (q, k, v, table, part, step, heads, kvHeads, dim,
+    // window, extent, maxCtx, scale, splits): the CUDA registry's split counts, head shapes and problems.
+    val splitKinds = [P, P, P, P, P, P, U, U, U, U, U, U, F, U]
+    val splitExtents = [3072, 262144, 262144, 1560, 12480, 16, 0, 0, 0, 0, 0, 0, 0, 0]
+    val attentionLaunches = [
+        AttentionLaunch("attention_rel_split_step", 6, 2, 128, 0, 16, 96, ""),
+        AttentionLaunch("attention_rel_split_step_q8", 6, 2, 128, 0, 65, 390, "65 splits"),
+        AttentionLaunch("attention_rel_split_step_ring_f16_128", 6, 2, 128, 1024, 16, 96, ""),
+        AttentionLaunch("attention_rel_split_step_ring_f16_128", 4, 2, 128, 1024, 16, 64, "two query heads a KV head"),
+        AttentionLaunch("attention_rel_split_step_ring_f16_128", 6, 2, 64, 1024, 16, 96, "a head of 64"),
+        AttentionLaunch("attention_rel_split_step_ring_f16", 4, 2, 64, 1024, 16, 64, ""),
+        AttentionLaunch("attention_rel_grouped_step_f16", 6, 2, 128, 0, 64, 128, ""),
+        AttentionLaunch("attention_rel_grouped_step", 6, 2, 128, 0, 64, 384, "a problem of heads x splits"),
+        AttentionLaunch("attention_rel_grouped_step_q8", 6, 2, 128, 1024, 64, 128, "a window")]
+    for (launch in attentionLaunches) {
+        val words = [4096, 8192, 12288, 16384, 20480, 24576, launch.heads, launch.kvHeads, launch.dim, launch.window, 64,
+            4096, ONE_AND_A_HALF, launch.splits]
+        val checked = metalLaunchCheck(launch.name, KernelArgs(splitKinds, words, splitExtents), [launch.groups])
+        if (launch.refusal == "") {
+            val geometry = checked.geometry ?? return "a valid ${launch.name} launch gives \"${checked.error}\""
+            if (geometry.gridX != launch.groups || geometry.threads != 256)
+                return "${launch.name} runs ${geometry.gridX} groups of ${geometry.threads}"
+        } else if (checked.spec != null) return "${launch.name} with ${launch.refusal} is accepted"
+    }
+    val merge = metalLaunchCheck("attention_rel_merge_gated",
+        KernelArgs([P, P, P, U, U, U], [4096, 8192, 12288, 6, 128, 64], [49920, 768, 768, 0, 0, 0]), [6])
+    if (merge.geometry == null) return "a valid attention_rel_merge_gated launch gives \"${merge.error}\""
+    if (metalLaunchCheck("attention_rel_merge_gated",
+            KernelArgs([P, P, P, U, U, U], [4096, 8192, 12288, 6, 257, 64], [49920, 768, 768, 0, 0, 0]), [6]).spec != null)
+        return "attention_rel_merge_gated with a head of 257 is accepted"    // The metal set has no FP8 KV kernels (its backends report supportsFp8Kv() false).
     val missing = metalLaunchCheck("kv_store_step_fp8",
         KernelArgs([P, P, P, P, P, U, U, U], [4096, 4096, 8192, 8192, 12288, 2, 8, 5], [64, 64, 80, 80, 16, 0, 0, 0]),
         [16])

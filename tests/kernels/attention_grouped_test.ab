@@ -1,8 +1,14 @@
-import "abla/float"
+// attention_rel_grouped_step<suffix> against attention_rel_split_step<suffix> (f32, f16, q8) and
+// attention_rel_split_step_ring_f16_128 against attention_rel_split_step_ring_f16, at Inkling's shape (three query heads
+// a KV head, 128 dimensions) and positions with empty splits: with the cuda set their FP32 partials are identical; with
+// every set both partials, merged, match an FP64 reference. attention_prefill_tc<suffix>_gqa3 against
+// attention_prefill_tc<suffix> (identical outputs) where the set has them.
 import "abla/io"
 import "../../src/backend/backend.ab"
 import "../device_platform.ab"
 import "../../src/kernels/kv_layout.ab"
+import "attention_cache_support.ab"
+import "device_test_support.ab"
 import "support.ab"
 
 private fun launch(var backend: Backend, q: DeviceBuffer, k: DeviceBuffer, v: DeviceBuffer, table: DeviceBuffer,
@@ -11,65 +17,53 @@ private fun launch(var backend: Backend, q: DeviceBuffer, k: DeviceBuffer, v: De
     val grouped = specialized && !sliding
     val args = kernelArgs().pointer(q).pointer(k).pointer(v).pointer(table).pointer(dest).pointer(step)
         .u32(6).u32(2).u32(128).u32(if (sliding) 1024 else 0).u32(64).u32(if (sliding) 4096 else 257).f32(0.125).u32(splits)
-    val name = if (grouped) "attention_rel_grouped_step" else "attention_rel_split_step"
-    backend.launch(name + suffix + (if (sliding && specialized) "_128" else ""), args, [(if (grouped) 2 else 6) * splits])
+    backend.launch(kernelName(specialized, suffix), args, [(if (grouped) 2 else 6) * splits])
 }
 
-private fun cache(var backend: Backend, count: int, seed: int, suffix: string): DeviceBuffer? {
-    if (suffix == "") return uploadFloats(backend, testSignal(count, seed))
-    val words: array<int> = []
-    if (suffix == "_f16" || suffix == "_ring_f16") {
-        // Exactly represented FP16 values with different signs, exponents and mantissas.
-        val halves = [0, 0xbc00, 0x3900, 0xc240, 0x4180, 0x3500, 0xbe80]
-        for (i in 0 until count / 2) {
-            val j = i * 2 + seed
-            words.append(halves[j % halves.size] | (halves[(j + 1) % halves.size] << 16))
-        }
-    } else if (suffix == "_fp8") {
-        // Finite E4M3 codes, including positive and negative subnormals.
-        for (word in 0 until count / 4) {
-            var bits = 0
-            for (byte in 0 until 4) {
-                val code = (seed + word * 37 + byte * 53) % 256
-                bits = bits | ((if ((code & 127) == 127) code - 1 else code) << (byte * 8))
-            }
-            words.append(bits)
-        }
-    } else {
-        for (block in 0 until count / 32) {
-            words.append(int(f32ToBits(f32FromInt((block + seed) % 7 + 1) / 128.0)))
-            for (word in 0 until 8) {
-                var bits = 0
-                for (byte in 0 until 4) bits = bits | (((block + seed + word * 4 + byte) * 37 % 256) << (byte * 8))
-                words.append(bits)
-            }
-        }
-    }
-    uploadWords(backend, words)
+private fun kernelName(specialized: bool, suffix: string): string {
+    val sliding = suffix == "_ring_f16"
+    val name = if (specialized && !sliding) "attention_rel_grouped_step" else "attention_rel_split_step"
+    name + suffix + (if (sliding && specialized) "_128" else "")
 }
 
-// Compare intermediate softmax partials directly. Empty splits have -inf maxima.
+// Compare intermediate softmax partials directly (empty splits have -inf maxima), and both merged with the FP64
+// reference.
 private fun check(var backend: Backend, pos: int, splits: int, suffix: string): bool {
     val heads = 6
     val kvHeads = 2
     val dim = 128
-    val ctx = if (suffix == "_ring_f16") INKLING_KV_RING else 257
+    val sliding = suffix == "_ring_f16"
+    val ctx = if (sliding) INKLING_KV_RING else 257
     val extent = 64
-    val q = uploadFloats(backend, testSignal(heads * dim, 7)) ?? return false
-    val k = cache(backend, kvHeads * dim * ctx, 13, suffix) ?? return false
-    val v = cache(backend, kvHeads * dim * ctx, 19, suffix) ?? return false
-    val table = uploadFloats(backend, testSignal(heads * (extent + 1), 23)) ?? return false
+    val qValues = testSignal(heads * dim, 7)
+    val tableValues = testSignal(heads * (extent + 1), 23)
+    val q = uploadFloats(backend, qValues) ?? return false
+    val k = testKvCache(backend, kvHeads * dim * ctx, 13, suffix) ?? return false
+    val v = testKvCache(backend, kvHeads * dim * ctx, 19, suffix) ?? return false
+    val table = uploadFloats(backend, tableValues) ?? return false
     val step = uploadWords(backend, [0, pos, 0, 0]) ?? return false
     val size = heads * splits * (dim + 2)
     val ref = backend.allocate(size * 4) ?? return false
     val got = backend.allocate(size * 4) ?? return false
     if (!launch(backend, q, k, v, table, ref, step, splits, false, suffix)) return false
     if (!launch(backend, q, k, v, table, got, step, splits, true, suffix)) return false
-    val expected = downloadWords(backend, ref, size) ?? return false
-    val actual = downloadWords(backend, got, size) ?? return false
-    for (i in 0 until size) if (expected[i] != actual[i]) {
-        eprintln("grouped attention$suffix mismatch at position $pos, split count $splits, output word $i")
-        return false
+    if (testCudaOrder()) {
+        val expected = downloadWords(backend, ref, size) ?? return false
+        val actual = downloadWords(backend, got, size) ?? return false
+        for (i in 0 until size) if (expected[i] != actual[i]) {
+            eprintln("grouped attention$suffix mismatch at position $pos, split count $splits, output word $i")
+            return false
+        }
+    }
+    val first = if (sliding && pos + 1 > 1024) pos + 1 - 1024 else 0
+    val reference = testRelativeAttention(qValues, tableValues, 13, 19, suffix, heads, kvHeads, dim, first, pos, extent, ctx, 0.125)
+    val out = backend.allocate(heads * dim * 4) ?? return false
+    for (specialized in [false, true]) {
+        if (!backend.launch("attention_rel_merge", kernelArgs().pointer(if (specialized) got else ref).pointer(out).u32(heads).u32(dim)
+                .u32(splits), [heads])) return false
+        val merged = downloadFloats(backend, out, heads * dim) ?? return false
+        val label = "${kernelName(specialized, suffix)} position $pos, $splits splits, merged"
+        for (i in 0 until heads * dim) if (!testNear(label, i, merged[i], reference[i])) return false
     }
     true
 }
@@ -83,8 +77,8 @@ private fun checkPrefill(var backend: Backend, pos: int, suffix: string): bool {
     val tokens = 33
     val words = tokens * heads * dim
     val q = uploadFloats(backend, testSignal(words, 7)) ?? return false
-    val k = cache(backend, kvHeads * dim * ctx, 13, suffix) ?? return false
-    val v = cache(backend, kvHeads * dim * ctx, 19, suffix) ?? return false
+    val k = testKvCache(backend, kvHeads * dim * ctx, 13, suffix) ?? return false
+    val v = testKvCache(backend, kvHeads * dim * ctx, 19, suffix) ?? return false
     val table = uploadFloats(backend, testSignal(tokens * heads * (extent + 1), 23)) ?? return false
     val cursor = uploadWords(backend, [pos]) ?? return false
     val reference = backend.allocate(words * 4) ?? return false
@@ -114,13 +108,21 @@ fun main: int {
         eprintln(testPlatform().lastError())
         return 1
     }
-    for (pos in [0, 127, 224]) {
-        if (!checkPrefill(backend, pos, "_q8") || (backend.supportsFp8Kv() && !checkPrefill(backend, pos, "_fp8"))) {
+    println(if (testCudaOrder()) "grouped and sliding attention produce identical FP32 partials"
+        else "grouped and sliding attention match the FP64 reference")
+    val prefill: array<string> = []
+    for (suffix in ["_q8", "_fp8"]) {
+        if (suffix == "_fp8" && !backend.supportsFp8Kv()) continue
+        if (!testSetHas("attention_prefill_tc" + suffix) || !testSetHas("attention_prefill_tc${suffix}_gqa3")) {
+            println("the ${testPlatform().kernelSet()} kernel set has no attention_prefill_tc${suffix}(_gqa3): not checked")
+            continue
+        }
+        for (pos in [0, 127, 224]) if (!checkPrefill(backend, pos, suffix)) {
             eprintln(testPlatform().lastError())
             return 1
         }
+        prefill.append(suffix)
     }
-    println("grouped and sliding attention produce identical FP32 partials")
-    println("grouped prefill produces identical FP32 outputs")
+    if (prefill.size > 0) println("grouped prefill produces identical FP32 outputs")
     0
 }

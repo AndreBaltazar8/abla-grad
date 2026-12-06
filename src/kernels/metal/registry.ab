@@ -6,6 +6,7 @@
 import "../../backend/backend.ab"
 import "argmax.ab"
 import "attention.ab"
+import "attention_split.ab"
 import "controller.ab"
 import "elementwise.ab"
 import "fused.ab"
@@ -148,9 +149,13 @@ fun metalKvStoreShape(args: KernelArgs, problem: array<int>): bool = args.words[
 fun metalQ8KvStoreShape(args: KernelArgs, problem: array<int>): bool =
     metalKvStoreShape(args, problem) && args.words[6] % 32 == 0
 
+// KV heads dividing the heads, 1 <= dim <= 256.
+fun metalHeadShape(nHead: int, nKvHead: int, dim: int): bool =
+    nKvHead > 0 && nHead % nKvHead == 0 && dim > 0 && dim <= 256
+
 // A problem of nHead heads, kv heads dividing them, 1 <= dim <= 256.
 fun metalAttentionHeads(nHead: int, nKvHead: int, dim: int, problem: array<int>): bool =
-    nHead == problem[0] && nKvHead > 0 && nHead % nKvHead == 0 && dim > 0 && dim <= 256
+    nHead == problem[0] && metalHeadShape(nHead, nKvHead, dim)
 
 // attention_decode (q, k, v, out, nHead, nKvHead, dim, first, last, maxCtx, scale): the heads, first <= last < maxCtx.
 fun metalAttentionShape(args: KernelArgs, problem: array<int>): bool =
@@ -167,6 +172,37 @@ fun metalRelativeAttentionShape(args: KernelArgs, problem: array<int>): bool =
 // and a context of at least one position.
 fun metalRelativeAttentionStepShape(args: KernelArgs, problem: array<int>): bool =
     metalAttentionHeads(args.words[6], args.words[7], args.words[8], problem) && args.words[11] > 0
+
+// attention_rel_split_step (q, k, v, table, part, step, nHead, nKvHead, dim, window, extent, maxCtx, scale, nSplit):
+// 1 to 64 splits, a problem of nHead x nSplit groups, the heads, a context of at least one position.
+fun metalAttentionSplitShape(args: KernelArgs, problem: array<int>): bool {
+    val splits = args.words[13]
+    splits > 0 && splits <= 64 && problem[0] == args.words[6] * splits &&
+        metalHeadShape(args.words[6], args.words[7], args.words[8]) && args.words[11] > 0
+}
+
+// attention_rel_split_step_ring_f16_128: heads of 128 with three query heads a KV head besides.
+fun metalAttentionSplitGqa3Shape(args: KernelArgs, problem: array<int>): bool =
+    args.words[8] == 128 && args.words[6] == 3 * args.words[7] && metalAttentionSplitShape(args, problem)
+
+// attention_rel_grouped_step (the split arguments): three query heads a KV head, heads of 128, no window, 1 to 64
+// splits, a problem of kvHeads x splits groups.
+fun metalAttentionGroupedShape(args: KernelArgs, problem: array<int>): bool {
+    val splits = args.words[13]
+    args.words[6] == 3 * args.words[7] && args.words[8] == 128 && args.words[9] == 0 && splits > 0 &&
+        splits <= 64 && problem[0] == args.words[7] * splits
+}
+
+// attention_rel_merge (part, out, nHead, dim, nSplit) and attention_rel_merge_gated (part, out, gate, nHead, dim,
+// nSplit) with nHead at argument `at`: a problem of nHead heads, 1 <= dim <= 256, 1 to 64 splits.
+fun metalAttentionMergeShapeAt(args: KernelArgs, problem: array<int>, at: int): bool =
+    args.words[at] == problem[0] && args.words[at + 1] > 0 && args.words[at + 1] <= 256 && args.words[at + 2] > 0 &&
+        args.words[at + 2] <= 64
+
+fun metalAttentionMergeShape(args: KernelArgs, problem: array<int>): bool = metalAttentionMergeShapeAt(args, problem, 2)
+
+fun metalAttentionMergeGatedShape(args: KernelArgs, problem: array<int>): bool =
+    metalAttentionMergeShapeAt(args, problem, 3)
 
 // argmax (x, n, out): one launch over at least one element.
 fun metalArgmaxShape(args: KernelArgs, problem: array<int>): bool = problem[0] == 1 && args.words[1] > 0
@@ -272,6 +308,13 @@ private val metalArgsRelativeAttention = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER
 private val metalArgsRelativeAttentionStep = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
     KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32]
+private val metalArgsAttentionSplit = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32, KERNEL_ARG_U32]
+private val metalArgsAttentionMerge =
+    [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
+private val metalArgsAttentionMergeGated =
+    [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
 private val metalArgsArgmax = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER]
 private val metalArgsRequant = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32]
 private val metalArgsCopy = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
@@ -385,6 +428,28 @@ val metalKernelSpecs = [
         metalRelativeAttentionStepShape, metalGroupGeometry, elementBytes = metalAttentionBytes),
     metalKernel(metalAttentionDecodeRelStepRingF16Kernel, metalArgsRelativeAttentionStep,
         metalRelativeAttentionStepShape, metalGroupGeometry, elementBytes = metalAttentionBytes),
+    // attention_split.ab
+    metalKernel(metalAttentionSplitKernel, metalArgsAttentionSplit, metalAttentionSplitShape, metalGroupGeometry,
+        elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionSplitRingKernel, metalArgsAttentionSplit, metalAttentionSplitShape, metalGroupGeometry,
+        elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionSplitF16Kernel, metalArgsAttentionSplit, metalAttentionSplitShape, metalGroupGeometry,
+        elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionSplitQ8Kernel, metalArgsAttentionSplit, metalAttentionSplitShape, metalGroupGeometry,
+        elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionSplitRingF16Kernel, metalArgsAttentionSplit, metalAttentionSplitShape,
+        metalGroupGeometry, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionSplitRingF16Gqa3Kernel, metalArgsAttentionSplit, metalAttentionSplitGqa3Shape,
+        metalGroupGeometry, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionGroupedKernel, metalArgsAttentionSplit, metalAttentionGroupedShape, metalGroupGeometry,
+        elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionGroupedF16Kernel, metalArgsAttentionSplit, metalAttentionGroupedShape,
+        metalGroupGeometry, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionGroupedQ8Kernel, metalArgsAttentionSplit, metalAttentionGroupedShape,
+        metalGroupGeometry, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionMergeKernel, metalArgsAttentionMerge, metalAttentionMergeShape, metalGroupGeometry),
+    metalKernel(metalAttentionMergeGatedKernel, metalArgsAttentionMergeGated, metalAttentionMergeGatedShape,
+        metalGroupGeometry),
     // argmax.ab
     metalKernel(metalArgmaxKernel, metalArgsArgmax, metalArgmaxShape, metalSingleGroupGeometry),
     // step.ab
