@@ -1,5 +1,6 @@
 // moe_route and rel_table of the metal kernel set (registry.ab), the router and the relative-position bias table of
-// Inkling's decode step (src/kernels/inkling_small.ab, abla_moe_route.ab, abla_tail.ab).
+// Inkling's decode step (src/kernels/inkling_small.ab, abla_moe_route.ab, abla_tail.ab), and rel_table_rows, the
+// table of every token of a prefill chunk (src/kernels/prefill_small.ab).
 import "abla/kernel"
 import "math.ab"
 import "quant.ab"
@@ -8,6 +9,7 @@ import "reduce.ab"
 // The launch names of the kernels below (their entries are metal_<name>).
 val metalMoeRouteKernel = "moe_route"
 val metalRelTableKernel = "rel_table"
+val metalRelTableRowsKernel = "rel_table_rows"
 
 // moe_route's serial scan (the CUDA set's moe_route_serial_nan), by one thread over the selection scores and
 // probabilities in threadgroup memory: k times the first unused expert with the highest score, so a leading NaN stays
@@ -114,13 +116,34 @@ fun metal_moe_route(logits: KernelF32Buffer, bias: KernelF32Buffer, nExpert: int
  * time.
  */
 @kernel
-trusted fun metal_rel_table(relBias: KernelF32Buffer, r: KernelF32Buffer, sinks: KernelF32Buffer,
+fun metal_rel_table(relBias: KernelF32Buffer, r: KernelF32Buffer, sinks: KernelF32Buffer,
     table: KernelF32Buffer, nRel: int, extent: int, nHead: int) {
     val i = kernelGlobalId()
     val stride = extent + 1
     if (i >= nHead * stride) return
     val h = i / stride
     val d = i % stride
+    table.store(i, metalRelEntry(relBias, r, d, h, nRel, extent) - sinks.load(h))
+}
+
+/**
+ * rel_table for the tokens x heads rows hh of a chunk (group row y): table[hh * (extent + 1) + d] = relBias row d . r
+ * row hh minus sinks[hh], for the entries d <= extent the launch covers (at least problem[0]).
+ */
+@kernel
+fun metal_rel_table_rows(relBias: KernelF32Buffer, r: KernelF32Buffer, sinks: KernelF32Buffer,
+    table: KernelF32Buffer, nRel: int, extent: int, count: int) {
+    val d = kernelGlobalId()
+    val hh = kernelGroupIdY()
+    if (d > extent || hh >= count || nRel > 32) return
+    table.store(hh * (extent + 1) + d, metalRelEntry(relBias, r, d, hh, nRel, extent) -
+        sinks.load(hh))
+}
+
+// relBias row d . r row h (nRel values each, an fma each in order), 0 at the pad entry d = extent. Rows of a multiple
+// of 4 that start aligned are read 16 bytes at a time.
+private trusted fun metalRelEntry(relBias: KernelF32Buffer, r: KernelF32Buffer, d: int, h: int,
+    nRel: int, extent: int): f32 {
     var sum = f32(0.0)
     if (d < extent) {
         val biasAt = d * nRel
@@ -140,5 +163,5 @@ trusted fun metal_rel_table(relBias: KernelF32Buffer, r: KernelF32Buffer, sinks:
             }
         }
     }
-    table.store(i, sum - sinks.load(h))
+    sum
 }

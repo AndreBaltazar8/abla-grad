@@ -3,9 +3,8 @@ import "../../src/backend/backend.ab"
 import "../device_platform.ab"
 import "support.ab"
 
-private fun check(var backend: Backend, slots: int, savedRows: int, position: int): bool {
+private fun check(var backend: Backend, slots: int, savedRows: int, position: int, columns: int = 8): bool {
     val heads = 3
-    val columns = 8
     val live = if (position < savedRows) position else savedRows
     val start = position - live
     val initial: array<int> = []
@@ -38,6 +37,11 @@ fun main: int {
     for (n in [1536, 2048]) for (pos in [1, 1024, n - 1, n, n + 1, 3 * n + 73]) {
         if (!check(backend, n, 1024, pos)) { eprintln("checkpoint mismatch, ring $n position $pos"); return 1 }
     }
+    // Rows of one 16-byte vector and of three, and a window of one position.
+    for (columns in [4, 12]) for (pos in [1, 1023, 1536 + 700]) {
+        if (!check(backend, 1536, 1024, pos, columns)) { eprintln("checkpoint mismatch, $columns columns, position $pos"); return 1 }
+    }
+    if (!check(backend, 16, 1, 37, 4)) { eprintln("checkpoint mismatch, window of one position"); return 1 }
     println("checkpoint live-window copies match in every head")
     0
 }

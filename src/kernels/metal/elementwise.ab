@@ -1,6 +1,6 @@
-// The elementwise kernels of the metal kernel set (registry.ab): four elements a thread, 256 threads to a threadgroup,
-// read as one 16-byte load of each input when the four are inside and aligned (else a checked float at a time), stored
-// a float at a time. Same math as the CUDA set's (src/kernels/elementwise.ab, inkling_small.ab), within f32 rounding of
+// The elementwise kernels of the metal kernel set (registry.ab), and the prefill ones over the rows of a chunk
+// (copy_rows, control_mix_rows, sum_slices): four elements a thread, 256 threads to a threadgroup, read as one 16-byte
+// load of each input when the four are inside and aligned (else a checked float at a time), stored a float at a time. Same math as the CUDA set's (src/kernels/elementwise.ab, inkling_small.ab), within f32 rounding of
 // exp and tanh (math.ab).
 import "abla/kernel"
 import "abla/simd"
@@ -15,6 +15,9 @@ val metalSoftcapKernel = "softcap"
 val metalSigmoidMulKernel = "sigmoid_mul"
 val metalControlMixKernel = "control_mix"
 val metalSituKernel = "situ"
+val metalCopyRowsKernel = "copy_rows"
+val metalControlMixRowsKernel = "control_mix_rows"
+val metalSumSlicesKernel = "sum_slices"
 
 // Whether elements i to i + 3 of a and b are inside n and the buffers, from a 16-byte boundary.
 fun metalPairFast(a: KernelF32Buffer, b: KernelF32Buffer, i: int, n: int): bool =
@@ -70,7 +73,30 @@ trusted fun metal_silu_mul(gate: KernelF32Buffer, up: KernelF32Buffer, out: Kern
 
 // Whether elements i to i + 3 of x are inside n and the buffer, from a 16-byte boundary.
 fun metalQuadFast(x: KernelF32Buffer, i: int,
-    n: int): bool = i + 4 <= n && i + 4 <= x.size() && x.isAligned(i, 16)
+    n: int): bool = metalRowQuadFast(x, 0, i, n)
+
+// Whether elements i to i + 3 of the row at `from` (n floats) are inside it and the buffer, from a 16-byte boundary.
+fun metalRowQuadFast(x: KernelF32Buffer, from: int, i: int, n: int): bool =
+    i + 4 <= n && from + i + 4 <= x.size() && x.isAligned(from + i, 16)
+
+// dst[at + j] = src[from + j] for this thread's four elements j < n, from i: one 16-byte load of src when they are
+// inside and aligned.
+trusted fun metalCopyRowQuad(src: KernelF32Buffer, from: int, i: int, n: int, dst: KernelF32Buffer,
+    at: int) {
+    if (metalRowQuadFast(src, from, i, n)) {
+        val v = src.load4Aligned(from + i)
+        dst.store(at + i, v.get(0))
+        dst.store(at + i + 1, v.get(1))
+        dst.store(at + i + 2, v.get(2))
+        dst.store(at + i + 3, v.get(3))
+    } else {
+        var j = i
+        while (j < n && j < i + 4) {
+            dst.store(at + j, src.load(from + j))
+            j += 1
+        }
+    }
+}
 
 // cur - tanh(forget) cur + tanh(gain) message, the controller's mix of the current state and the message.
 fun metalControlMix(cur: f32, message: f32, gain: f32, forget: f32): f32 =
@@ -220,6 +246,95 @@ trusted fun metal_situ(gateUp: KernelF32Buffer, out: KernelF32Buffer, nUsed: int
         while (j < total && j < i + 4) {
             val at = j + (j / nFf) * nFf
             out.store(j, metalSitu(gateUp.load(at), gateUp.load(at + nFf), beta, lb))
+            j += 1
+        }
+    }
+}
+
+/**
+ * dst[r * dstStride + i] = src[r * srcStride + i] for i < count and the rows r, four elements a thread, group row y
+ * the row.
+ */
+@kernel
+fun metal_copy_rows(src: KernelF32Buffer, srcStride: int, dst: KernelF32Buffer, dstStride: int,
+    count: int, rows: int) {
+    val i = metalQuadStart()
+    val r = kernelGroupIdY()
+    if (i >= count || r >= rows) return
+    metalCopyRowQuad(src, r * srcStride, i, count, dst, r * dstStride)
+}
+
+/**
+ * control_mix over the tokens of a chunk, group row y the token t: out[t * n + i] = c - tanh(forget[t * n + i]) c +
+ * tanh(gain[t * n + i]) message[t * messageStride + i] with c = cur[t * curStride + i], for i < n.
+ */
+@kernel
+trusted fun metal_control_mix_rows(cur: KernelF32Buffer, curStride: int, message: KernelF32Buffer,
+    messageStride: int, gain: KernelF32Buffer, forget: KernelF32Buffer, out: KernelF32Buffer,
+    n: int) {
+    val i = metalQuadStart()
+    if (i >= n) return
+    val t = kernelGroupIdY()
+    val at = t * n
+    val c0 = t * curStride
+    val m0 = t * messageStride
+    if (metalRowQuadFast(cur, c0, i, n) && metalRowQuadFast(message, m0, i, n) &&
+        metalRowQuadFast(gain, at, i, n) && metalRowQuadFast(forget, at, i, n)) {
+        val c = cur.load4Aligned(c0 + i)
+        val m = message.load4Aligned(m0 + i)
+        val g = gain.load4Aligned(at + i)
+        val f = forget.load4Aligned(at + i)
+        out.store(at + i, metalControlMix(c.get(0), m.get(0), g.get(0), f.get(0)))
+        out.store(at + i + 1, metalControlMix(c.get(1), m.get(1), g.get(1), f.get(1)))
+        out.store(at + i + 2, metalControlMix(c.get(2), m.get(2), g.get(2), f.get(2)))
+        out.store(at + i + 3, metalControlMix(c.get(3), m.get(3), g.get(3), f.get(3)))
+    } else {
+        var j = i
+        while (j < n && j < i + 4) {
+            out.store(at + j, metalControlMix(cur.load(c0 + j), message.load(m0 + j),
+                gain.load(at + j), forget.load(at + j)))
+            j += 1
+        }
+    }
+}
+
+/**
+ * y[i] = y[i] + y[n + i] + y[2n + i] + ... over the slices (the split matmuls' partial sums), added in slice order,
+ * for i < n. Four elements a thread, one 16-byte load a slice when the slices are aligned.
+ */
+@kernel
+trusted fun metal_sum_slices(y: KernelF32Buffer, n: int, slices: int) {
+    val i = metalQuadStart()
+    if (i >= n) return
+    if (n % 4 == 0 && slices * n <= y.size() && y.isAligned(0, 16)) {
+        val v = y.load4Aligned(i)
+        var s0 = v.get(0)
+        var s1 = v.get(1)
+        var s2 = v.get(2)
+        var s3 = v.get(3)
+        var s = 1
+        while (s < slices) {
+            val w = y.load4Aligned(s * n + i)
+            s0 = s0 + w.get(0)
+            s1 = s1 + w.get(1)
+            s2 = s2 + w.get(2)
+            s3 = s3 + w.get(3)
+            s += 1
+        }
+        y.store(i, s0)
+        y.store(i + 1, s1)
+        y.store(i + 2, s2)
+        y.store(i + 3, s3)
+    } else {
+        var j = i
+        while (j < n && j < i + 4) {
+            var sum = y.load(j)
+            var s = 1
+            while (s < slices) {
+                sum = sum + y.load(s * n + j)
+                s += 1
+            }
+            y.store(j, sum)
             j += 1
         }
     }

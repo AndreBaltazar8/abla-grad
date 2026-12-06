@@ -1,0 +1,54 @@
+// quantize_rows_i8 of the metal kernel set (registry.ab): the prefill matmuls' int8 activations (the CUDA set's
+// src/kernels/prefill_nvfp4_i8.ab). Each row of x (cols floats, a multiple of 64) becomes cols / 4 u32 words of signed
+// bytes and a scale for each 32 of its values: value v of a group of 32 is round(v * 127 / peak), the peak its group's
+// largest |v| (0 for an all-zero group), rounded half away from zero as roundf does, and the scale is peak / 127 as
+// 1 / (127 / peak). Within each 16 values the two halves of 8 interleave in pairs: word w holds values lo, lo + 8,
+// lo + 1 and lo + 9, low byte first, lo = 16 (w / 4) + 2 (w mod 4). A thread a word, 128 to a group, group row y the
+// row: a group of 32 values is 8 consecutive lanes, whose peak simd_shuffle_xor meets.
+import "abla/kernel"
+import "quant.ab"
+
+// The launch name of the kernel below (its entry is metal_<name>).
+val metalQuantizeRowsI8Kernel = "quantize_rows_i8"
+
+private fun metalAbs(v: f32): f32 = if (v < f32(0.0)) -v else v
+
+// fmaxf(a, b): the larger, the other one when one is NaN.
+private fun metalMax(a: f32, b: f32): f32 = if (b > a || a != a) b else a
+
+// roundf(v) as an int (halves away from zero) for |v| < 2^22, 0 for NaN: the nearest integer of |v| (ties to even),
+// one up when |v| is exactly half-way above it.
+private fun metalRoundAway(v: f32): int {
+    val magnitude = metalAbs(v)
+    val nearest = metalNearest(magnitude)
+    val rounded = if (magnitude - metalSmallF32(nearest) == f32(0.5)) nearest + 1 else nearest
+    if (v < f32(0.0)) -rounded else rounded
+}
+
+/** qx[row * cols / 4 + w] and sx[row * cols / 32 + g]: x's rows (rows x cols) as int8 words and their group scales. */
+@kernel
+fun metal_quantize_rows_i8(x: KernelF32Buffer, qx: KernelU32Buffer, sx: KernelF32Buffer, rows: int,
+    cols: int) {
+    val word = kernelGlobalId()
+    val row = kernelGroupIdY()
+    val words = cols / 4
+    val active = word < words && row < rows
+    val at = row * cols + (word >> 2) * 16 + (word & 3) * 2
+    val a = if (active) x.load(at) else f32(0.0)
+    val b = if (active) x.load(at + 8) else f32(0.0)
+    val c = if (active) x.load(at + 1) else f32(0.0)
+    val d = if (active) x.load(at + 9) else f32(0.0)
+    var peak = metalMax(metalMax(metalAbs(a), metalAbs(b)), metalMax(metalAbs(c), metalAbs(d)))
+    peak = metalMax(peak, kernelSubgroupShuffleXor(peak, 4))
+    peak = metalMax(peak, kernelSubgroupShuffleXor(peak, 2))
+    peak = metalMax(peak, kernelSubgroupShuffleXor(peak, 1))
+    if (!active) return
+    val inv = if (peak > f32(0.0)) f32(127.0) / peak else f32(0.0)
+    val wa = metalRoundAway(a * inv) & 255
+    val wb = metalRoundAway(b * inv) & 255
+    val wc = metalRoundAway(c * inv) & 255
+    val wd = metalRoundAway(d * inv) & 255
+    qx.store(row * words + word, wa | (wb << 8) | (wc << 16) | (wd << 24))
+    if ((word & 7) == 0)
+        sx.store(row * (cols / 32) + (word >> 3), if (inv != f32(0.0)) f32(1.0) / inv else f32(0.0))
+}

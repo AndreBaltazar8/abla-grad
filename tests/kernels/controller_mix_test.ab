@@ -1,6 +1,7 @@
 // The rank-64 gain/forget dots use the standalone FP32 warp reduction. Check
 // equivalence to the three individual launches (bit for bit in the CUDA set's
-// order only) and the mathematical result, for one token and for five.
+// order only) and the mathematical result, for one token and for five; and the
+// prefill chunk's ctrl_in_rows and control_mix_rows against FP64 references.
 import "abla/float"
 import "abla/float/text"
 import "abla/io"
@@ -67,9 +68,65 @@ fun check(var backend: Backend, rows: int): bool {
     true
 }
 
+// ctrl_in_rows and control_mix_rows over `tokens` tokens of rows of n against their FP64 references: rows a stride
+// apart (off a 16-byte boundary unless `stride` is a multiple of 4).
+fun checkRows(var backend: Backend, n: int, tokens: int, curStride: int, msgStride: int): bool {
+    val eps = f32(0.000001)
+    val cur = testSignal(tokens * curStride, 29)
+    val msg = testSignal(tokens * msgStride, 31)
+    val gain = testSignal(tokens * n, 37)
+    val forget = testSignal(tokens * n, 41)
+    for (i in 0 until gain.size) {
+        gain[i] = gain[i] / 2.0
+        forget[i] = forget[i] / 2.0
+    }
+    val dc = uploadFloats(backend, cur) ?? return false
+    val dm = uploadFloats(backend, msg) ?? return false
+    val dg = uploadFloats(backend, gain) ?? return false
+    val df = uploadFloats(backend, forget) ?? return false
+    val ctrlIn = backend.allocate(tokens * 2 * n * 4) ?? return false
+    val out = backend.allocate(tokens * n * 4) ?? return false
+    if (!backend.launch("ctrl_in_rows", kernelArgs().pointer(dc).u32(curStride).pointer(dm).u32(msgStride).pointer(ctrlIn)
+        .u32(n).f32(eps), [tokens])) return false
+    if (!backend.launch("control_mix_rows", kernelArgs().pointer(dc).u32(curStride).pointer(dm).u32(msgStride).pointer(dg)
+        .pointer(df).pointer(out).u32(n), [n, tokens])) return false
+    val normed = downloadFloats(backend, ctrlIn, tokens * 2 * n) ?? return false
+    val mixed = downloadFloats(backend, out, tokens * n) ?? return false
+    for (t in 0 until tokens) {
+        for (half in 0 until 2) {
+            val source = if (half == 0) cur else msg
+            val start = t * (if (half == 0) curStride else msgStride)
+            var sum = 0.0
+            for (i in 0 until n) sum += f32ToF64(source[start + i]) * f32ToF64(source[start + i])
+            val factor = 1.0 / sqrt(sum / f64FromInt(n) + f32ToF64(eps))
+            for (i in 0 until n) {
+                val expected = f32ToF64(source[start + i]) * factor
+                val got = normed[t * 2 * n + half * n + i]
+                if (!(fabs(f32ToF64(got) - expected) <= 0.000001 + 0.000003 * fabs(expected))) {
+                    println("ctrl_in_rows (n $n, $tokens tokens): token $t half $half element $i is $got, expected $expected")
+                    return false
+                }
+            }
+        }
+        for (i in 0 until n) {
+            val at = t * n + i
+            val x = f32ToF64(cur[t * curStride + i])
+            val expected = x - referenceTanh(f32ToF64(forget[at])) * x +
+                referenceTanh(f32ToF64(gain[at])) * f32ToF64(msg[t * msgStride + i])
+            if (!(fabs(f32ToF64(mixed[at]) - expected) <= 0.000001 + 0.000002 * fabs(expected))) {
+                println("control_mix_rows (n $n, $tokens tokens): element $at is ${mixed[at]}, expected $expected")
+                return false
+            }
+        }
+    }
+    true
+}
 fun main: int {
     var backend = testPlatform().createBackend(0) ?? return 1
-    if (!check(backend, 5) || !check(backend, 1)) {
+    // Rows shorter than a SIMD group off a 16-byte boundary, Inkling's 2304 aligned and not, and 7 tokens.
+    if (!check(backend, 5) || !check(backend, 1) || !checkRows(backend, 21, 5, 23, 24) ||
+        !checkRows(backend, 2304, 3, 2304, 4608) || !checkRows(backend, 2304, 7, 2306, 2307) ||
+        !checkRows(backend, 1, 2, 1, 3)) {
         println("controller mix test FAILED (${testPlatform().lastError()})")
         return 1
     }

@@ -16,6 +16,7 @@ import "matvec_k.ab"
 import "matvec_nvfp4.ab"
 import "matvec_q8_0.ab"
 import "norm.ab"
+import "quantize.ab"
 import "requant.ab"
 import "rope.ab"
 import "route.ab"
@@ -73,6 +74,12 @@ fun metalRequantGeometry(problem: array<int>): MetalKernelGeometry = metalGroups
 
 // A single group of 1024 threads.
 fun metalSingleGroupGeometry(problem: array<int>): MetalKernelGeometry = MetalKernelGeometry(1, 1, 1024)
+
+// One thread a u32 word of a problem of 16-byte vectors: 64 vectors (256 threads) to a group.
+fun metalWordGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 64, 256)
+
+// One thread an item, 128 to a group.
+fun metalNarrowGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 128, 128)
 
 // One thread.
 fun metalSingleThreadGeometry(problem: array<int>): MetalKernelGeometry = MetalKernelGeometry(1, 1, 1)
@@ -283,6 +290,77 @@ fun metalGateUpSituShape(args: KernelArgs, problem: array<int>): bool = problem[
 // abla_fuse_controller_norm_down (cur, message, weights, gate): its $fuse definition's problem, 64 rows.
 fun metalControllerNormDownShape(args: KernelArgs, problem: array<int>): bool = problem[0] == 64
 
+// ---- prefill: the small kernels over a chunk of tokens (the CUDA set's src/kernels/prefill_small.ab and friends) ----
+
+// copy_rows (src, srcStride, dst, dstStride, count, rows): a problem of count x rows.
+fun metalCopyRowsShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[4] == problem[0] && args.words[5] == problem[1]
+
+// depth_mix_batch (bank, bankStride, nBank, cur, curStride, queries, nQuery, out, outStride, n, eps, tokens): a problem
+// of nQuery x tokens, at most 64 states, a state of at least one element.
+fun metalDepthMixBatchShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[6] == problem[0] && args.words[11] == problem[1] && args.words[2] + 1 <= 64 && args.words[9] > 0
+
+// ctrl_in_rows (cur, curStride, msg, msgStride, ctrlIn, n, eps): a problem of tokens, rows of at least one element.
+fun metalCtrlInRowsShape(args: KernelArgs, problem: array<int>): bool = args.words[5] > 0 && problem[0] > 0
+
+// control_mix_rows (cur, curStride, msg, msgStride, gain, forget, out, n): a problem of n x tokens.
+fun metalControlMixRowsShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[7] == problem[0] && problem[1] > 0
+
+// rmsnorm_three_rows (x, xTokenStride, xQueryStride, w0, w1, w2, y, yQueryStride, n, eps): a problem of tokens x the
+// three rows, rows of at least one element.
+fun metalRmsnormThreeRowsShape(args: KernelArgs, problem: array<int>): bool =
+    problem[1] == 3 && args.words[8] > 0 && problem[0] > 0
+
+// tap_rows (src, taps, pos, n, slot, slots, tokens): a problem of n x tokens, slot one of the slots.
+fun metalTapRowsShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[3] == problem[0] && args.words[6] == problem[1] && args.words[4] < args.words[5]
+
+// l2clip_rows (x, scale, y, rows, dim, t, scaleRows): a problem of rows rows of at least one element, at least one
+// scale row.
+fun metalL2ClipRowsShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[3] == problem[0] && args.words[4] > 0 && args.words[6] > 0
+
+// scale_tau_rows (x, rowLen, pos, floor, alpha, tokens): a problem of rowLen x tokens, a positive floor.
+fun metalScaleTauRowsShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[1] == problem[0] && args.words[5] == problem[1] && args.words[3] > 0
+
+// rel_table_rows (relBias, r, sinks, table, nRel, extent, count): a problem of 1 to extent + 1 entries x count rows,
+// nRel a multiple of 4 up to 32, relBias and r 16-byte aligned.
+fun metalRelTableRowsShape(args: KernelArgs, problem: array<int>): bool =
+    problem[0] >= 1 && problem[0] <= args.words[5] + 1 && args.words[6] == problem[1] && args.words[4] > 0 &&
+        args.words[4] % 4 == 0 && args.words[4] <= 32 && args.words[0] % 16 == 0 && args.words[1] % 16 == 0
+
+// conv_seq (x, history, w, dyn, out, channels, nConv, heads, outScale, tokens): a problem of channels x tokens, 2 to
+// 64 taps, heads dividing the channels.
+fun metalConvSeqShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[5] == problem[0] && args.words[9] == problem[1] && args.words[6] >= 2 && args.words[6] <= 64 &&
+        args.words[7] > 0 && args.words[5] % args.words[7] == 0
+
+// conv_history (x, history, channels, nConv, tokens): a problem of channels, 2 to 64 taps.
+fun metalConvHistoryShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[2] == problem[0] && args.words[3] >= 2 && args.words[3] <= 64
+
+// gather_rows_q8_0 (table, ids, out, cols, count): a problem of cols (whole Q8_0 blocks) x count tokens.
+fun metalGatherRowsQ8Shape(args: KernelArgs, problem: array<int>): bool =
+    args.words[3] == problem[0] && args.words[3] % 32 == 0 && args.words[4] == problem[1]
+
+// checkpoint_window (cache, snapshot, first, live, window, slots, vectorsPerRow, heads, restore): 1 <= live <= window
+// <= slots, a problem of heads x live x vectorsPerRow vectors.
+fun metalCheckpointWindowShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[3] > 0 && args.words[3] <= args.words[4] && args.words[4] <= args.words[5] && args.words[6] > 0 &&
+        args.words[7] > 0 && problem[0] == args.words[3] * args.words[6] * args.words[7]
+
+// quantize_rows_i8 (x, qx, sx, rows, cols): a problem of cols / 4 words x rows, cols a multiple of 64, the three
+// buffers 4-byte aligned.
+fun metalQuantizeRowsI8Shape(args: KernelArgs, problem: array<int>): bool =
+    args.words[3] == problem[1] && args.words[4] > 0 && args.words[4] % 64 == 0 && args.words[4] / 4 == problem[0] &&
+        args.words[0] % 4 == 0 && args.words[1] % 4 == 0 && args.words[2] % 4 == 0
+
+// sum_slices (y, n, slices): a problem of n, at least one slice.
+fun metalSumSlicesShape(args: KernelArgs, problem: array<int>): bool = args.words[1] == problem[0] && args.words[2] > 0
+
 // ---- the registry ----
 
 private val metalArgsBinary = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
@@ -349,6 +427,34 @@ private val metalArgsRelTable = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_
 private val metalArgsGateUpSitu =
     [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER]
 private val metalArgsControllerNormDown = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER]
+private val metalArgsCopyRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_U32]
+private val metalArgsDepthMixBatch = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_F32, KERNEL_ARG_U32]
+private val metalArgsCtrlInRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_F32]
+private val metalArgsControlMixRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
+private val metalArgsRmsnormThreeRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32]
+private val metalArgsTapRows = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
+private val metalArgsL2ClipRows = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_U32, KERNEL_ARG_F32, KERNEL_ARG_U32]
+private val metalArgsScaleTauRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_F32, KERNEL_ARG_U32]
+private val metalArgsConvSeq = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32, KERNEL_ARG_U32]
+private val metalArgsConvHistory = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_U32]
+private val metalArgsGatherRows = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_U32]
+private val metalArgsCheckpointWindow = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
+private val metalArgsQuantizeRows = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_U32]
+private val metalArgsSumSlices = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32]
 // Packed weights and tables are bytes (KernelU8Buffer); the other pointers are f32.
 private val metalBytesFirst = [1]
 private val metalBytesFirstTwo = [1, 1]
@@ -503,7 +609,36 @@ val metalKernelSpecs = [
     metalKernel(metalGateUpSituKernel, metalArgsGateUpSitu, metalGateUpSituShape, metalRowGeometry, 2, 3,
         metalBytesFirst),
     metalKernel(metalControllerNormDownKernel, metalArgsControllerNormDown, metalControllerNormDownShape,
-        metalRowGeometry)
+        metalRowGeometry),
+    // prefill: elementwise.ab
+    metalKernel(metalCopyRowsKernel, metalArgsCopyRows, metalCopyRowsShape, metalQuadGeometry, 2),
+    metalKernel(metalControlMixRowsKernel, metalArgsControlMixRows, metalControlMixRowsShape, metalQuadGeometry, 2),
+    metalKernel(metalSumSlicesKernel, metalArgsSumSlices, metalSumSlicesShape, metalQuadGeometry),
+    // prefill: norm.ab
+    metalKernel(metalRmsnormThreeRowsKernel, metalArgsRmsnormThreeRows, metalRmsnormThreeRowsShape, metalGroupGeometry,
+        2),
+    metalKernel(metalCtrlInRowsKernel, metalArgsCtrlInRows, metalCtrlInRowsShape, metalGroupGeometry),
+    metalKernel(metalL2ClipRowsKernel, metalArgsL2ClipRows, metalL2ClipRowsShape, metalRowGeometry,
+        nullablePointer = 1),
+    // prefill: controller.ab
+    metalKernel(metalDepthMixBatchKernel, metalArgsDepthMixBatch, metalDepthMixBatchShape, metalGroupGeometry, 2),
+    // prefill: step.ab
+    metalKernel(metalScaleTauRowsKernel, metalArgsScaleTauRows, metalScaleTauRowsShape, metalQuadGeometry, 2),
+    metalKernel(metalTapRowsKernel, metalArgsTapRows, metalTapRowsShape, metalQuadGeometry, 2),
+    metalKernel(metalTapRowsTapRingKernel, metalArgsTapRows, metalTapRowsShape, metalQuadGeometry, 2),
+    // prefill: route.ab
+    metalKernel(metalRelTableRowsKernel, metalArgsRelTable, metalRelTableRowsShape, metalElementwiseGeometry, 2),
+    // prefill: tail.ab
+    metalKernel(metalConvSeqKernel, metalArgsConvSeq, metalConvSeqShape, metalElementwiseGeometry, 2, 3),
+    metalKernel(metalConvHistoryKernel, metalArgsConvHistory, metalConvHistoryShape, metalElementwiseGeometry),
+    // prefill: matvec_q8_0.ab
+    metalKernel(metalGatherRowsQ8Kernel, metalArgsGatherRows, metalGatherRowsQ8Shape, metalElementwiseGeometry, 2,
+        elementBytes = metalBytesFirst),
+    // prefill: kv_cache.ab
+    metalKernel(metalCheckpointWindowKernel, metalArgsCheckpointWindow, metalCheckpointWindowShape,
+        metalWordGeometry),
+    // prefill: quantize.ab
+    metalKernel(metalQuantizeRowsI8Kernel, metalArgsQuantizeRows, metalQuantizeRowsI8Shape, metalNarrowGeometry, 2)
 ]
 
 fun metalKernelSpec(name: string): MetalKernelSpec? {

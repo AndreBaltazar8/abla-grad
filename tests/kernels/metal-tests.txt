@@ -30,3 +30,5 @@ tail_fused_test
 abla_tail_test
 fused_gate_up_test
 fused_controller_test
+prefill_small_test
+checkpoint_window_test

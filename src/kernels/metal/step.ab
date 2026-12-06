@@ -1,7 +1,8 @@
 // The step-buffer kernels of the metal kernel set (registry.ab): step_advance and step_record (one thread each), and
 // scale_tau and tap_store_step (four elements a thread, as elementwise.ab), which read the position from the step
-// buffer. The step buffer is u32 words: [0] the token, [1] the position, [2] and [3] reserved, then the token log from
-// word 4 (src/kernels/step.ab).
+// buffer; and their prefill forms over the tokens of a chunk, scale_tau_rows and tap_rows, which read the chunk's first
+// position from a u32 word. The step buffer is u32 words: [0] the token, [1] the position, [2] and [3] reserved, then
+// the token log from word 4 (src/kernels/step.ab).
 import "abla/kernel"
 import "abla/simd"
 import "elementwise.ab"
@@ -14,6 +15,9 @@ val metalStepRecordKernel = "step_record"
 val metalScaleTauKernel = "scale_tau"
 val metalTapStoreStepKernel = "tap_store_step"
 val metalTapStoreStepTapRingKernel = "tap_store_step_tap_ring"
+val metalScaleTauRowsKernel = "scale_tau_rows"
+val metalTapRowsKernel = "tap_rows"
+val metalTapRowsTapRingKernel = "tap_rows_tap_ring"
 
 /** step[1] += 1: the next position. */
 @kernel
@@ -58,24 +62,6 @@ trusted fun metal_scale_tau(x: KernelF32Buffer, step: KernelU32Buffer, logFloor:
     }
 }
 
-// dst[at + j] = src[j] for this thread's four elements j < n, from i: one 16-byte load of src when they are inside and
-// aligned.
-private trusted fun metalCopyQuad(src: KernelF32Buffer, i: int, n: int, dst: KernelF32Buffer,
-    at: int) {
-    if (metalQuadFast(src, i, n)) {
-        val v = src.load4Aligned(i)
-        dst.store(at + i, v.get(0))
-        dst.store(at + i + 1, v.get(1))
-        dst.store(at + i + 2, v.get(2))
-        dst.store(at + i + 3, v.get(3))
-    } else {
-        var j = i
-        while (j < n && j < i + 4) {
-            dst.store(at + j, src.load(j))
-            j += 1
-        }
-    }
-}
 
 /** tap[step[1]][slot][i] = src[i] for i < n: a hidden state into the tap record of the position (tap [position][slots][n]). */
 @kernel
@@ -84,7 +70,7 @@ fun metal_tap_store_step(src: KernelF32Buffer, tap: KernelF32Buffer, step: Kerne
     slots: int) {
     val i = metalQuadStart()
     if (i >= n) return
-    metalCopyQuad(src, i, n, tap, (step.load(1) * slots + slot) * n)
+    metalCopyRowQuad(src, 0, i, n, tap, (step.load(1) * slots + slot) * n)
 }
 
 /**
@@ -97,5 +83,55 @@ fun metal_tap_store_step_tap_ring(src: KernelF32Buffer, tap: KernelF32Buffer, st
     slot: int, slots: int) {
     val i = metalQuadStart()
     if (i >= n) return
-    metalCopyQuad(src, i, n, tap, ((step.load(1) % 2048) * slots + slot) * n)
+    metalCopyRowQuad(src, 0, i, n, tap, ((step.load(1) % 2048) * slots + slot) * n)
+}
+
+/**
+ * x[t * rowLen + i] *= tau(pos[0] + t) for i < rowLen and the tokens t of a chunk (group row y), with scale_tau's tau
+ * and logFloor = floor.
+ */
+@kernel
+trusted fun metal_scale_tau_rows(x: KernelF32Buffer, rowLen: int, pos: KernelU32Buffer, floor: int,
+    alpha: f32, tokens: int) {
+    val i = metalQuadStart()
+    val t = kernelGroupIdY()
+    if (i >= rowLen || t >= tokens) return
+    val tau = metalTau(pos.load(0) + t, metalF32(floor), alpha)
+    val start = t * rowLen
+    if (metalRowQuadFast(x, start, i, rowLen)) {
+        val v = x.load4Aligned(start + i)
+        x.store(start + i, v.get(0) * tau)
+        x.store(start + i + 1, v.get(1) * tau)
+        x.store(start + i + 2, v.get(2) * tau)
+        x.store(start + i + 3, v.get(3) * tau)
+    } else {
+        var j = i
+        while (j < rowLen && j < i + 4) {
+            x.store(start + j, x.load(start + j) * tau)
+            j += 1
+        }
+    }
+}
+
+/**
+ * The taps of a chunk: taps[((pos[0] + t) * slots + slot) * n + i] = src[t * n + i] for i < n and the tokens t (group
+ * row y), the record of each token's position (taps [position][slots][n]).
+ */
+@kernel
+fun metal_tap_rows(src: KernelF32Buffer, taps: KernelF32Buffer, pos: KernelU32Buffer, n: int,
+    slot: int, slots: int, tokens: int) {
+    val i = metalQuadStart()
+    val t = kernelGroupIdY()
+    if (i >= n || t >= tokens) return
+    metalCopyRowQuad(src, t * n, i, n, taps, ((pos.load(0) + t) * slots + slot) * n)
+}
+
+/** tap_rows into the drafter's ring of 2048 positions: the record of position (pos[0] + t) mod 2048. */
+@kernel
+fun metal_tap_rows_tap_ring(src: KernelF32Buffer, taps: KernelF32Buffer, pos: KernelU32Buffer,
+    n: int, slot: int, slots: int, tokens: int) {
+    val i = metalQuadStart()
+    val t = kernelGroupIdY()
+    if (i >= n || t >= tokens) return
+    metalCopyRowQuad(src, t * n, i, n, taps, (((pos.load(0) + t) % 2048) * slots + slot) * n)
 }

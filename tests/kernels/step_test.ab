@@ -1,5 +1,6 @@
 // The step-buffer kernels (kv_store_step, scale_tau, tap_store_step, step_advance, step_record, the speculation cycle)
-// against the position-argument kernels they replace and host references. With a kernel set that lacks some of them
+// against the position-argument kernels they replace and host references, and their prefill forms over a chunk of
+// tokens from a position word (tap_rows, tap_rows_tap_ring, scale_tau_rows) against host references. With a kernel set that lacks some of them
 // (testSetHas), the others are checked and the missing ones named.
 import "abla/io"
 import "abla/float"
@@ -179,6 +180,74 @@ fun run(var backend: Backend, var skipped: array<string>): bool {
             }
         }
     }
+    // tap_rows from position 3 and tap_rows_tap_ring from position 2045 (records 2045 to 2047, then 0 and 1 of the
+    // ring's 2048), rows of an odd width, of 64 and (tap_rows) of Inkling's 2304: only the chunk's records' slot 1 of 4
+    // change, to the tokens' rows.
+    if (has(["tap_rows", "tap_rows_tap_ring"], skipped)) {
+        val slots = 4
+        val slot = 1
+        val tokens = 5
+        for (n in [37, 64, 2304]) {
+            val src = testSignal(tokens * n, 67)
+            val dsrc = uploadFloats(backend, src) ?? return false
+            for (ring in (if (n < 2304) [false, true] else [false])) {
+                val records = if (ring) 2048 else 9
+                val first = if (ring) 2045 else 3
+                val count = records * slots * n
+                val fill: array<f32> = []
+                for (i in 0 until count) fill.append(-1.0)
+                val dtap = uploadFloats(backend, fill) ?? return false
+                val dpos = uploadWords(backend, [first]) ?? return false
+                val kernel = if (ring) "tap_rows_tap_ring" else "tap_rows"
+                if (!backend.launch(kernel, kernelArgs().pointer(dsrc).pointer(dtap).pointer(dpos).u32(n).u32(slot)
+                    .u32(slots).u32(tokens), [n, tokens])) return false
+                val tap = downloadFloats(backend, dtap, count) ?? return false
+                val want: array<f32> = []
+                for (w in fill) want.append(w)
+                for (t in 0 until tokens) {
+                    val record = (first + t) % records
+                    for (i in 0 until n) want[(record * slots + slot) * n + i] = src[t * n + i]
+                }
+                var wrong = -1
+                for (i in 0 until count) if (wrong < 0 && tap[i] != want[i]) wrong = i
+                if (wrong >= 0) {
+                    println("$kernel n $n: tap element $wrong is ${tap[wrong]}, expected ${want[wrong]}")
+                    ok = false
+                }
+            }
+        }
+    }
+
+    // scale_tau_rows over chunks whose positions cross the floor (tau 1 below it), of an odd width and of Inkling's
+    // 2304 deep into the context.
+    if (has(["scale_tau_rows"], skipped)) {
+        val firsts = [0, 1000]
+        val floors = [4, 2]
+        val widths = [101, 2304]
+        val tokens = 7
+        for (index in 0 until 2) {
+            val n = widths[index]
+            val x = testSignal(tokens * n, 71 + index)
+            val dx = uploadFloats(backend, x) ?? return false
+            val dpos = uploadWords(backend, [firsts[index]]) ?? return false
+            if (!backend.launch("scale_tau_rows", kernelArgs().pointer(dx).u32(n).pointer(dpos).u32(floors[index]).f32(0.5)
+                .u32(tokens), [n, tokens])) return false
+            val scaled = downloadFloats(backend, dx, tokens * n) ?? return false
+            for (t in 0 until tokens) {
+                val ratio = f64FromInt(firsts[index] + t + 1) / f64FromInt(floors[index])
+                val tau = 1.0 + 0.5 * log(if (ratio > 1.0) ratio else 1.0)
+                for (i in 0 until n) {
+                    val expected = f32ToF64(x[t * n + i]) * tau
+                    val got = f32ToF64(scaled[t * n + i])
+                    if (!(fabs(got - expected) <= 0.000001 + fabs(expected) * 0.000002)) {
+                        println("scale_tau_rows from ${firsts[index]} token $t [$i]: expected $expected, got $got")
+                        ok = false
+                    }
+                }
+            }
+        }
+    }
+
     // step_advance: position moves, token stays
     if (has(["step_advance"], skipped)) {
         if (!backend.launch("step_advance", kernelArgs().pointer(step), [1])) return false

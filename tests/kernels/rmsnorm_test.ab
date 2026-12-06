@@ -95,11 +95,53 @@ fun verifyThree(backend: Backend): bool {
     testRmsnormThree(backend, 259) && testRmsnormThree(backend, 2304)
 }
 
+// rmsnorm_three_rows over `tokens` tokens against the FP64 reference: x row (t, j) at t * xTokenStride + j *
+// xQueryStride (one shared row a token when xQueryStride is 0), y row (t, j) at j * yQueryStride + t * n.
+trusted fun testRmsnormThreeRows(backend: Backend, n: int, tokens: int, xTokenStride: int, xQueryStride: int): bool {
+    val eps = f32(0.00001)
+    val yQueryStride = tokens * n + 3
+    val xCount = (tokens - 1) * xTokenStride + 2 * xQueryStride + n
+    val inputs: array<f32> = []
+    val weights: array<f32> = []
+    for (i in 0 until xCount) inputs.append(f32FromInt((i * 13) % 41 - 20) / 16.0)
+    for (i in 0 until 3 * n) weights.append(f32FromInt((i * 23) % 71 - 33) / 32.0)
+    val input = testFloatBuffer(inputs)
+    val weight = testFloatBuffer(weights)
+    val output = nativeByteBuffer(3 * yQueryStride * 4)
+    val x = backend.allocate(input.capacity) ?? return false
+    val w = backend.allocate(weight.capacity) ?? return false
+    val y = backend.allocate(output.capacity) ?? return false
+    if (!backend.upload(x, 0, nativePointerAddress(input.address), input.capacity) ||
+        !backend.upload(w, 0, nativePointerAddress(weight.address), weight.capacity)) return false
+    if (!backend.launch("rmsnorm_three_rows", kernelArgs().pointer(x).u32(xTokenStride).u32(xQueryStride).pointer(w)
+        .pointer(w, n * 4).pointer(w, 2 * n * 4).pointer(y).u32(yQueryStride).u32(n).f32(eps), [tokens, 3])) return false
+    val address = nativePointerAddress(output.address)
+    if (!backend.download(y, 0, address, output.capacity)) return false
+    for (t in 0 until tokens) for (j in 0 until 3) {
+        val start = t * xTokenStride + j * xQueryStride
+        var sum = 0.0
+        for (i in 0 until n) sum += f32ToF64(inputs[start + i]) * f32ToF64(inputs[start + i])
+        val rms = sqrt(sum / f64FromInt(n) + f32ToF64(eps))
+        for (i in 0 until n) {
+            val expected = f32ToF64(inputs[start + i]) * f32ToF64(weights[j * n + i]) / rms
+            if (!testNear("rmsnorm_three_rows n $n token $t row $j", i, testLoadFloat(address, j * yQueryStride + t * n + i),
+                expected, 0.000003, 0.000001)) return false
+        }
+    }
+    true
+}
+
+// rmsnorm_three_rows: rows of one element, odd rows off a 16-byte boundary, and Inkling's 2304 from the depth mix's
+// [token][3][n] output and from one shared row a token.
+fun verifyThreeRows(backend: Backend): bool =
+    testRmsnormThreeRows(backend, 1, 2, 3, 1) && testRmsnormThreeRows(backend, 259, 5, 3 * 259 + 2, 259) &&
+    testRmsnormThreeRows(backend, 2304, 4, 3 * 2304, 2304) && testRmsnormThreeRows(backend, 2304, 7, 2304, 0)
+
 // Rows shorter than a SIMD group, Llama 3.2 1B's 2048, odd and off a 16-byte boundary.
 fun verify(backend: Backend): bool =
     testRmsnorm(backend, true) && testRmsnorm(backend, false) &&
     testRmsnorm(backend, true, 2304) && testRmsnorm(backend, false, 2304) &&
     testRmsnorm(backend, true, 7) && testRmsnorm(backend, true, 2048) && testRmsnorm(backend, false, 2048) &&
     testRmsnorm(backend, true, 2049) && testRmsnorm(backend, true, 2048, 1) && testRmsnorm(backend, true, 2048, 4) &&
-    testRmsnorm(backend, true, 8192) && verifyThree(backend)
+    testRmsnorm(backend, true, 8192) && verifyThree(backend) && verifyThreeRows(backend)
 fun main: int = runCudaKernelTest("rmsnorm (weighted and weightless, in place)", verify)

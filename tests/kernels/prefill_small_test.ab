@@ -1,9 +1,13 @@
 // The batched prefill kernels against the decode kernels run token by token: conv_seq + conv_history vs conv_step, depth_mix_batch vs depth_mix,
-// attention_prefill_rel vs attention_decode_rel, plus the small data-movement kernels against a CPU reference. Agreement is to f32 rounding (1e-4 relative).
+// attention_prefill_rel vs attention_decode_rel, to f32 rounding (1e-4 relative); plus the small data-movement and row kernels (copy_rows, sum_slices,
+// l2clip_rows, rel_table_rows, gather_rows_q8_0, quantize_rows_i8) against CPU references. Kernels the kernel set lacks are named, not checked.
 import "../../src/backend/backend.ab"
+import "../device_platform.ab"
 import "device_test_support.ab"
 import "abla/float"
 import "abla/io"
+import "abla/math"
+import "abla/text"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 
@@ -45,10 +49,11 @@ fun same(label: string, a: array<f32>, b: array<f32>, relative: f64 = 0.0001, ab
     true
 }
 
-fun testConv(backend: Backend): bool {
+// conv_verify_four (nConv 4) runs where the kernel set has it.
+fun testConv(backend: Backend, nConv: int): bool {
     val channels = 70
-    val nConv = 4
     val heads = 5
+    val verify = nConv == 4 && testSetHas("conv_verify_four")
     val tokens = 9
     val scale = f64ToF32(0.35)
     for (dynamic in [false, true]) {
@@ -81,7 +86,7 @@ fun testConv(backend: Backend): bool {
         args.u32(tokens)
         args.pointer(snapshots)
         args.u32(stride)
-        ok = ok && backend.launch("conv_verify_four", args, [channels, tokens])
+        if (verify) ok = ok && backend.launch("conv_verify_four", args, [channels, tokens])
         ok = ok && backend.launch("conv_history", kernelArgs().pointer(x).pointer(historyA).u32(channels).u32(nConv).u32(tokens), [channels])
         for (t in 0 until tokens) {
             if (dynamic) {
@@ -91,15 +96,16 @@ fun testConv(backend: Backend): bool {
                 ok = ok && backend.launch("conv_step", kernelArgs().pointer(x, t * channels * 4).pointer(historyB).pointer(w).u64(0)
                     .pointer(outB, t * channels * 4).u32(channels).u32(nConv).u32(heads).f32(scale), [channels])
             }
-            if (!ok || !same("verify snapshot $t", downloadFloats(backend, snapshots, t * stride * 4, (nConv - 1) * channels) ?? return false,
+            if (!ok) return false
+            if (verify && !same("verify snapshot $t", downloadFloats(backend, snapshots, t * stride * 4, (nConv - 1) * channels) ?? return false,
                 downloadFloats(backend, historyB, 0, (nConv - 1) * channels) ?? return false, 0.0, 0.0)) return false
         }
         val a = downloadFloats(backend, outA, 0, tokens * channels) ?? return false
-        if (!same("verify conv output", a, downloadFloats(backend, fused, 0, tokens * channels) ?? return false, 0.0, 0.0)) return false
+        if (verify && !same("verify conv output", a, downloadFloats(backend, fused, 0, tokens * channels) ?? return false, 0.0, 0.0)) return false
         val b = downloadFloats(backend, outB, 0, tokens * channels) ?? return false
         val ha = downloadFloats(backend, historyA, 0, (nConv - 1) * channels) ?? return false
         val hb = downloadFloats(backend, historyB, 0, (nConv - 1) * channels) ?? return false
-        if (!same("conv_seq out (dyn $dynArg)", a, b) || !same("conv_history (dyn $dynArg)", ha, hb)) return false
+        if (!same("conv_seq out (nConv $nConv, dyn $dynArg)", a, b) || !same("conv_history (nConv $nConv, dyn $dynArg)", ha, hb)) return false
     }
     // fewer tokens than the history is long: the history keeps older entries
     val x = deviceFloats(backend, 2 * channels, 6, 0.03) ?? return false
@@ -117,8 +123,8 @@ fun testConv(backend: Backend): bool {
         downloadFloats(backend, historyB, 0, (nConv - 1) * channels) ?? return false)
 }
 
-fun testDepthMix(backend: Backend): bool {
-    val n = 300
+// n of 300 (a float at a time) and of 256 (16 bytes at a time).
+fun testDepthMix(backend: Backend, n: int): bool {
     val nBank = 5
     val nQuery = 3
     val tokens = 6
@@ -135,10 +141,18 @@ fun testDepthMix(backend: Backend): bool {
             .pointer(outB, t * nQuery * n * 4).u32(n).f32(f64ToF32(0.000001)), [nQuery])
     }
     if (!ok) return false
-    same("depth_mix_batch", downloadFloats(backend, outA, 0, tokens * nQuery * n) ?? return false, downloadFloats(backend, outB, 0, tokens * nQuery * n) ?? return false)
+    same("depth_mix_batch n $n", downloadFloats(backend, outA, 0, tokens * nQuery * n) ?? return false, downloadFloats(backend, outB, 0, tokens * nQuery * n) ?? return false)
 }
 
+// attention_prefill_rel and attention_prefill_tc where the kernel set has them.
 fun testAttention(backend: Backend): bool {
+    val rel = testSetHas("attention_prefill_rel")
+    val tc = testSetHas("attention_prefill_tc")
+    val missing: array<string> = []
+    if (!rel) missing.append("attention_prefill_rel")
+    if (!tc) missing.append("attention_prefill_tc")
+    if (missing.size > 0) println("prefill: not in the ${testPlatform().kernelSet()} kernel set, not checked: ${missing.join(", ")}")
+    if (!rel && !tc) return true
     val nHead = 6
     val nKvHead = 2
     val dim = 128
@@ -154,7 +168,7 @@ fun testAttention(backend: Backend): bool {
         val table = deviceFloats(backend, tokens * nHead * (extent + 1), 13, 0.02) ?? return false
         val outA = deviceFloats(backend, tokens * nHead * dim, 0, 0.0) ?? return false
         val outB = deviceFloats(backend, tokens * nHead * dim, 0, 0.0) ?? return false
-        var ok = backend.launch("attention_prefill_rel", kernelArgs().pointer(q).pointer(k).pointer(v).pointer(table).pointer(outA).u32(nHead).u32(nKvHead).u32(dim)
+        var ok = !rel || backend.launch("attention_prefill_rel", kernelArgs().pointer(q).pointer(k).pointer(v).pointer(table).pointer(outA).u32(nHead).u32(nKvHead).u32(dim)
             .u32(window).u32(firstPos).u32(extent).u32(maxCtx).f32(scale), [nHead, tokens])
         for (t in 0 until tokens) {
             val pos = firstPos + t
@@ -165,18 +179,304 @@ fun testAttention(backend: Backend): bool {
         }
         val outC = deviceFloats(backend, tokens * nHead * dim, 0, 0.0) ?? return false
         val posBuf = deviceWord(backend, firstPos) ?? return false
-        ok = ok && backend.launch("attention_prefill_tc", kernelArgs().pointer(q).pointer(k).pointer(v).pointer(table).pointer(outC).u32(nHead).u32(nKvHead)
+        if (tc) ok = ok && backend.launch("attention_prefill_tc", kernelArgs().pointer(q).pointer(k).pointer(v).pointer(table).pointer(outC).u32(nHead).u32(nKvHead)
             .u32(window).pointer(posBuf).u32(extent).u32(maxCtx).f32(scale).u32(tokens), [nHead, (tokens + 31) / 32])
         if (!ok) return false
         // f16 inputs and probabilities: about 2^-11 per term
-        if (!same("attention_prefill_tc window $window", downloadFloats(backend, outC, 0, tokens * nHead * dim) ?? return false,
+        if (tc && !same("attention_prefill_tc window $window", downloadFloats(backend, outC, 0, tokens * nHead * dim) ?? return false,
             downloadFloats(backend, outB, 0, tokens * nHead * dim) ?? return false, 0.004, 0.0004)) return false
-        if (!same("attention_prefill_rel window $window", downloadFloats(backend, outA, 0, tokens * nHead * dim) ?? return false,
+        if (rel && !same("attention_prefill_rel window $window", downloadFloats(backend, outA, 0, tokens * nHead * dim) ?? return false,
             downloadFloats(backend, outB, 0, tokens * nHead * dim) ?? return false)) return false
     }
     true
 }
 
-fun verify(backend: Backend): bool = testConv(backend) && testDepthMix(backend) && testAttention(backend)
+// The host copy of what deviceFloats uploads.
+fun hostFloats(count: int, seed: int, scale: f32): array<f32> {
+    val values: array<f32> = []
+    for (i in 0 until count) values.append(f32FromInt((i * 37 + seed * 11 + i / 13 * 5 + i / 101 * seed) % 61 - 30) * scale)
+    values
+}
 
-fun main: int = runCudaKernelTest("conv_seq, depth_mix_batch, attention_prefill_rel (prefill)", verify)
+// A device buffer of the u32 words `values`.
+trusted fun deviceWords(backend: Backend, values: array<int>): DeviceBuffer? {
+    val host = nativeByteBuffer(values.size * 4 + 8)
+    for (i in 0 until values.size) ablaUnsafeStoreU32(nativePointerFromAddress(nativePointerAddress(host.address) + i * 4), values[i])
+    val device = backend.allocate(values.size * 4 + 8)
+    if (device == null || !backend.upload(device, 0, nativePointerAddress(host.address), values.size * 4)) return null
+    device
+}
+
+// A device buffer of the floats `values`.
+trusted fun deviceValues(backend: Backend, values: array<f32>): DeviceBuffer? {
+    val words: array<int> = []
+    for (v in values) words.append(int(f32ToBits(v)))
+    deviceWords(backend, words)
+}
+
+trusted fun downloadWordsAt(backend: Backend, device: DeviceBuffer, count: int): array<int>? {
+    val host = nativeByteBuffer(count * 4 + 8)
+    if (!backend.download(device, 0, nativePointerAddress(host.address), count * 4)) return null
+    val values: array<int> = []
+    for (i in 0 until count) values.append(ablaUnsafeLoadU32(nativePointerFromAddress(nativePointerAddress(host.address) + i * 4)))
+    values
+}
+
+fun sameBits(label: string, got: array<f32>, want: array<f32>): bool {
+    for (i in 0 until want.size) {
+        if (f32ToBits(got[i]) != f32ToBits(want[i])) {
+            eprintln("$label value $i: expected ${want[i]}, got ${got[i]}")
+            return false
+        }
+    }
+    true
+}
+
+// copy_rows between strided rows (off and on 16-byte boundaries): the rows' first count floats, nothing else.
+fun testCopyRows(backend: Backend): bool {
+    val counts = [33, 64, 1]
+    val rowCounts = [5, 3, 1]
+    val srcStrides = [37, 128, 1]
+    val dstStrides = [41, 96, 2]
+    for (index in 0 until 3) {
+        val count = counts[index]
+        val rows = rowCounts[index]
+        val srcStride = srcStrides[index]
+        val dstStride = dstStrides[index]
+        val src = deviceFloats(backend, rows * srcStride, 14, 0.5) ?? return false
+        val dst = deviceFloats(backend, rows * dstStride, 15, 0.25) ?? return false
+        if (!backend.launch("copy_rows", kernelArgs().pointer(src).u32(srcStride).pointer(dst).u32(dstStride).u32(count).u32(rows),
+            [count, rows])) return false
+        val from = hostFloats(rows * srcStride, 14, 0.5)
+        val want = hostFloats(rows * dstStride, 15, 0.25)
+        for (r in 0 until rows) for (i in 0 until count) want[r * dstStride + i] = from[r * srcStride + i]
+        if (!sameBits("copy_rows $count x $rows", downloadFloats(backend, dst, 0, rows * dstStride) ?? return false, want)) return false
+    }
+    true
+}
+
+// sum_slices: y[i] plus the other slices' element i in slice order (the f32 sums themselves), n odd and aligned.
+fun testSumSlices(backend: Backend): bool {
+    val sizes = [1001, 1024, 5]
+    val sliceCounts = [3, 4, 1]
+    for (index in 0 until 3) {
+        val n = sizes[index]
+        val slices = sliceCounts[index]
+        val y = deviceFloats(backend, n * slices, 18, 0.01) ?? return false
+        if (!backend.launch("sum_slices", kernelArgs().pointer(y).u32(n).u32(slices), [n])) return false
+        val values = hostFloats(n * slices, 18, 0.01)
+        val want: array<f32> = []
+        for (i in 0 until n) {
+            var sum = values[i]
+            for (s in 1 until slices) sum = sum + values[s * n + i]
+            want.append(sum)
+        }
+        if (!sameBits("sum_slices n $n", downloadFloats(backend, y, 0, n) ?? return false, want)) return false
+    }
+    true
+}
+
+// l2clip_rows in place over tokens x heads rows whose scales repeat every scaleRows rows (and without scales), rows of
+// a relative position block (16), an odd width and a head (128), against the FP64 reference.
+fun testL2ClipRows(backend: Backend): bool {
+    val dims = [16, 7, 128]
+    val rowCounts = [12, 4, 6]
+    val scaleRowCounts = [3, 2, 1]
+    for (index in 0 until 3) {
+        for (scaled in [true, false]) {
+            val dim = dims[index]
+            val rows = rowCounts[index]
+            val scaleRows = scaleRowCounts[index]
+            val t = f64ToF32(0.6)
+            val x = deviceFloats(backend, rows * dim, 16, 0.05) ?? return false
+            val scale = deviceFloats(backend, scaleRows * dim, 17, 0.1) ?? return false
+            var args = kernelArgs().pointer(x)
+            if (scaled) args.pointer(scale) else args.u64(0)
+            args.pointer(x)
+            args.u32(rows)
+            args.u32(dim)
+            args.f32(t)
+            args.u32(scaleRows)
+            if (!backend.launch("l2clip_rows", args, [rows])) return false
+            val got = downloadFloats(backend, x, 0, rows * dim) ?? return false
+            val xs = hostFloats(rows * dim, 16, 0.05)
+            val ss = hostFloats(scaleRows * dim, 17, 0.1)
+            for (r in 0 until rows) {
+                val v: array<f64> = []
+                var sum = 0.0
+                for (d in 0 until dim) {
+                    val value = f32ToF64(xs[r * dim + d]) * (if (scaled) f32ToF64(ss[r % scaleRows * dim + d]) else 1.0)
+                    v.append(value)
+                    sum += value * value
+                }
+                val norm = sqrt(sum)
+                val limit = f32ToF64(t)
+                val factor = limit / (if (norm > limit) norm else limit)
+                for (d in 0 until dim) {
+                    if (!testNear("l2clip_rows dim $dim scaled $scaled row $r", d, got[r * dim + d], v[d] * factor, 0.000003, 0.000001)) return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// rel_table_rows for tokens x heads rows of nRel 4, 16 and 32, all entries and fewer (a relLimit below the extent),
+// against the FP64 reference within the f32 error of the dot.
+fun testRelTableRows(backend: Backend): bool {
+    val extent = 20
+    val count = 21
+    for (nRel in [4, 16, 32]) {
+        for (entries in [extent + 1, 9]) {
+            val relBias = deviceFloats(backend, extent * nRel, 19, 0.03) ?? return false
+            val r = deviceFloats(backend, count * nRel, 20, 0.04) ?? return false
+            val sinks = deviceFloats(backend, count, 21, 0.1) ?? return false
+            val table = deviceFloats(backend, count * (extent + 1), 22, 0.0) ?? return false
+            if (!backend.launch("rel_table_rows", kernelArgs().pointer(relBias).pointer(r).pointer(sinks).pointer(table).u32(nRel).u32(extent)
+                .u32(count), [entries, count])) return false
+            val got = downloadFloats(backend, table, 0, count * (extent + 1)) ?? return false
+            val bias = hostFloats(extent * nRel, 19, 0.03)
+            val rs = hostFloats(count * nRel, 20, 0.04)
+            val sink = hostFloats(count, 21, 0.1)
+            for (hh in 0 until count) for (d in 0 until entries) {
+                var sum = 0.0
+                var size = 0.0
+                if (d < extent) {
+                    for (k in 0 until nRel) {
+                        val term = f32ToF64(bias[d * nRel + k]) * f32ToF64(rs[hh * nRel + k])
+                        sum += term
+                        size += fabs(term)
+                    }
+                }
+                val expected = sum - f32ToF64(sink[hh])
+                val value = f32ToF64(got[hh * (extent + 1) + d])
+                if (!(fabs(value - expected) <= 0.000001 + 0.000002 * (size + fabs(expected)))) {
+                    eprintln("rel_table_rows nRel $nRel entries $entries: row $hh entry $d is $value, expected $expected")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// The value of the binary16 bits h.
+fun halfValue(h: int): f64 {
+    val exponent = (h >> 10) & 31
+    var value = f64FromInt(if (exponent == 0) h & 1023 else 1024 + (h & 1023))
+    var shift = (if (exponent == 0) 1 else exponent) - 25
+    while (shift > 0) {
+        value = value * 2.0
+        shift -= 1
+    }
+    while (shift < 0) {
+        value = value / 2.0
+        shift += 1
+    }
+    if (h >= 32768) -value else value
+}
+
+// gather_rows_q8_0 of token ids (repeated, out of order) from a Q8_0 table of 5 rows, rows of one block, 2 and 7: the
+// exact products of the blocks' f16 scales (a subnormal among them) and signed bytes.
+fun testGatherRows(backend: Backend): bool {
+    val tableRows = 5
+    val ids = [3, 0, 4, 3, 1, 2]
+    val scales = [15360, 14336, 46080, 11264, 16896, 1, 48128]
+    for (cols in [32, 64, 224]) {
+        val blocks = cols / 32
+        val bytes: array<int> = []
+        for (b in 0 until tableRows * blocks) {
+            val h = scales[b % scales.size]
+            bytes.append(h & 255)
+            bytes.append(h >> 8)
+            for (q in 0 until 32) bytes.append((q * 7 + b * 29 + 3) % 256)
+        }
+        while (bytes.size % 4 != 0) bytes.append(0)
+        val words: array<int> = []
+        for (w in 0 until bytes.size / 4)
+            words.append(bytes[4 * w] | (bytes[4 * w + 1] << 8) | (bytes[4 * w + 2] << 16) | (bytes[4 * w + 3] << 24))
+        val table = deviceWords(backend, words) ?? return false
+        val dids = deviceWords(backend, ids) ?? return false
+        val out = deviceFloats(backend, ids.size * cols, 23, 0.0) ?? return false
+        if (!backend.launch("gather_rows_q8_0", kernelArgs().pointer(table).pointer(dids).pointer(out).u32(cols).u32(ids.size),
+            [cols, ids.size])) return false
+        val got = downloadFloats(backend, out, 0, ids.size * cols) ?? return false
+        for (t in 0 until ids.size) for (col in 0 until cols) {
+            val block = ids[t] * blocks + col / 32
+            val q = bytes[block * 34 + 2 + col % 32]
+            val expected = halfValue(bytes[block * 34] | (bytes[block * 34 + 1] << 8)) * f64FromInt(if (q >= 128) q - 256 else q)
+            if (f32ToF64(got[t * cols + col]) != expected) {
+                eprintln("gather_rows_q8_0 cols $cols: token $t column $col is ${got[t * cols + col]}, expected $expected")
+                return false
+            }
+        }
+    }
+    true
+}
+
+// roundf: the nearest integer, halves away from zero.
+fun roundAway(v: f64): int {
+    val magnitude = fabs(v)
+    var whole = 0
+    while (f64FromInt(whole + 1) <= magnitude + 0.5) whole += 1
+    if (v < 0.0) -whole else whole
+}
+
+// quantize_rows_i8 against its definition in f32 (127 / peak, the products and 1 / (127 / peak) correctly rounded, as
+// both kernel sets compute them): rows of 64 and 256 values, a row with exact halves (peak 127, so they stay halves),
+// all-zero groups, and the words' interleave of the two halves of each 16 values.
+fun testQuantizeRows(backend: Backend): bool {
+    val rows = 3
+    for (cols in [64, 256]) {
+        val x = hostFloats(rows * cols, 24, 0.37)
+        for (i in 0 until cols) x[i] = f64ToF32(f64FromInt((i * 5) % 31 - 15) + 0.5)
+        x[5] = f32(127.0)
+        x[cols - 3] = f32(-127.0)
+        for (i in 0 until 32) x[cols + 32 + i] = f32(0.0)
+        val dx = deviceValues(backend, x) ?? return false
+        val qx = deviceFloats(backend, rows * cols / 4, 0, 0.0) ?? return false
+        val sx = deviceFloats(backend, rows * cols / 32, 0, 0.0) ?? return false
+        if (!backend.launch("quantize_rows_i8", kernelArgs().pointer(dx).pointer(qx).pointer(sx).u32(rows).u32(cols), [cols / 4, rows]))
+            return false
+        val words = downloadWordsAt(backend, qx, rows * cols / 4) ?? return false
+        val scales = downloadFloats(backend, sx, 0, rows * cols / 32) ?? return false
+        for (row in 0 until rows) for (group in 0 until cols / 32) {
+            var peak = f32(0.0)
+            for (i in 0 until 32) {
+                val v = x[row * cols + group * 32 + i]
+                val magnitude = if (v < f32(0.0)) -v else v
+                if (magnitude > peak) peak = magnitude
+            }
+            val inv = if (peak > f32(0.0)) f32(127.0) / peak else f32(0.0)
+            val scale = if (inv != f32(0.0)) f32(1.0) / inv else f32(0.0)
+            if (f32ToBits(scales[row * cols / 32 + group]) != f32ToBits(scale)) {
+                eprintln("quantize_rows_i8 cols $cols: row $row group $group scale is ${scales[row * cols / 32 + group]}, expected $scale")
+                return false
+            }
+            for (w in group * 8 until group * 8 + 8) {
+                val lo = (w / 4) * 16 + (w % 4) * 2
+                val order = [lo, lo + 8, lo + 1, lo + 9]
+                for (b in 0 until 4) {
+                    val want = roundAway(f32ToF64(x[row * cols + order[b]] * inv)) & 255
+                    val got = (words[row * cols / 4 + w] >> (8 * b)) & 255
+                    if (got != want) {
+                        eprintln("quantize_rows_i8 cols $cols: row $row word $w byte $b is $got, expected $want")
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fun testRows(backend: Backend): bool =
+    testCopyRows(backend) && testSumSlices(backend) && testL2ClipRows(backend) && testRelTableRows(backend) &&
+        testGatherRows(backend) && testQuantizeRows(backend)
+fun verify(backend: Backend): bool {
+    if (!testSetHas("conv_verify_four")) println("prefill: not in the ${testPlatform().kernelSet()} kernel set, not checked: conv_verify_four")
+    testConv(backend, 4) && testConv(backend, 3) && testDepthMix(backend, 300) && testDepthMix(backend, 256) &&
+        testAttention(backend) && testRows(backend)
+}
+
+fun main: int = runCudaKernelTest("conv_seq, depth_mix_batch, attention_prefill_rel and the small prefill kernels", verify)

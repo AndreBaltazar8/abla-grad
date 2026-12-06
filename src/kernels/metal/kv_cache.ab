@@ -4,6 +4,8 @@
 // cvt.rn.f16.f32), or one of the 32 consecutive elements of a q8 block of 36 bytes: the f32 scale max |x| / 127, then
 // the 32 signed bytes x / scale rounded to nearest even (0 when the scale is 0), as the CUDA set's kv_layout.ab.
 //
+// checkpoint_window saves and restores a ring's live window (src/model/prompt_checkpoint.ab).
+//
 // A store gives each of the nKvHead x dim elements one thread, 256 to a group. A q8 store needs a head of whole blocks
 // (dim a multiple of 32): then a SIMD group's 32 lanes are one block, and simd_max meets its scale.
 import "abla/float"
@@ -21,6 +23,7 @@ val metalKvStoreStepRingKernel = "kv_store_step_ring"
 val metalKvStoreStepF16Kernel = "kv_store_step_f16"
 val metalKvStoreStepQ8Kernel = "kv_store_step_q8"
 val metalKvStoreStepRingF16Kernel = "kv_store_step_ring_f16"
+val metalCheckpointWindowKernel = "checkpoint_window"
 
 // The slots of the sliding ring (INKLING_KV_RING).
 fun metalKvRing(): int = 1536
@@ -143,4 +146,27 @@ fun metal_kv_store_step_ring_f16(k: KernelF32Buffer, v: KernelF32Buffer, kCache:
 fun metal_kv_store_step_q8(k: KernelF32Buffer, v: KernelF32Buffer, kCache: KernelU8Buffer,
     vCache: KernelU8Buffer, step: KernelU32Buffer, nKvHead: int, dim: int, maxCtx: int) {
     metalKvPutQ8(k, v, kCache, vCache, step.load(1), nKvHead, dim, maxCtx)
+}
+
+/**
+ * The live window of a ring cache to or from its snapshot, in 16-byte vectors (vectorsPerRow a cache row): for each
+ * head and window position pos < live, the cache row of slot (first + pos) mod slots against snapshot row pos of the
+ * head's `window`, into the cache when `restore` is set, else into the snapshot. A thread a u32 word, four a vector,
+ * so a SIMD group copies 128 contiguous bytes of a row.
+ */
+@kernel
+fun metal_checkpoint_window(cache: KernelU32Buffer, snapshot: KernelU32Buffer, first: int, live: int,
+    window: int, slots: int, vectorsPerRow: int, heads: int, restore: int) {
+    val word = kernelGlobalId()
+    val i = word >> 2
+    if (i >= heads * live * vectorsPerRow) return
+    val row = i / vectorsPerRow
+    val head = row / live
+    val pos = row % live
+    val channel = i % vectorsPerRow
+    val part = word & 3
+    val ring = ((head * slots + (first + pos) % slots) * vectorsPerRow + channel) * 4 + part
+    val saved = ((head * window + pos) * vectorsPerRow + channel) * 4 + part
+    if (restore != 0) cache.store(ring, snapshot.load(saved))
+    else snapshot.store(saved, cache.load(ring))
 }
