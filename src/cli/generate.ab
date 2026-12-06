@@ -1,4 +1,5 @@
 import "abla/float/text"
+import "abla/float"
 import "abla/fs"
 import "abla/integer"
 import "abla/io"
@@ -13,6 +14,7 @@ import "../model/inkling_config.ab"
 import "../model/llama.ab"
 import "../model/llama_config.ab"
 import "../model/speculate.ab"
+import "../model/qwen4.ab"
 import "../tokenizer/tokenizer.ab"
 import "chat.ab"
 import "sampler.ab"
@@ -21,7 +23,7 @@ import "utf8_stream.ab"
 private class GenerateArgs(
     val model: string, var tokenizer: string = "", var prompt: string = "", var mode: string = "",
     var maxTokens: int = 32, var temperature: f64 = 0.0, var topP: f64 = 1.0, var seed: int = 0, var context: int = 0,
-    var drafter: string = "", var speculate: string = "auto"
+    var drafter: string = "", var speculate: string = "auto", var effort: string = "high"
 )
 
 private fun generateArgs(args: array<string>): GenerateArgs? {
@@ -56,6 +58,10 @@ private fun generateArgs(args: array<string>): GenerateArgs? {
                 if (value != "auto" && value != "off") return null
                 parsed.speculate = value
             }
+            "--effort" -> {
+                if (value != "xhigh" && value != "high" && value != "low" && value != "off") return null
+                parsed.effort = value
+            }
             "--tokenizer" -> {
                 if (value == "") return null
                 parsed.tokenizer = value
@@ -77,6 +83,7 @@ private fun generateError(message: string): int {
 
 private fun generatePrompt(args: GenerateArgs, architecture: string): string? {
     if (args.mode == "--prompt") return args.prompt
+    if (args.mode == "--chat" && architecture == "qwen4exp") return renderQwen4Chat([ChatMessage("user", args.prompt)], args.effort)
     if (args.mode == "--chat") return renderChat(architecture, [ChatMessage("user", args.prompt)], utcNow())
     val prompt = Path(args.prompt).readTextResult()
     if (!prompt.succeeded) return null
@@ -96,6 +103,7 @@ fun generationStops(file: GgufFile, tokenizer: Tokenizer, architecture: string):
     }
     val markers = if (isInklingChat(architecture))
         ["<|content_model_end_sampling|>", "<|endoftext|>"]
+    else if (architecture == "qwen4exp") ["<|im_end|>", "<|endoftext|>"]
     else ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"]
     for (marker in markers) {
         val ids = tokenizer.encode(marker, false, true)
@@ -188,7 +196,7 @@ fun cmdGenerate(platform: Platform, args: array<string>): int {
     }
     val file = ggufOpen(options.model) ?? return generateError(ggufLastError())
     val architecture = file.getString("general.architecture") ?? ""
-    if (architecture != "llama" && !isInklingChat(architecture))
+    if (architecture != "llama" && architecture != "qwen4exp" && !isInklingChat(architecture))
         return generateError("unsupported model architecture '$architecture'")
     val tokenizer = (if (options.tokenizer == "") tokenizerFromGguf(file)
         else tokenizerFromJson(options.tokenizer)) ?? return generateError(tokenizerLastError())
@@ -198,10 +206,52 @@ fun cmdGenerate(platform: Platform, args: array<string>): int {
     val context = if (options.context > 0) options.context else ids.size + options.maxTokens
     val sampler = tokenSampler(options.temperature, options.topP, options.seed)
     val stream = Utf8TokenStream()
+    if (architecture == "qwen4exp") {
+        val result = qwen4Generate(platform, options.model, file, tokenizer, ids, context, options.maxTokens, sampler,
+            { token -> print(stream.push(tokenizer.decode([token]))) })
+        if (result == 0) print(stream.finish())
+        return result
+    }
     val result = generateTokens(platform, file, tokenizer, ids, context, options.maxTokens, sampler,
         { token -> print(stream.push(tokenizer.decode([token]))) }, drafterFor(options))
     if (result == 0) print(stream.finish())
     result
+}
+
+// Qwen4: the model loads from its path (all shards); prompt then greedy or sampled continuation, with the decode rate on stderr.
+private fun qwen4Generate(
+    platform: Platform, path: string, file: GgufFile, tokenizer: Tokenizer, prompt: array<int>, context: int,
+    maxTokens: int, var sampler: TokenSampler, var emit: FnMut(int) -> void
+): int {
+    if (prompt.size == 0) return generateError("prompt tokenized to zero tokens")
+    if (context < prompt.size || maxTokens > context - prompt.size) return generateError("prompt and continuation do not fit --ctx $context")
+    val stops = generationStops(file, tokenizer, "qwen4exp")
+    var backend = platform.createBackend(0) ?? return generateError(platform.lastError())
+    var model = qwen4Load(backend, path, context) ?? return generateError("${qwen4LastError()} (${platform.lastError()})")
+    if (model.offloadedLayers > 0) eprintln("generate: the experts of ${model.offloadedLayers} layers stay in host memory (device memory is short)")
+    val start = monotonicNanoseconds()
+    for (pos in 0 until prompt.size) {
+        if (!model.forward(backend, prompt[pos], pos)) return generateError("${qwen4LastError()} (${platform.lastError()})")
+    }
+    val decodeStart = monotonicNanoseconds()
+    var generated = 0
+    for (index in 0 until maxTokens) {
+        val token = if (sampler.temperature == 0.0) model.argmax(backend)
+            else sampler.choose(model.readLogits(backend) ?? return generateError(qwen4LastError()))
+        if (token < 0) return generateError("model returned no usable logits")
+        var stop = false
+        for (id in stops) if (id == token) stop = true
+        if (stop) break
+        emit(token)
+        generated += 1
+        if (index + 1 < maxTokens && !model.forward(backend, token, prompt.size + index))
+            return generateError("${qwen4LastError()} (${platform.lastError()})")
+    }
+    val end = monotonicNanoseconds()
+    val promptSeconds = f64FromInt(decodeStart - start) / 1000000000.0
+    val decodeSeconds = f64FromInt(end - decodeStart) / 1000000000.0
+    eprintln("\ngenerate: prompt ${prompt.size} tokens in ${promptSeconds} s, $generated tokens in ${decodeSeconds} s (${f64FromInt(generated) / decodeSeconds} tok/s)")
+    0
 }
 
 // The DSpark drafter for `generate`: --drafter PATH, else dspark-Inkling-2-Mini-Q8_0.gguf next to the model; "" when --speculate off.

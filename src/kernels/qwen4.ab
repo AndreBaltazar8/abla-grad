@@ -2,6 +2,7 @@
 // gate and dilated convolution, the softmax router and the gated shared expert. Each follows llama.cpp e07f2c6's
 // src/models/qwen4exp.cpp and its ggml ops in their order of operations (sigmoid 1/(1+e^-x), silu x/(1+e^-x),
 // rms_norm 1/sqrtf(sum/n + eps)), within f32 rounding of the reductions.
+import "attention_decode.ab"
 val kernelQwen4 = """
 static __device__ __forceinline__ float q4_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 static __device__ __forceinline__ float q4_silu(float x) { return x / (1.0f + expf(-x)); }
@@ -238,5 +239,85 @@ extern "C" __global__ void qwen4_ple_conv(const float *normalized, float *hist, 
     for (unsigned k = 0; k + 1 < h; ++k) row[k] = row[k + 1];
     if (h) row[h - 1] = current;
     res[ch] = res[ch] + (gated[ch] + q4_silu(sum));
+}
+
+// Routed-expert matvec over Q4_K weights: y[slot][row] = W[ids[slot]][row] . x[slot * xStride ...]. One warp per row,
+// four rows a block, blockIdx.y the slot. Per 256-value super-block each lane loads 4 packed bytes (values 64j+l0..+3
+// and 64j+32+l0..+3, j = lane / 8, l0 = 4 * (lane % 8)) and the matching x as two float4, and applies the two
+// sub-block scales and minimums it needs (ggml get_scale_min_k4).
+static __device__ __forceinline__ float q4_half(const unsigned char *p) {
+    const unsigned short bits = *reinterpret_cast<const unsigned short *>(p);
+    float value;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(value) : "h"(bits));
+    return value;
+}
+
+static __device__ __forceinline__ void q4k_scale_min(const unsigned char *scales, unsigned j, float &sc, float &mn) {
+    if (j < 4) {
+        sc = float(scales[j] & 63u);
+        mn = float(scales[j + 4] & 63u);
+    } else {
+        sc = float((scales[j + 4] & 15u) | ((scales[j - 4] >> 6) << 4));
+        mn = float((scales[j + 4] >> 4) | ((scales[j] >> 6) << 4));
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) qwen4_q4k_indexed(const unsigned char *w, const float *x, float *y,
+    unsigned rows, unsigned cols, const unsigned *ids, unsigned long long stride, unsigned xStride) {
+    const unsigned row = blockIdx.x * 4 + threadIdx.x / 32;
+    const unsigned slot = blockIdx.y;
+    if (row >= rows) return;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned blocks = cols / 256;
+    const unsigned char *rowp = w + static_cast<unsigned long long>(ids[slot]) * stride + static_cast<unsigned long long>(row) * blocks * 144;
+    const float *xs = x + static_cast<unsigned long long>(slot) * xStride;
+    const unsigned j = lane / 8, l0 = (lane % 8) * 4;
+    float sum = 0.0f;
+    #pragma unroll 4
+    for (unsigned b = 0; b < blocks; ++b) {
+        const unsigned char *blk = rowp + b * 144;
+        const float d = q4_half(blk);
+        const float dmin = q4_half(blk + 2);
+        float sc0, m0, sc1, m1;
+        q4k_scale_min(blk + 4, 2 * j, sc0, m0);
+        q4k_scale_min(blk + 4, 2 * j + 1, sc1, m1);
+        const unsigned q = *reinterpret_cast<const unsigned *>(blk + 16 + j * 32 + l0);
+        const float4 xa = *reinterpret_cast<const float4 *>(xs + b * 256 + 64 * j + l0);
+        const float4 xb = *reinterpret_cast<const float4 *>(xs + b * 256 + 64 * j + 32 + l0);
+        const float lo = float(q & 15u) * xa.x + float((q >> 8) & 15u) * xa.y + float((q >> 16) & 15u) * xa.z + float((q >> 24) & 15u) * xa.w;
+        const float hi = float((q >> 4) & 15u) * xb.x + float((q >> 12) & 15u) * xb.y + float((q >> 20) & 15u) * xb.z + float((q >> 28) & 15u) * xb.w;
+        const float sa = (xa.x + xa.y) + (xa.z + xa.w);
+        const float sb = (xb.x + xb.y) + (xb.z + xb.w);
+        sum += d * (sc0 * lo + sc1 * hi) - dmin * (m0 * sa + m1 * sb);
+    }
+    for (unsigned width = 16; width; width /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, width);
+    if (lane == 0) y[static_cast<unsigned long long>(slot) * rows + row] = sum;
+}
+
+// NeoX rotary embedding of the first ropeDim values of each head, at the position in step[1] (the step buffer
+// [token, pos, 0, 0]): a recorded graph replays it for every token.
+extern "C" __global__ void qwen4_rope_step(float *x, const unsigned *step, unsigned nHeads, unsigned headDim, unsigned ropeDim, float freqBase) {
+    unsigned long long item = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned pairs = ropeDim / 2;
+    if (item >= static_cast<unsigned long long>(nHeads) * pairs) return;
+    const unsigned head = item / pairs, pair = item % pairs;
+    float *row = x + static_cast<unsigned long long>(head) * headDim;
+    const float theta = float(step[1]) / powf(freqBase, float(pair) / float(pairs));
+    float sn, cs;
+    sincosf(theta, &sn, &cs);
+    const float a = row[pair], b = row[pair + pairs];
+    row[pair] = a * cs - b * sn;
+    row[pair + pairs] = a * sn + b * cs;
+}
+"""
+
+// attention_decode over positions [0, step[1]], for a recorded graph (the CUDA set's attention template).
+val kernelQwen4AttentionStep = kernelAttentionDecode + """
+extern "C" __global__ void qwen4_attention_step(
+    const float *q, const kv_element *k, const kv_element *v, float *out, const unsigned *step, unsigned nHead,
+    unsigned nKvHead, unsigned dim, unsigned maxCtx, float scale) {
+    const unsigned pos = step[1];
+    if (pos >= maxCtx) return;
+    attention<false>(q, k, v, nullptr, out, nHead, nKvHead, dim, 0, pos, 0, 0, maxCtx, scale);
 }
 """

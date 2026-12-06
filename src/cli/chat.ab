@@ -15,7 +15,31 @@ fun isInklingChat(architecture: string): bool =
 fun renderChat(architecture: string, messages: array<ChatMessage>, date: UtcDate): string? {
     if (isInklingChat(architecture)) return renderInklingChat(messages)
     if (architecture == "llama") return renderLlamaChat(messages, date)
+    if (architecture == "qwen4exp") return renderQwen4Chat(messages, "high")
     null
+}
+
+// Qwen4's template (the GGUF's tokenizer.chat_template, text-only and without tools): a system turn stating the
+// reasoning effort ("xhigh", "high", "low" or "off"), the turns, then an open assistant turn inside <think>, closed
+// at once when the effort is off. Assistant history carries an empty think block when the effort is off.
+fun renderQwen4Chat(messages: array<ChatMessage>, effort: string): string? {
+    if (effort != "xhigh" && effort != "high" && effort != "low" && effort != "off") return null
+    val prompt = byteBuffer()
+    prompt.appendText("<|im_start|>system\nReasoning effort is set to $effort.<|im_end|>\n")
+    for (message in messages) {
+        val role = if (message.role == "developer") "system" else message.role
+        if (role == "system" || role == "user") {
+            prompt.appendText("<|im_start|>$role\n${message.content}<|im_end|>\n")
+        } else if (role == "assistant") {
+            prompt.appendText("<|im_start|>assistant\n<think>")
+            prompt.appendText("</think>")
+            prompt.appendText(message.content.trim())
+            prompt.appendText("<|im_end|>\n")
+        } else return null
+    }
+    prompt.appendText("<|im_start|>assistant\n<think>")
+    if (effort == "off") prompt.appendText("</think>")
+    prompt.toText()
 }
 
 private fun renderInklingChat(messages: array<ChatMessage>): string? {
