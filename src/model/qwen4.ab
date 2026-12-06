@@ -102,8 +102,8 @@ private fun layerNames(config: Qwen4Config, layer: int): array<string> {
     val b = "blk.$layer."
     val names: array<string> = []
     for (part in ["hc_attn_norm", "hc_attn_up", "hc_attn_down_inject", "hc_ffn_norm", "hc_ffn_up", "hc_ffn_down_inject",
-                  "ffn_gate_inp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps",
-                  "ffn_gate_inp_shexp", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"]) names.append(b + part + ".weight")
+                  "ffn_gate_inp", "ffn_gate_inp_shexp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps",
+                  "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"]) names.append(b + part + ".weight")
     if (config.recurrent[layer]) {
         for (part in ["attn_qkv_gate", "ssm_conv1d", "ssm_beta_alpha", "ssm_norm", "ssm_out"]) names.append(b + part + ".weight")
         names.append(b + "ssm_dt.bias")
@@ -344,11 +344,12 @@ private fun scratchFor(config: Qwen4Config): Qwen4Scratch {
     val pleNorm = cursor.take(wide)
     val qDim = config.nHead * config.headDim
     val kvDim = config.nHeadKv * config.headDim
+    // qfull, k and v (and router, shLogit) are adjacent, so one launch can fill them (Qwen4Model.mvPair)
     val qfull = cursor.take(2 * qDim)
-    val q = cursor.take(qDim)
-    val qgate = cursor.take(qDim)
     val k = cursor.take(kvDim)
     val v = cursor.take(kvDim)
+    val q = cursor.take(qDim)
+    val qgate = cursor.take(qDim)
     val att = cursor.take(qDim)
     val idxQ = cursor.take(config.indexerHeads * config.indexerDim)
     val idxK = cursor.take(config.indexerDim)
@@ -361,6 +362,7 @@ private fun scratchFor(config: Qwen4Config): Qwen4Scratch {
     val g = cursor.take(config.ssmVHeads)
     val o = cursor.take(valueDim)
     val router = cursor.take(config.nExpert)
+    val shLogit = cursor.take(1)
     val ids = cursor.take(config.nExpertUsed)
     val weights = cursor.take(config.nExpertUsed)
     val gateE = cursor.take(config.nExpertUsed * config.nFfExp)
@@ -372,7 +374,6 @@ private fun scratchFor(config: Qwen4Config): Qwen4Scratch {
     val shUp = cursor.take(config.nFfShexp)
     val shAct = cursor.take(config.nFfShexp)
     val shDown = cursor.take(n)
-    val shLogit = cursor.take(1)
     val logits = cursor.take(config.nVocab)
     Qwen4Scratch(res, xn, lo, gate, mixed, blockOut, emb, ple, step, pleKey, pleValue, pleKeyN, pleQueryN, pleGated, pleNorm,
         qfull, q, qgate, k, v, att, idxQ, idxK, qkvz, conv, ba, beta, g, o, router, ids, weights, gateE, upE, actE, downE, moe,
@@ -671,6 +672,15 @@ private fun qwen4RepackQ8(var backend: Backend, arena: DeviceBuffer, plan: Qwen4
     true
 }
 
+// a then b over one x, as one launch when they lie back to back in the arena (and their outputs in the scratch).
+private fun Qwen4Model.mvPair(var backend: Backend, a: WeightRef, b: WeightRef, xOffset: int, yA: int, yB: int): bool {
+    if (a.type == b.type && a.cols == b.cols && a.bytes % 256 == 0 && a.offset + a.bytes == b.offset && yA + a.rows * 4 == yB &&
+        qwen4FastKind(a) != "") {
+        return this.mv(backend, WeightRef(a.offset, a.bytes + b.bytes, a.type, a.rows + b.rows, a.cols), xOffset, yA)
+    }
+    this.mv(backend, a, xOffset, yA) && this.mv(backend, b, xOffset, yB)
+}
+
 private fun Qwen4Model.mv(var backend: Backend, w: WeightRef, xOffset: int, yOffset: int): bool {
     val fast = qwen4FastKind(w)
     if (fast != "") {
@@ -754,18 +764,17 @@ private fun Qwen4Model.deltaNet(var backend: Backend, layer: Qwen4Layer, recrInd
     val dk = c.ssmHeadDim
     var ok = this.mv(backend, layer.wqkvz, s.mixed, s.qkvz)
     ok = ok && this.mv(backend, layer.ssmBa, s.mixed, s.ba)
-    ok = ok && backend.launch("qwen4_gdn_gates",
-        kernelArgs().pointer(this.scratch, s.ba).pointer(this.arena, layer.ssmDt.offset).pointer(this.arena, layer.ssmA.offset)
-            .pointer(this.scratch, s.beta).pointer(this.scratch, s.g).u32(c.ssmVHeads), [c.ssmVHeads])
     ok = ok && backend.launch("qwen4_conv_silu",
         kernelArgs().pointer(this.scratch, s.qkvz).pointer(this.convHist, recrIndex * channels * (c.ssmConv - 1) * 4)
             .pointer(this.arena, layer.ssmConv.offset).pointer(this.scratch, s.conv).u32(channels).u32(c.ssmConv), [channels])
     ok = ok && backend.launch("qwen4_gdn_step",
         kernelArgs().pointer(this.scratch, s.conv).pointer(this.ssmState, recrIndex * c.ssmVHeads * dk * dk * 4)
-            .pointer(this.scratch, s.g).pointer(this.scratch, s.beta).pointer(this.scratch, s.o).u32(c.ssmKHeads).u32(c.ssmVHeads),
+            .pointer(this.scratch, s.ba).pointer(this.arena, layer.ssmDt.offset).pointer(this.arena, layer.ssmA.offset)
+            .pointer(this.scratch, s.o).u32(c.ssmKHeads).u32(c.ssmVHeads),
         [c.ssmVHeads, dk / 32])
-    ok = ok && opRmsNorm(backend, this.scratch, s.o, this.arena, layer.ssmNorm.offset, this.scratch, s.o, dk, c.rmsEps, c.ssmVHeads)
-    ok = ok && opSigmoidMul(backend, this.scratch, s.o, this.scratch, s.qkvz + channels * 4, this.scratch, s.o, valueDim)
+    ok = ok && backend.launch("qwen4_gdn_out",
+        kernelArgs().pointer(this.scratch, s.o).pointer(this.arena, layer.ssmNorm.offset).pointer(this.scratch, s.qkvz + channels * 4)
+            .u32(dk).f32(c.rmsEps), [c.ssmVHeads])
     ok && this.mv(backend, layer.ssmOut, s.o, s.blockOut)
 }
 
@@ -778,12 +787,11 @@ private fun Qwen4Model.select(var backend: Backend, layer: Qwen4Layer, attnIndex
     val budget = c.indexerTopK / c.compressRatio
     val raw = attnIndex * this.idx.rawLayer
     val pooled = this.idx.pooledBase + attnIndex * this.idx.pooledLayer
-    var ok = this.mv(backend, layer.idxK, s.mixed, s.idxK)
+    var ok = this.mvPair(backend, layer.idxQ, layer.idxK, s.mixed, s.idxQ, s.idxK)
     ok = ok && backend.launch("qwen4_idx_store",
         kernelArgs().pointer(this.scratch, s.idxK).pointer(this.idxCache, raw).pointer(this.idxCache, pooled)
             .pointer(this.arena, layer.idxKNorm.offset).pointer(this.scratch, s.step).u32(dim).u32(c.compressRatio).u32(c.ropeDim)
             .f32(c.ropeBase).f32(c.rmsEps), [dim])
-    ok = ok && this.mv(backend, layer.idxQ, s.mixed, s.idxQ)
     ok = ok && opRmsNorm(backend, this.scratch, s.idxQ, this.arena, layer.idxQNorm.offset, this.scratch, s.idxQ, dim, c.rmsEps, c.indexerHeads)
     ok = ok && backend.launch("qwen4_rope_step", kernelArgs().pointer(this.scratch, s.idxQ).pointer(this.scratch, s.step)
         .u32(c.indexerHeads).u32(dim).u32(c.ropeDim).f32(c.ropeBase), [c.indexerHeads * c.ropeDim / 2])
@@ -803,22 +811,34 @@ private fun Qwen4Model.attention(var backend: Backend, layer: Qwen4Layer, attnIn
     val s = this.s
     val hd = c.headDim
     val layerBytes = c.nHeadKv * this.maxCtx * hd * 4
-    var ok = this.mv(backend, layer.wq, s.mixed, s.qfull)
-    ok = ok && backend.launch("qwen4_qgate_split",
-        kernelArgs().pointer(this.scratch, s.qfull).pointer(this.scratch, s.q).pointer(this.scratch, s.qgate).u32(hd).u32(c.nHead), [hd * c.nHead])
-    ok = ok && opRmsNorm(backend, this.scratch, s.q, this.arena, layer.qNorm.offset, this.scratch, s.q, hd, c.rmsEps, c.nHead)
-    ok = ok && this.mv(backend, layer.wk, s.mixed, s.k)
-    ok = ok && opRmsNorm(backend, this.scratch, s.k, this.arena, layer.kNorm.offset, this.scratch, s.k, hd, c.rmsEps, c.nHeadKv)
-    ok = ok && this.mv(backend, layer.wv, s.mixed, s.v)
-    // IMRoPE with every section at the token's position is NeoX rotation of the first ropeDim values
-    // the position comes from the step buffer, so the launches replay for every token
-    ok = ok && backend.launch("qwen4_rope_step", kernelArgs().pointer(this.scratch, s.q).pointer(this.scratch, s.step)
-        .u32(c.nHead).u32(hd).u32(c.ropeDim).f32(c.ropeBase), [c.nHead * c.ropeDim / 2])
-    ok = ok && backend.launch("qwen4_rope_step", kernelArgs().pointer(this.scratch, s.k).pointer(this.scratch, s.step)
-        .u32(c.nHeadKv).u32(hd).u32(c.ropeDim).f32(c.ropeBase), [c.nHeadKv * c.ropeDim / 2])
-    ok = ok && backend.launch("kv_store_step",
-        kernelArgs().pointer(this.scratch, s.k).pointer(this.scratch, s.v).pointer(this.kCache, attnIndex * layerBytes)
-            .pointer(this.vCache, attnIndex * layerBytes).pointer(this.scratch, s.step).u32(c.nHeadKv).u32(hd).u32(this.maxCtx), [c.nHeadKv * hd])
+    // q (with its gate), k and v in one launch when they lie back to back
+    val wqk = if (layer.wq.type == layer.wk.type && layer.wq.cols == layer.wk.cols && layer.wq.bytes % 256 == 0 &&
+        layer.wq.offset + layer.wq.bytes == layer.wk.offset && s.qfull + layer.wq.rows * 4 == s.k)
+        WeightRef(layer.wq.offset, layer.wq.bytes + layer.wk.bytes, layer.wq.type, layer.wq.rows + layer.wk.rows, layer.wq.cols) else null
+    var ok = if (wqk != null) this.mvPair(backend, wqk, layer.wv, s.mixed, s.qfull, s.v)
+        else this.mv(backend, layer.wq, s.mixed, s.qfull) && this.mvPair(backend, layer.wk, layer.wv, s.mixed, s.k, s.v)
+    if (hd == 256 && c.ropeDim % 2 == 0 && c.ropeDim <= hd) {
+        ok = ok && backend.launch("qwen4_attn_prep",
+            kernelArgs().pointer(this.scratch, s.qfull).pointer(this.scratch, s.k).pointer(this.scratch, s.v)
+                .pointer(this.arena, layer.qNorm.offset).pointer(this.arena, layer.kNorm.offset).pointer(this.scratch, s.q)
+                .pointer(this.scratch, s.qgate).pointer(this.kCache, attnIndex * layerBytes).pointer(this.vCache, attnIndex * layerBytes)
+                .pointer(this.scratch, s.step).u32(c.nHead).u32(c.nHeadKv).u32(hd).u32(c.ropeDim).f32(c.ropeBase).f32(c.rmsEps)
+                .u32(this.maxCtx), [c.nHead + c.nHeadKv])
+    } else {
+        ok = ok && backend.launch("qwen4_qgate_split",
+            kernelArgs().pointer(this.scratch, s.qfull).pointer(this.scratch, s.q).pointer(this.scratch, s.qgate).u32(hd).u32(c.nHead), [hd * c.nHead])
+        ok = ok && opRmsNorm(backend, this.scratch, s.q, this.arena, layer.qNorm.offset, this.scratch, s.q, hd, c.rmsEps, c.nHead)
+        ok = ok && opRmsNorm(backend, this.scratch, s.k, this.arena, layer.kNorm.offset, this.scratch, s.k, hd, c.rmsEps, c.nHeadKv)
+        // IMRoPE with every section at the token's position is NeoX rotation of the first ropeDim values
+        // the position comes from the step buffer, so the launches replay for every token
+        ok = ok && backend.launch("qwen4_rope_step", kernelArgs().pointer(this.scratch, s.q).pointer(this.scratch, s.step)
+            .u32(c.nHead).u32(hd).u32(c.ropeDim).f32(c.ropeBase), [c.nHead * c.ropeDim / 2])
+        ok = ok && backend.launch("qwen4_rope_step", kernelArgs().pointer(this.scratch, s.k).pointer(this.scratch, s.step)
+            .u32(c.nHeadKv).u32(hd).u32(c.ropeDim).f32(c.ropeBase), [c.nHeadKv * c.ropeDim / 2])
+        ok = ok && backend.launch("kv_store_step",
+            kernelArgs().pointer(this.scratch, s.k).pointer(this.scratch, s.v).pointer(this.kCache, attnIndex * layerBytes)
+                .pointer(this.vCache, attnIndex * layerBytes).pointer(this.scratch, s.step).u32(c.nHeadKv).u32(hd).u32(this.maxCtx), [c.nHeadKv * hd])
+    }
     val scale = f64ToF32(1.0 / sqrt(f64FromInt(hd)))
     if (c.compressRatio == 0) {
         ok = ok && backend.launch("qwen4_attention_step",
@@ -856,27 +876,52 @@ private fun Qwen4Model.experts(var backend: Backend, w: WeightRef, buf: int, xOf
         w.rows / this.config.nExpert, w.cols, this.scratch, this.s.ids, nUsed, stride, xStride, this.scratch, 0, false)
 }
 
+// s.actE = silu(gate . x) * (up . x) for the chosen experts: one launch for Q4_K experts in one place, else three.
+private fun Qwen4Model.expertsGateUp(var backend: Backend, layer: Qwen4Layer, gateStride: int, upStride: int): bool {
+    val c = this.config
+    val s = this.s
+    val g = layer.gateExps
+    val u = layer.upExps
+    val rows = g.rows / c.nExpert
+    if (g.type == GGML_TYPE_Q4_K && u.type == GGML_TYPE_Q4_K && g.cols % 256 == 0 && g.offset % 16 == 0 && u.offset % 16 == 0) {
+        if (layer.gateBuf < 0 && layer.upBuf < 0) return backend.launch("qwen4_q4k_gate_up",
+            kernelArgs().pointer(this.arena, g.offset).pointer(this.arena, u.offset).pointer(this.scratch, s.mixed).pointer(this.scratch, s.actE)
+                .u32(rows).u32(g.cols).pointer(this.scratch, s.ids).u64(gateStride).u64(upStride), [rows, c.nExpertUsed])
+        if (layer.gateBuf >= 0 && layer.upBuf >= 0) return backend.launch("qwen4_q4k_gate_up",
+            kernelArgs().pointer(this.pinned[layer.gateBuf], g.offset).pointer(this.pinned[layer.upBuf], u.offset).pointer(this.scratch, s.mixed)
+                .pointer(this.scratch, s.actE).u32(rows).u32(g.cols).pointer(this.scratch, s.ids).u64(gateStride).u64(upStride), [rows, c.nExpertUsed])
+    }
+    var ok = this.experts(backend, g, layer.gateBuf, s.mixed, s.gateE, gateStride, 0)
+    ok = ok && this.experts(backend, u, layer.upBuf, s.mixed, s.upE, upStride, 0)
+    ok && opSiluMul(backend, this.scratch, s.gateE, this.scratch, s.upE, this.scratch, s.actE, c.nExpertUsed * c.nFfExp)
+}
+
 private fun Qwen4Model.moe(var backend: Backend, layer: Qwen4Layer): bool {
     val c = this.config
     val s = this.s
     val n = c.nEmbd
     val nUsed = c.nExpertUsed
-    var ok = this.mv(backend, layer.router, s.mixed, s.router)
+    var ok = this.mvPair(backend, layer.router, layer.shRouter, s.mixed, s.router, s.shLogit)
     ok = ok && backend.launch("qwen4_moe_route",
         kernelArgs().pointer(this.scratch, s.router).u32(c.nExpert).u32(nUsed).pointer(this.scratch, s.ids).pointer(this.scratch, s.weights), [1])
     val gateStride = layer.gateExps.bytes / c.nExpert
     val upStride = layer.upExps.bytes / c.nExpert
     val downStride = layer.downExps.bytes / c.nExpert
-    ok = ok && this.experts(backend, layer.gateExps, layer.gateBuf, s.mixed, s.gateE, gateStride, 0)
-    ok = ok && this.experts(backend, layer.upExps, layer.upBuf, s.mixed, s.upE, upStride, 0)
-    ok = ok && opSiluMul(backend, this.scratch, s.gateE, this.scratch, s.upE, this.scratch, s.actE, nUsed * c.nFfExp)
+    ok = ok && this.expertsGateUp(backend, layer, gateStride, upStride)
     ok = ok && this.experts(backend, layer.downExps, layer.downBuf, s.actE, s.downE, downStride, c.nFfExp)
     ok = ok && opMoeCombine(backend, this.scratch, s.downE, this.scratch, s.weights, this.scratch, s.moe, n, nUsed)
-    ok = ok && this.mv(backend, layer.shGate, s.mixed, s.shGate)
-    ok = ok && this.mv(backend, layer.shUp, s.mixed, s.shUp)
-    ok = ok && opSiluMul(backend, this.scratch, s.shGate, this.scratch, s.shUp, this.scratch, s.shAct, c.nFfShexp)
+    val pair = qwen4FastKind(layer.shGate)
+    if (layer.shGate.type == layer.shUp.type && layer.shGate.rows == layer.shUp.rows && layer.shGate.cols == layer.shUp.cols &&
+        (pair == "q8r" || pair == "bf16")) {
+        ok = ok && backend.launch("qwen4_mv_pair_silu_$pair",
+            kernelArgs().pointer(this.arena, layer.shGate.offset).pointer(this.arena, layer.shUp.offset).pointer(this.scratch, s.mixed)
+                .pointer(this.scratch, s.shAct).u32(layer.shGate.rows).u32(layer.shGate.cols), [layer.shGate.rows])
+    } else {
+        ok = ok && this.mv(backend, layer.shGate, s.mixed, s.shGate)
+        ok = ok && this.mv(backend, layer.shUp, s.mixed, s.shUp)
+        ok = ok && opSiluMul(backend, this.scratch, s.shGate, this.scratch, s.shUp, this.scratch, s.shAct, c.nFfShexp)
+    }
     ok = ok && this.mv(backend, layer.shDown, s.shAct, s.shDown)
-    ok = ok && this.mv(backend, layer.shRouter, s.mixed, s.shLogit)
     ok && backend.launch("qwen4_shexp_add",
         kernelArgs().pointer(this.scratch, s.moe).pointer(this.scratch, s.shDown).pointer(this.scratch, s.shLogit)
             .pointer(this.scratch, s.blockOut).u32(n), [n])

@@ -750,7 +750,7 @@ private fun q4CountAt(index: int): (KernelArgs, array<int>) -> bool = { args, pr
 private fun q4ProductAt(a: int, b: int): (KernelArgs, array<int>) -> bool = { args, problem -> args.words[a] * args.words[b] == problem[0] }
 private fun q4RowsShape(args: KernelArgs, problem: array<int>): bool = problem[0] > 0 && args.words[3] > 0
 private fun q4GdnStepShape(args: KernelArgs, problem: array<int>): bool =
-    args.words[6] == problem[0] && problem[1] == 4 && args.words[5] > 0 && args.words[6] % args.words[5] == 0
+    args.words[7] == problem[0] && problem[1] == 4 && args.words[6] > 0 && args.words[7] % args.words[6] == 0
 private fun q4RouteShape(args: KernelArgs, problem: array<int>): bool =
     problem[0] == 1 && args.words[1] > 0 && args.words[1] <= 256 && args.words[2] > 0 && args.words[2] <= args.words[1]
 private fun q4ConvShape(args: KernelArgs, problem: array<int>): bool = args.words[4] == problem[0] && args.words[5] >= 1 && args.words[5] <= 16
@@ -780,7 +780,19 @@ private val q4MvArgs = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINT
 private fun q4HcUpPreShape(args: KernelArgs, problem: array<int>): bool =
     args.words[4] == problem[0] && args.words[5] > 0 && args.words[5] % 256 == 0 && args.words[5] <= 1024 && args.words[0] % 16 == 0
 private fun q4HcPostNormShape(args: KernelArgs, problem: array<int>): bool = problem[0] > 0 && args.words[6] > 0
+private fun q4PairShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[4] == problem[0] && args.words[5] > 0 && args.words[5] % 256 == 0 && args.words[0] % 16 == 0 && args.words[1] % 16 == 0 &&
+        args.words[2] % 16 == 0
+private fun q4GateUpShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[4] == problem[0] && args.words[5] > 0 && args.words[5] % 256 == 0 && problem[1] >= 1 &&
+        args.words[0] % 16 == 0 && args.words[1] % 16 == 0 && args.words[2] % 16 == 0 && args.words[7] % 16 == 0 && args.words[8] % 16 == 0
+private fun q4GdnOutShape(args: KernelArgs, problem: array<int>): bool = problem[0] > 0 && args.words[3] == 128
+private fun q4AttnPrepShape(args: KernelArgs, problem: array<int>): bool =
+    problem[0] == args.words[10] + args.words[11] && args.words[12] == 256 && args.words[13] % 2 == 0 && args.words[13] <= args.words[12]
 private val cudaQwen4Kernels = [
+    CudaKernelSpec("qwen4_mv_pair_silu_q8r", kernelQwen4, 2, 256, [q4P, q4P, q4P, q4P, q4U, q4U], q4PairShape),
+    CudaKernelSpec("qwen4_mv_pair_silu_bf16", kernelQwen4, 2, 256, [q4P, q4P, q4P, q4P, q4U, q4U], q4PairShape),
+    CudaKernelSpec("qwen4_q4k_gate_up", kernelQwen4, 4, 128, [q4P, q4P, q4P, q4P, q4U, q4U, q4P, KERNEL_ARG_U64, KERNEL_ARG_U64], q4GateUpShape, 2),
     CudaKernelSpec("qwen4_hc_up_pre_q8r", kernelQwen4, 2, 256, [q4P, q4P, q4P, q4P, q4U, q4U, q4F], q4HcUpPreShape),
     CudaKernelSpec("qwen4_hc_up_pre_bf16", kernelQwen4, 2, 256, [q4P, q4P, q4P, q4P, q4U, q4U, q4F], q4HcUpPreShape),
     CudaKernelSpec("qwen4_hc_post_norm", kernelQwen4, 1, 1024, [q4P, q4P, q4P, q4P, q4P, q4F, q4U, q4F, q4U], q4HcPostNormShape),
@@ -802,7 +814,10 @@ private val cudaQwen4Kernels = [
     CudaKernelSpec("qwen4_qgate_split", kernelQwen4, 256, 256, [q4P, q4P, q4P, q4U, q4U], q4ProductAt(3, 4)),
     CudaKernelSpec("qwen4_conv_silu", kernelQwen4, 256, 256, [q4P, q4P, q4P, q4P, q4U, q4U], q4ConvShape),
     CudaKernelSpec("qwen4_gdn_gates", kernelQwen4, 256, 256, [q4P, q4P, q4P, q4P, q4P, q4U], q4CountAt(5)),
-    CudaKernelSpec("qwen4_gdn_step", kernelQwen4, 1, 256, [q4P, q4P, q4P, q4P, q4P, q4U, q4U], q4GdnStepShape, 2),
+    CudaKernelSpec("qwen4_gdn_step", kernelQwen4, 1, 256, [q4P, q4P, q4P, q4P, q4P, q4P, q4U, q4U], q4GdnStepShape, 2),
+    CudaKernelSpec("qwen4_gdn_out", kernelQwen4, 1, 128, [q4P, q4P, q4P, q4U, q4F], q4GdnOutShape),
+    CudaKernelSpec("qwen4_attn_prep", kernelQwen4AttentionStep, 1, 256,
+        [q4P, q4P, q4P, q4P, q4P, q4P, q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4F, q4F, q4U], q4AttnPrepShape),
     CudaKernelSpec("qwen4_moe_route", kernelQwen4, 1, 256, [q4P, q4U, q4U, q4P, q4P], q4RouteShape),
     CudaKernelSpec("qwen4_shexp_add", kernelQwen4, 256, 256, [q4P, q4P, q4P, q4P, q4U], q4CountAt(4)),
     CudaKernelSpec("qwen4_ple_gate", kernelQwen4, 1, 256, [q4P, q4P, q4P, q4P, q4U], q4RowsShape),
