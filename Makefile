@@ -28,6 +28,7 @@ test-host:
 	$(COMPILER) build tests/serve_request_test.ab -o $(BUILD)/serve_request_test --fast --no-cache && $(BUILD)/serve_request_test
 	$(COMPILER) build tests/serve_arguments_test.ab -o $(BUILD)/serve_arguments_test --fast --no-cache && $(BUILD)/serve_arguments_test
 	$(COMPILER) build tests/serve_queue_test.ab -o $(BUILD)/serve_queue_test --fast --no-cache && $(BUILD)/serve_queue_test
+	$(COMPILER) build tests/qwen4_host_test.ab -o $(BUILD)/qwen4_host_test --fast --no-cache && $(BUILD)/qwen4_host_test
 	tools/test-fuse.sh $(COMPILER)
 
 # Tests that need the GPU (the CUDA backend and its kernels). Run in `nix-shell shell.nix`.

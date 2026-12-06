@@ -367,7 +367,7 @@ private fun tokenizerReadTables(payload: string): Tokenizer? {
     val eos = reader.uint()
     if (count < 256 || count > TOKENIZER_CACHE_MAX_ENTRIES || rules < 0 ||
         rules > TOKENIZER_CACHE_MAX_ENTRIES || count > (payload.size - reader.at) / 8 ||
-        (pre != BPE_PRE_INKLING && pre != BPE_PRE_LLAMA3) ||
+        (pre != BPE_PRE_INKLING && pre != BPE_PRE_LLAMA3 && pre != BPE_PRE_QWEN35) ||
         flags < 0 || flags > 7 || bos < 0 || bos > count || eos < 0 || eos > count) return null
 
     val pieces: array<string> = []
@@ -452,7 +452,8 @@ fun tokenizerFromGguf(file: GgufFile): Tokenizer? {
     tokenizerError = ""
     if (file.getString("tokenizer.ggml.model") != "gpt2") return tokenizerFail("unsupported GGUF tokenizer model")
     val name = file.getString("tokenizer.ggml.pre")
-    val pre = if (name == "llama-bpe") BPE_PRE_LLAMA3 else if (name == "inkling2") BPE_PRE_INKLING else 0
+    val pre = if (name == "llama-bpe") BPE_PRE_LLAMA3 else if (name == "inkling2") BPE_PRE_INKLING
+        else if (name == "qwen35" || name == "qwen4") BPE_PRE_QWEN35 else 0
     if (pre == 0) return tokenizerFail("unsupported GGUF pre-tokenizer")
     val digest = file.headerSha256()
     val cache = if (digest != null) tokenizerCache("gguf-${hexEncode(digest)}") else null
@@ -473,7 +474,7 @@ fun tokenizerFromGguf(file: GgufFile): Tokenizer? {
             return tokenizerFail("invalid GGUF merge rule $i")
         }
     }
-    val tokenizer = tokenizerCreate(vocab, merges, pre, pre == BPE_PRE_INKLING,
+    val tokenizer = tokenizerCreate(vocab, merges, pre, pre == BPE_PRE_INKLING || name == "qwen4",
         file.getInt("tokenizer.ggml.bos_token_id"), file.getInt("tokenizer.ggml.eos_token_id"),
         file.getBool("tokenizer.ggml.add_bos_token") ?? false,
     file.getBool("tokenizer.ggml.add_eos_token") ?? false)

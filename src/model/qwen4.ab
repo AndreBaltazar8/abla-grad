@@ -1,0 +1,816 @@
+// Qwen4 decode (GGUF arch qwen4exp; llama.cpp e07f2c6 src/models/qwen4exp.cpp): a wide residual of `hc` streams mixed
+// before every block by hyper-connections, gated DeltaNet layers with one Qwen Sparse Attention layer in four, a PLE
+// n-gram embedding injected at one layer, and 256-expert MoE feed-forwards with a gated shared expert.
+//
+// Placement: every tensor except two lives in one device arena. The token embedding and the 10M-row PLE n-gram table
+// stay in the mapped file; a token reads one embedding row and 16 PLE rows (a few KB), which the host dequantizes and
+// uploads, so the 11 GB table never needs device memory. Split GGUFs (-00001-of-0000N.gguf) load from all their shards.
+//
+// The attention layers attend densely: Qwen Sparse Attention selects every cached token while the complete 4-token
+// blocks number at most top_k / ratio (512), so dense attention is exact up to qwen4DenseLimit tokens. Past that the
+// indexer is needed and forward fails.
+import "abla/float"
+import "abla/math"
+import "abla/text"
+import "abla/integer"
+import "abla/array"
+import "abla/process/environment"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "../backend/backend.ab"
+import "../ops.ab"
+import "../gguf/reader.ab"
+import "../gguf/quant.ab"
+import "qwen4_config.ab"
+import "weights.ab"
+
+private var qwen4Error = ""
+
+fun qwen4LastError(): string = qwen4Error
+
+// ---- split GGUFs ----
+
+// "<stem>-00001-of-0000N.gguf" -> its N shard paths; any other path is a single file.
+fun qwen4ShardPaths(path: string): array<string> {
+    val marker = "-00001-of-"
+    val at = path.lastIndexOf(marker)
+    if (at < 0 || !path.endsWith(".gguf")) return [path]
+    val countText = path.slice(at + marker.size, path.size - 5)
+    val count = countText.parseInt() ?? return [path]
+    if (count < 1 || count > 999) return [path]
+    val paths: array<string> = []
+    for (index in 1..count) {
+        var number = "$index"
+        while (number.size < countText.size) number = "0" + number
+        paths.append(path.slice(0, at) + "-" + number + "-of-" + countText + ".gguf")
+    }
+    paths
+}
+
+// The model's GGUF shards; metadata comes from the first.
+resource class Qwen4Files(val files: array<GgufFile>)
+
+fun qwen4OpenFiles(path: string): Qwen4Files? {
+    val files: array<GgufFile> = []
+    for (shard in qwen4ShardPaths(path)) {
+        val file = ggufOpen(shard)
+        if (file == null) {
+            qwen4Error = "$shard: ${ggufLastError()}"
+            return null
+        }
+        files.append(move(file))
+    }
+    Qwen4Files(move(files))
+}
+
+class Qwen4Located(val file: int, val info: GgufTensorInfo)
+
+fun Qwen4Files.locate(name: string): Qwen4Located? {
+    for (index in 0 until this.files.size) {
+        val info = this.files[index].tensor(name)
+        if (info != null) return Qwen4Located(index, info)
+    }
+    null
+}
+
+// ---- weights ----
+
+class Qwen4Layer(
+    val recurrent: bool,
+    val hcAttnNorm: WeightRef, val hcAttnDown: WeightRef, val hcAttnUp: WeightRef,
+    val hcFfnNorm: WeightRef, val hcFfnDown: WeightRef, val hcFfnUp: WeightRef,
+    // attention
+    val wq: WeightRef, val wk: WeightRef, val wv: WeightRef, val wo: WeightRef, val qNorm: WeightRef, val kNorm: WeightRef,
+    // DeltaNet
+    val wqkvz: WeightRef, val ssmConv: WeightRef, val ssmDt: WeightRef, val ssmA: WeightRef, val ssmBa: WeightRef,
+    val ssmNorm: WeightRef, val ssmOut: WeightRef,
+    // MoE
+    val router: WeightRef, val gateExps: WeightRef, val upExps: WeightRef, val downExps: WeightRef,
+    val shRouter: WeightRef, val shGate: WeightRef, val shUp: WeightRef, val shDown: WeightRef,
+    // PLE (only at the PLE layer)
+    val pleKey: WeightRef, val pleValue: WeightRef, val pleNormKey: WeightRef, val pleNormQuery: WeightRef,
+    val pleNormConv: WeightRef, val pleConv: WeightRef,
+    // where the routed experts live: -1 the arena, else an index into the model's pinned host buffers
+    val gateBuf: int, val upBuf: int, val downBuf: int
+)
+
+private val noWeight = WeightRef(0, 0, 0, 0, 0)
+
+private fun layerNames(config: Qwen4Config, layer: int): array<string> {
+    val b = "blk.$layer."
+    val names: array<string> = []
+    for (part in ["hc_attn_norm", "hc_attn_up", "hc_attn_down_inject", "hc_ffn_norm", "hc_ffn_up", "hc_ffn_down_inject",
+                  "ffn_gate_inp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps",
+                  "ffn_gate_inp_shexp", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"]) names.append(b + part + ".weight")
+    if (config.recurrent[layer]) {
+        for (part in ["attn_qkv_gate", "ssm_conv1d", "ssm_beta_alpha", "ssm_norm", "ssm_out"]) names.append(b + part + ".weight")
+        names.append(b + "ssm_dt.bias")
+        names.append(b + "ssm_a")
+    } else {
+        for (part in ["attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm", "attn_k_norm"]) names.append(b + part + ".weight")
+    }
+    if (layer == config.pleLayer) {
+        for (part in ["ple_key", "ple_value", "ple_norm_key", "ple_norm_query", "ple_norm_conv", "ple_conv1d"]) names.append(b + part + ".weight")
+    }
+    names
+}
+
+private val expertParts = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]
+
+private fun isExpert(name: string): bool =
+    name.endsWith(".ffn_gate_exps.weight") || name.endsWith(".ffn_up_exps.weight") || name.endsWith(".ffn_down_exps.weight")
+
+private fun deviceNames(config: Qwen4Config, files: Qwen4Files, offloaded: array<bool>): array<string> {
+    val names: array<string> = ["output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"]
+    names.append(if (files.locate("output.weight") != null) "output.weight" else "token_embd.weight")
+    for (layer in 0 until config.nLayer) for (name in layerNames(config, layer)) {
+        if (!offloaded[layer] || !isExpert(name)) names.append(name)
+    }
+    names
+}
+
+private fun expertBytes(files: Qwen4Files, layer: int): int {
+    var total = 0
+    for (part in expertParts) {
+        val found = files.locate("blk.$layer.$part.weight")
+        if (found != null) total = total + found.info.bytes
+    }
+    total
+}
+
+private class Qwen4Plan(val refs: Map<string, WeightRef>, val names: array<string>, val located: array<Qwen4Located>, val total: int)
+
+private fun planDevice(config: Qwen4Config, files: Qwen4Files, offloaded: array<bool>): Qwen4Plan? {
+    val names = deviceNames(config, files, offloaded)
+    val refs: Map<string, WeightRef> = Map()
+    val located: array<Qwen4Located> = []
+    var at = 0
+    for (name in names) {
+        val found = files.locate(name)
+        if (found == null) {
+            qwen4Error = "tensor $name is missing"
+            return null
+        }
+        val info = found.info
+        var rows = 1
+        for (index in 1 until info.dims.size) rows = rows * info.dims[index]
+        refs.set(name, WeightRef(at, info.bytes, info.type, rows, info.dims[0]))
+        located.append(found)
+        at = at + alignUp(info.bytes)
+    }
+    Qwen4Plan(refs, names, located, at)
+}
+
+private fun uploadDevice(var backend: Backend, files: Qwen4Files, plan: Qwen4Plan): DeviceBuffer? {
+    val arena = allocateBuffer(backend, plan.total, "Qwen4 weight arena (${plan.total / 1048576} MiB)", { message -> qwen4Error = message }) ?? return null
+    for (fileIndex in 0 until files.files.size) {
+        val file = files.files[fileIndex]
+        val uploads: array<HostUpload> = []
+        for (index in 0 until plan.names.size) {
+            val found = plan.located[index]
+            if (found.file != fileIndex) continue
+            val address = file.tensorAddress(found.info)
+            if (address == 0) {
+                qwen4Error = "tensor ${plan.names[index]} is outside its file"
+                return null
+            }
+            val ref = plan.refs.get(plan.names[index]) ?? return null
+            uploads.append(HostUpload(ref.offset, address, found.info.bytes))
+        }
+        if (uploads.size > 0 && !backend.uploadBatch(arena, uploads)) {
+            qwen4Error = "uploading the weight arena failed"
+            return null
+        }
+    }
+    arena
+}
+
+private fun ref(plan: Qwen4Plan, name: string): WeightRef = plan.refs.get(name) ?? noWeight
+
+private fun expertRef(plan: Qwen4Plan, pinned: Qwen4Pinned, name: string): WeightRef = pinned.refs.get(name) ?? ref(plan, name)
+
+private fun expertBuf(pinned: Qwen4Pinned, name: string): int = pinned.buffer.get(name) ?? -1
+
+private fun buildLayers(config: Qwen4Config, plan: Qwen4Plan, pinned: Qwen4Pinned): array<Qwen4Layer> {
+    val layers: array<Qwen4Layer> = []
+    for (layer in 0 until config.nLayer) {
+        val b = "blk.$layer."
+        layers.append(Qwen4Layer(
+            config.recurrent[layer],
+            ref(plan, b + "hc_attn_norm.weight"), ref(plan, b + "hc_attn_down_inject.weight"), ref(plan, b + "hc_attn_up.weight"),
+            ref(plan, b + "hc_ffn_norm.weight"), ref(plan, b + "hc_ffn_down_inject.weight"), ref(plan, b + "hc_ffn_up.weight"),
+            ref(plan, b + "attn_q.weight"), ref(plan, b + "attn_k.weight"), ref(plan, b + "attn_v.weight"), ref(plan, b + "attn_output.weight"),
+            ref(plan, b + "attn_q_norm.weight"), ref(plan, b + "attn_k_norm.weight"),
+            ref(plan, b + "attn_qkv_gate.weight"), ref(plan, b + "ssm_conv1d.weight"), ref(plan, b + "ssm_dt.bias"), ref(plan, b + "ssm_a"),
+            ref(plan, b + "ssm_beta_alpha.weight"), ref(plan, b + "ssm_norm.weight"), ref(plan, b + "ssm_out.weight"),
+            ref(plan, b + "ffn_gate_inp.weight"), expertRef(plan, pinned, b + "ffn_gate_exps.weight"),
+            expertRef(plan, pinned, b + "ffn_up_exps.weight"), expertRef(plan, pinned, b + "ffn_down_exps.weight"),
+            ref(plan, b + "ffn_gate_inp_shexp.weight"), ref(plan, b + "ffn_gate_shexp.weight"), ref(plan, b + "ffn_up_shexp.weight"),
+            ref(plan, b + "ffn_down_shexp.weight"),
+            ref(plan, b + "ple_key.weight"), ref(plan, b + "ple_value.weight"), ref(plan, b + "ple_norm_key.weight"),
+            ref(plan, b + "ple_norm_query.weight"), ref(plan, b + "ple_norm_conv.weight"), ref(plan, b + "ple_conv1d.weight"),
+            expertBuf(pinned, b + "ffn_gate_exps.weight"), expertBuf(pinned, b + "ffn_up_exps.weight"), expertBuf(pinned, b + "ffn_down_exps.weight")
+        ))
+    }
+    layers
+}
+
+// ---- expert offload ----
+
+// ABLA_GRAD_QWEN4_OFFLOAD=N keeps the experts of the last N layers in host memory; unset (-1) sizes it to the free device memory.
+fun qwen4ForcedOffload(): int = (processEnvironmentOr("ABLA_GRAD_QWEN4_OFFLOAD", "").parseInt()) ?? -1
+
+// Experts kept in the mapped files and read by the GPU across the bus: each tensor's ref (offset within its buffer)
+// and buffer index.
+class Qwen4Pinned(val refs: Map<string, WeightRef>, val buffer: Map<string, int>)
+
+private class PinRange(val file: int, var start: int, var end: int, val names: array<string>)
+
+// Pins the expert tensors of the offloaded layers, merging tensors of one file that lie within 1 MiB of each other.
+private fun pinExperts(var backend: Backend, files: Qwen4Files, config: Qwen4Config, offloaded: array<bool>,
+    var buffers: array<DeviceBuffer>): Qwen4Pinned? {
+    val refs: Map<string, WeightRef> = Map()
+    val buffer: Map<string, int> = Map()
+    val ranges: array<PinRange> = []
+    for (layer in 0 until config.nLayer) {
+        if (!offloaded[layer]) continue
+        for (part in expertParts) {
+            val name = "blk.$layer.$part.weight"
+            val found = files.locate(name) ?? return null
+            val address = files.files[found.file].tensorAddress(found.info)
+            var merged = false
+            for (range in ranges) {
+                if (range.file == found.file && address <= range.end + 1048576 && address + found.info.bytes + 1048576 >= range.start) {
+                    if (address < range.start) range.start = address
+                    if (address + found.info.bytes > range.end) range.end = address + found.info.bytes
+                    range.names.append(name)
+                    merged = true
+                    break
+                }
+            }
+            if (!merged) ranges.append(PinRange(found.file, address, address + found.info.bytes, [name]))
+        }
+    }
+    // ranges grown above may now reach each other: merge until none of one file lie within 1 MiB
+    var changed = true
+    while (changed) {
+        changed = false
+        for (i in 0 until ranges.size) {
+            for (j in i + 1 until ranges.size) {
+                val a = ranges[i]
+                val b = ranges[j]
+                if (a.file != b.file || b.start > a.end + 1048576 || a.start > b.end + 1048576) continue
+                val names: array<string> = []
+                for (name in a.names) names.append(name)
+                for (name in b.names) names.append(name)
+                ranges[i] = PinRange(a.file, if (b.start < a.start) b.start else a.start, if (b.end > a.end) b.end else a.end, names)
+                ranges.removeAt(j)
+                changed = true
+                break
+            }
+            if (changed) break
+        }
+    }
+    for (range in ranges) {
+        val pinned = backend.pinHost(range.start, range.end - range.start)
+        if (pinned == null) {
+            qwen4Error = "pinning ${(range.end - range.start) / 1048576} MiB of offloaded experts failed"
+            return null
+        }
+        val index = buffers.size
+        buffers.append(move(pinned))
+        for (name in range.names) {
+            val found = files.locate(name) ?? return null
+            val info = found.info
+            var rows = 1
+            for (d in 1 until info.dims.size) rows = rows * info.dims[d]
+            refs.set(name, WeightRef(files.files[found.file].tensorAddress(info) - range.start, info.bytes, info.type, rows, info.dims[0]))
+            buffer.set(name, index)
+        }
+    }
+    Qwen4Pinned(refs, buffer)
+}
+
+// ---- scratch ----
+
+class Qwen4Scratch(
+    val res: int, val xn: int, val lo: int, val gate: int, val mixed: int, val blockOut: int, val emb: int, val ple: int,
+    val pleKey: int, val pleValue: int, val pleKeyN: int, val pleQueryN: int, val pleGated: int, val pleNorm: int,
+    val qfull: int, val q: int, val qgate: int, val k: int, val v: int, val att: int,
+    val qkvz: int, val conv: int, val ba: int, val beta: int, val g: int, val o: int,
+    val router: int, val ids: int, val weights: int, val gateE: int, val upE: int, val actE: int, val downE: int, val moe: int,
+    val shGate: int, val shUp: int, val shAct: int, val shDown: int, val shLogit: int,
+    val logits: int, val total: int
+)
+
+private class ScratchCursor(var at: int = 0) {
+    fun take(floats: int): int {
+        val start = this.at
+        this.at = this.at + alignUp(floats * 4)
+        start
+    }
+}
+
+private fun scratchFor(config: Qwen4Config): Qwen4Scratch {
+    var cursor = ScratchCursor()
+    val n = config.nEmbd
+    val wide = config.hc * n
+    val res = cursor.take(wide)
+    val xn = cursor.take(wide)
+    val lo = cursor.take(config.hcLowRank + config.hc)
+    val gate = cursor.take(wide)
+    val mixed = cursor.take(n)
+    val blockOut = cursor.take(n)
+    // emb and ple are one upload: keep them adjacent (n is a multiple of 64)
+    val emb = cursor.at
+    cursor.at = cursor.at + n * 4
+    val ple = cursor.at
+    cursor.at = cursor.at + alignUp(n * 4)
+    val pleKey = cursor.take(wide)
+    val pleValue = cursor.take(n)
+    val pleKeyN = cursor.take(wide)
+    val pleQueryN = cursor.take(wide)
+    val pleGated = cursor.take(wide)
+    val pleNorm = cursor.take(wide)
+    val qDim = config.nHead * config.headDim
+    val kvDim = config.nHeadKv * config.headDim
+    val qfull = cursor.take(2 * qDim)
+    val q = cursor.take(qDim)
+    val qgate = cursor.take(qDim)
+    val k = cursor.take(kvDim)
+    val v = cursor.take(kvDim)
+    val att = cursor.take(qDim)
+    val keyDim = config.ssmKHeads * config.ssmHeadDim
+    val valueDim = config.ssmVHeads * config.ssmHeadDim
+    val qkvz = cursor.take(2 * keyDim + 2 * valueDim)
+    val conv = cursor.take(2 * keyDim + valueDim)
+    val ba = cursor.take(2 * config.ssmVHeads)
+    val beta = cursor.take(config.ssmVHeads)
+    val g = cursor.take(config.ssmVHeads)
+    val o = cursor.take(valueDim)
+    val router = cursor.take(config.nExpert)
+    val ids = cursor.take(config.nExpertUsed)
+    val weights = cursor.take(config.nExpertUsed)
+    val gateE = cursor.take(config.nExpertUsed * config.nFfExp)
+    val upE = cursor.take(config.nExpertUsed * config.nFfExp)
+    val actE = cursor.take(config.nExpertUsed * config.nFfExp)
+    val downE = cursor.take(config.nExpertUsed * n)
+    val moe = cursor.take(n)
+    val shGate = cursor.take(config.nFfShexp)
+    val shUp = cursor.take(config.nFfShexp)
+    val shAct = cursor.take(config.nFfShexp)
+    val shDown = cursor.take(n)
+    val shLogit = cursor.take(1)
+    val logits = cursor.take(config.nVocab)
+    Qwen4Scratch(res, xn, lo, gate, mixed, blockOut, emb, ple, pleKey, pleValue, pleKeyN, pleQueryN, pleGated, pleNorm,
+        qfull, q, qgate, k, v, att, qkvz, conv, ba, beta, g, o, router, ids, weights, gateE, upE, actE, downE, moe,
+        shGate, shUp, shAct, shDown, shLogit, logits, cursor.at)
+}
+
+// The largest sequence the dense attention path reproduces QSA for: every complete block fits the budget, plus the tail.
+fun qwen4DenseLimit(config: Qwen4Config): int =
+    if (config.compressRatio == 0) 2147483647 else config.indexerTopK + config.compressRatio - 1
+
+// ---- the model ----
+
+resource class Qwen4Model(
+    val config: Qwen4Config,
+    val files: Qwen4Files,
+    val layers: array<Qwen4Layer>,
+    val output: WeightRef,
+    val headNorm: WeightRef,
+    val headDown: WeightRef,
+    val headUp: WeightRef,
+    // host-side tables in the mapped files
+    val tokenEmbdAddress: int,
+    val tokenEmbdType: int,
+    val tokenEmbdRowBytes: int,
+    val pleAddress: int,
+    val pleType: int,
+    val pleRowBytes: int,
+    val maxCtx: int,
+    val s: Qwen4Scratch,
+    val arena: DeviceBuffer,
+    val scratch: DeviceBuffer,
+    // per attention layer [kvHead][maxCtx][headDim] f32
+    val kCache: DeviceBuffer,
+    val vCache: DeviceBuffer,
+    // per DeltaNet layer: conv history [channels][K-1], state [vHeads][dk][dk]; the PLE conv history [hc*n][(K-1)*ngram]
+    val convHist: DeviceBuffer,
+    val ssmState: DeviceBuffer,
+    val pleHist: DeviceBuffer,
+    // offloaded experts (pinHost) and the number of layers whose experts they hold
+    val pinned: array<DeviceBuffer>,
+    val offloadedLayers: int,
+    val host: NativeByteBuffer,
+    var tokens: array<int>
+)
+
+fun qwen4Load(var backend: Backend, path: string, maxCtx: int): Qwen4Model? {
+    qwen4Error = ""
+    val files = qwen4OpenFiles(path) ?? return null
+    val embd = files.locate("token_embd.weight")
+    if (embd == null) {
+        qwen4Error = "token_embd.weight is missing"
+        return null
+    }
+    val config = qwen4ConfigFrom(files.files[0], embd.info)
+    if (config == null) {
+        qwen4Error = qwen4ConfigLastError()
+        return null
+    }
+    // device memory beyond the weights: caches, recurrent state, scratch, and headroom for the context and kernels
+    val layoutBytes = scratchFor(config).total
+    var nAttnLayers = 0
+    for (r in config.recurrent) if (!r) nAttnLayers = nAttnLayers + 1
+    val convChannelsAll = 2 * config.ssmKHeads * config.ssmHeadDim + config.ssmVHeads * config.ssmHeadDim
+    val extra = 2 * nAttnLayers * config.nHeadKv * maxCtx * config.headDim * 4 + layoutBytes +
+        (config.nLayer - nAttnLayers) * (convChannelsAll * (config.ssmConv - 1) + config.ssmVHeads * config.ssmHeadDim * config.ssmHeadDim) * 4 +
+        config.hc * config.nEmbd * 64 + 805306368
+    val offloaded: array<bool> = []
+    for (layer in 0 until config.nLayer) offloaded.append(false)
+    val full = planDevice(config, files, offloaded) ?? return null
+    var count = qwen4ForcedOffload()
+    if (count < 0) {
+        count = 0
+        var need = full.total + extra - backend.freeMemory()
+        while (need > 0 && count < config.nLayer) {
+            need = need - expertBytes(files, config.nLayer - 1 - count)
+            count = count + 1
+        }
+    }
+    if (count > config.nLayer) count = config.nLayer
+    for (layer in config.nLayer - count until config.nLayer) offloaded[layer] = true
+    val plan = if (count == 0) full else (planDevice(config, files, offloaded) ?? return null)
+    var pinnedBuffers: array<DeviceBuffer> = []
+    val pinned = pinExperts(backend, files, config, offloaded, pinnedBuffers) ?? return null
+    if (embd.info.type != GGML_TYPE_Q8_0 && embd.info.type != GGML_TYPE_F32) {
+        qwen4Error = "token_embd.weight is ${ggmlTypeName(embd.info.type)}; the host gather reads Q8_0 or F32"
+        return null
+    }
+    var pleAddress = 0
+    var pleType = 0
+    var pleRowBytes = 0
+    if (config.pleLayer >= 0) {
+        val table = files.locate("per_layer_token_embd.weight")
+        if (table == null) {
+            qwen4Error = "per_layer_token_embd.weight is missing"
+            return null
+        }
+        if (table.info.type != GGML_TYPE_IQ4_NL && table.info.type != GGML_TYPE_Q8_0) {
+            qwen4Error = "per_layer_token_embd.weight has type ${table.info.type}; the host gather reads IQ4_NL or Q8_0"
+            return null
+        }
+        if (table.info.dims[0] != config.pleHeadDim) {
+            qwen4Error = "per_layer_token_embd.weight rows are not ${config.pleHeadDim} wide"
+            return null
+        }
+        pleAddress = files.files[table.file].tensorAddress(table.info)
+        pleType = table.info.type
+        pleRowBytes = config.pleHeadDim / 32 * (if (pleType == GGML_TYPE_IQ4_NL) 18 else 34)
+    }
+    val embdRowBytes = if (embd.info.type == GGML_TYPE_Q8_0) config.nEmbd / 32 * 34 else config.nEmbd * 4
+    val embdAddress = files.files[embd.file].tensorAddress(embd.info)
+    val arena = uploadDevice(backend, files, plan) ?? return null
+    val layout = scratchFor(config)
+    var nAttn = 0
+    for (r in config.recurrent) if (!r) nAttn = nAttn + 1
+    val nRecr = config.nLayer - nAttn
+    val kvBytes = nAttn * config.nHeadKv * maxCtx * config.headDim * 4
+    val convChannels = 2 * config.ssmKHeads * config.ssmHeadDim + config.ssmVHeads * config.ssmHeadDim
+    val convBytes = nRecr * convChannels * (config.ssmConv - 1) * 4
+    val stateBytes = nRecr * config.ssmVHeads * config.ssmHeadDim * config.ssmHeadDim * 4
+    val pleHistBytes = if (config.pleLayer >= 0) config.hc * config.nEmbd * (config.pleConv - 1) * config.pleNgram * 4 else 4
+    val scratch = allocateBuffer(backend, layout.total, "scratch", { message -> qwen4Error = message }) ?? return null
+    val kCache = allocateBuffer(backend, kvBytes, "K cache", { message -> qwen4Error = message }) ?? return null
+    val vCache = allocateBuffer(backend, kvBytes, "V cache", { message -> qwen4Error = message }) ?? return null
+    val convHist = allocateBuffer(backend, convBytes, "DeltaNet conv history", { message -> qwen4Error = message }) ?? return null
+    val ssmState = allocateBuffer(backend, stateBytes, "DeltaNet state", { message -> qwen4Error = message }) ?? return null
+    val pleHist = allocateBuffer(backend, pleHistBytes, "PLE conv history", { message -> qwen4Error = message }) ?? return null
+    val host = nativeByteBuffer(config.nEmbd * 8)
+    val output = plan.refs.get("output.weight") ?? ref(plan, "token_embd.weight")
+    var model = Qwen4Model(
+        config, move(files), buildLayers(config, plan, pinned), output, ref(plan, "output_hc_norm.weight"), ref(plan, "output_hc_down.weight"),
+        ref(plan, "output_hc_up.weight"), embdAddress, embd.info.type, embdRowBytes, pleAddress, pleType, pleRowBytes, maxCtx, layout,
+        move(arena), move(scratch), move(kCache), move(vCache), move(convHist), move(ssmState), move(pleHist), move(pinnedBuffers), count, move(host), []
+    )
+    if (!model.reset(backend)) return null
+    model
+}
+
+// Clears the recurrent state and the token history for a new sequence.
+fun Qwen4Model.reset(var backend: Backend): bool {
+    this.tokens = []
+    var ok = zeroBuffer(backend, this.convHist) && zeroBuffer(backend, this.ssmState) && zeroBuffer(backend, this.pleHist)
+    if (!ok) qwen4Error = "clearing the recurrent state failed"
+    ok
+}
+
+private trusted fun zeroBuffer(var backend: Backend, buffer: DeviceBuffer): bool {
+    val chunk = 1 << 22
+    val zeros = nativeByteBuffer(chunk)
+    val address = nativePointerAddress(zeros.address)
+    for (index in 0 until chunk / 8) ablaUnsafeStoreI64(nativePointerFromAddress(address + 8 * index), 0)
+    var at = 0
+    var ok = true
+    while (ok && at < buffer.bytes) {
+        val bytes = if (buffer.bytes - at < chunk) buffer.bytes - at else chunk
+        ok = backend.upload(buffer, at, address, bytes)
+        at = at + bytes
+    }
+    zeros.close()
+    ok
+}
+
+// ---- host gathers ----
+
+private fun f16ToF32(bits: int): f32 {
+    val sign = (bits >> 15) & 1
+    val exponent = (bits >> 10) & 31
+    val mantissa = bits & 1023
+    if (exponent == 0) {
+        if (mantissa == 0) return f32FromBits(u32(sign << 31))
+        // subnormal: mantissa * 2^-24
+        val value = f64FromInt(mantissa) * 0.000000059604644775390625
+        return f64ToF32(if (sign == 1) -value else value)
+    }
+    if (exponent == 31) return f32FromBits(u32((sign << 31) | 0x7f800000 | (mantissa << 13)))
+    f32FromBits(u32((sign << 31) | ((exponent + 112) << 23) | (mantissa << 13)))
+}
+
+private val iq4nlValues = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+
+// Dequantizes `count` values of a Q8_0, IQ4_NL or F32 row at `address` into the host buffer at float `at`.
+private trusted fun Qwen4Model.dequantRow(type: int, address: int, count: int, at: int): void {
+    val out = nativePointerAddress(this.host.address) + at * 4
+    if (type == GGML_TYPE_F32) {
+        ablaUnsafeCopyMemory(out, address, count * 4)
+        return
+    }
+    for (block in 0 until count / 32) {
+        if (type == GGML_TYPE_Q8_0) {
+            val base = address + block * 34
+            val d = f16ToF32(ablaUnsafeLoadU16(nativePointerFromAddress(base)))
+            for (j in 0 until 32) {
+                var q = ablaUnsafeLoadU8(nativePointerFromAddress(base + 2 + j))
+                if (q >= 128) q = q - 256
+                ablaUnsafeStoreU32(nativePointerFromAddress(out + (block * 32 + j) * 4), int(f32ToBits(d * f32FromInt(q))))
+            }
+        } else {
+            val base = address + block * 18
+            val d = f16ToF32(ablaUnsafeLoadU16(nativePointerFromAddress(base)))
+            for (j in 0 until 16) {
+                val q = ablaUnsafeLoadU8(nativePointerFromAddress(base + 2 + j))
+                ablaUnsafeStoreU32(nativePointerFromAddress(out + (block * 32 + j) * 4), int(f32ToBits(d * f32FromInt(iq4nlValues[q & 15]))))
+                ablaUnsafeStoreU32(nativePointerFromAddress(out + (block * 32 + j + 16) * 4), int(f32ToBits(d * f32FromInt(iq4nlValues[q >> 4]))))
+            }
+        }
+    }
+}
+
+// The PLE table rows of the token at the end of `tokens` (llama.cpp llm_graph_input_qwen4exp_ple::set_input): the
+// context is the token and its ngram-1 predecessors, a missing predecessor or an EOS cutting it (EOS stands in from
+// there on); head h of n-gram n reads row (mix_n % vocab[h]) + offset[h], mix_n = xor of ctx[j] * multiplier[j], j < n.
+fun qwen4PleRows(config: Qwen4Config, tokens: array<int>): array<int> {
+    val last = tokens.size - 1
+    val ctx: array<int> = [tokens[last]]
+    var cut = false
+    for (s in 1 until config.pleNgram) {
+        val t = if (cut || last - s < 0) -1 else tokens[last - s]
+        cut = cut || t < 0 || t == config.pleEos
+        ctx.append(if (cut) config.pleEos else t)
+    }
+    val rows: array<int> = []
+    for (n in 2..config.pleNgram) {
+        // the products stay below 2^63 (ids < 2^18, multipliers < 2^45), so i64 arithmetic is exact
+        var mixed = ctx[0] * config.pleMultipliers[0]
+        for (j in 1 until n) mixed = mixed ^ (ctx[j] * config.pleMultipliers[j])
+        for (g in 0 until config.pleHeadsPerNgram) {
+            val h = (n - 2) * config.pleHeadsPerNgram + g
+            rows.append(mixed % config.pleVocab[h] + config.pleOffsets[h])
+        }
+    }
+    rows
+}
+
+private trusted fun Qwen4Model.uploadInputs(var backend: Backend, token: int): bool {
+    val config = this.config
+    this.dequantRow(this.tokenEmbdType, this.tokenEmbdAddress + token * this.tokenEmbdRowBytes, config.nEmbd, 0)
+    var floats = config.nEmbd
+    if (config.pleLayer >= 0) {
+        val rows = qwen4PleRows(config, this.tokens)
+        for (h in 0 until rows.size) {
+            this.dequantRow(this.pleType, this.pleAddress + rows[h] * this.pleRowBytes, config.pleHeadDim, config.nEmbd + h * config.pleHeadDim)
+        }
+        floats = floats + config.nEmbd
+    }
+    val ok = backend.upload(this.scratch, this.s.emb, nativePointerAddress(this.host.address), floats * 4)
+    if (!ok) qwen4Error = "uploading the token's embeddings failed"
+    ok
+}
+
+// ---- the graph ----
+
+private fun Qwen4Model.mv(var backend: Backend, w: WeightRef, xOffset: int, yOffset: int): bool {
+    val kind = weightKind(w.type)
+    if (kind == "") {
+        qwen4Error = "no matvec kernel for ${ggmlTypeName(w.type)}"
+        return false
+    }
+    opMatvec(backend, kind, this.arena, w.offset, this.scratch, xOffset, this.scratch, yOffset, w.rows, w.cols)
+}
+
+private fun launchOk(ok: bool, what: string): bool {
+    if (!ok && qwen4Error == "") qwen4Error = "a launch failed in $what"
+    ok
+}
+
+// The hyper-connection mixer over the residual: s.mixed = the block input; the inject values (when `down` has hc rows
+// beyond the bottleneck) stay at s.lo + hcLowRank.
+private fun Qwen4Model.hcMix(var backend: Backend, norm: WeightRef, down: WeightRef, up: WeightRef): bool {
+    val c = this.config
+    val s = this.s
+    val n = c.nEmbd
+    var ok = backend.launch("qwen4_rmsnorm_rows",
+        kernelArgs().pointer(this.scratch, s.res).pointer(this.arena, norm.offset).pointer(this.scratch, s.xn).u32(n).f32(c.rmsEps), [c.hc])
+    ok = ok && this.mv(backend, down, s.xn, s.lo)
+    ok = ok && backend.launch("qwen4_silu_scale", kernelArgs().pointer(this.scratch, s.lo).f32(1.0 / f32FromInt(c.hc)).u32(c.hcLowRank), [c.hcLowRank])
+    ok = ok && this.mv(backend, up, s.lo, s.gate)
+    ok && backend.launch("qwen4_hc_pre",
+        kernelArgs().pointer(this.scratch, s.xn).pointer(this.scratch, s.gate).pointer(this.scratch, s.mixed).u32(n).u32(c.hc), [n])
+}
+
+private fun Qwen4Model.hcCombine(var backend: Backend): bool {
+    val c = this.config
+    val s = this.s
+    backend.launch("qwen4_hc_post",
+        kernelArgs().pointer(this.scratch, s.res).pointer(this.scratch, s.blockOut).pointer(this.scratch, s.lo + c.hcLowRank * 4)
+            .f32(1.0 / f32FromInt(c.hc)).u32(c.nEmbd).u32(c.hc), [c.nEmbd * c.hc])
+}
+
+private fun Qwen4Model.ple(var backend: Backend, layer: Qwen4Layer): bool {
+    val c = this.config
+    val s = this.s
+    val n = c.nEmbd
+    var ok = this.mv(backend, layer.pleKey, s.ple, s.pleKey)
+    ok = ok && this.mv(backend, layer.pleValue, s.ple, s.pleValue)
+    ok = ok && backend.launch("qwen4_rmsnorm_rows",
+        kernelArgs().pointer(this.scratch, s.pleKey).pointer(this.arena, layer.pleNormKey.offset).pointer(this.scratch, s.pleKeyN).u32(n).f32(c.rmsEps), [c.hc])
+    ok = ok && backend.launch("qwen4_rmsnorm_rows",
+        kernelArgs().pointer(this.scratch, s.res).pointer(this.arena, layer.pleNormQuery.offset).pointer(this.scratch, s.pleQueryN).u32(n).f32(c.rmsEps), [c.hc])
+    ok = ok && backend.launch("qwen4_ple_gate",
+        kernelArgs().pointer(this.scratch, s.pleKeyN).pointer(this.scratch, s.pleQueryN).pointer(this.scratch, s.pleValue)
+            .pointer(this.scratch, s.pleGated).u32(n), [c.hc])
+    ok = ok && backend.launch("qwen4_rmsnorm_rows",
+        kernelArgs().pointer(this.scratch, s.pleGated).pointer(this.arena, layer.pleNormConv.offset).pointer(this.scratch, s.pleNorm).u32(n).f32(c.rmsEps), [c.hc])
+    ok && backend.launch("qwen4_ple_conv",
+        kernelArgs().pointer(this.scratch, s.pleNorm).pointer(this.pleHist, 0).pointer(this.arena, layer.pleConv.offset)
+            .pointer(this.scratch, s.pleGated).pointer(this.scratch, s.res).u32(c.hc * n).u32(c.pleConv).u32(c.pleNgram), [c.hc * n])
+}
+
+private fun Qwen4Model.deltaNet(var backend: Backend, layer: Qwen4Layer, recrIndex: int): bool {
+    val c = this.config
+    val s = this.s
+    val keyDim = c.ssmKHeads * c.ssmHeadDim
+    val valueDim = c.ssmVHeads * c.ssmHeadDim
+    val channels = 2 * keyDim + valueDim
+    val dk = c.ssmHeadDim
+    var ok = this.mv(backend, layer.wqkvz, s.mixed, s.qkvz)
+    ok = ok && this.mv(backend, layer.ssmBa, s.mixed, s.ba)
+    ok = ok && backend.launch("qwen4_gdn_gates",
+        kernelArgs().pointer(this.scratch, s.ba).pointer(this.arena, layer.ssmDt.offset).pointer(this.arena, layer.ssmA.offset)
+            .pointer(this.scratch, s.beta).pointer(this.scratch, s.g).u32(c.ssmVHeads), [c.ssmVHeads])
+    ok = ok && backend.launch("qwen4_conv_silu",
+        kernelArgs().pointer(this.scratch, s.qkvz).pointer(this.convHist, recrIndex * channels * (c.ssmConv - 1) * 4)
+            .pointer(this.arena, layer.ssmConv.offset).pointer(this.scratch, s.conv).u32(channels).u32(c.ssmConv), [channels])
+    ok = ok && backend.launch("qwen4_gdn_step",
+        kernelArgs().pointer(this.scratch, s.conv).pointer(this.ssmState, recrIndex * c.ssmVHeads * dk * dk * 4)
+            .pointer(this.scratch, s.g).pointer(this.scratch, s.beta).pointer(this.scratch, s.o).u32(c.ssmKHeads).u32(c.ssmVHeads),
+        [c.ssmVHeads, dk / 32])
+    ok = ok && opRmsNorm(backend, this.scratch, s.o, this.arena, layer.ssmNorm.offset, this.scratch, s.o, dk, c.rmsEps, c.ssmVHeads)
+    ok = ok && opSigmoidMul(backend, this.scratch, s.o, this.scratch, s.qkvz + channels * 4, this.scratch, s.o, valueDim)
+    ok && this.mv(backend, layer.ssmOut, s.o, s.blockOut)
+}
+
+private fun Qwen4Model.attention(var backend: Backend, layer: Qwen4Layer, attnIndex: int, pos: int): bool {
+    val c = this.config
+    val s = this.s
+    val hd = c.headDim
+    val layerBytes = c.nHeadKv * this.maxCtx * hd * 4
+    var ok = this.mv(backend, layer.wq, s.mixed, s.qfull)
+    ok = ok && backend.launch("qwen4_qgate_split",
+        kernelArgs().pointer(this.scratch, s.qfull).pointer(this.scratch, s.q).pointer(this.scratch, s.qgate).u32(hd).u32(c.nHead), [hd * c.nHead])
+    ok = ok && opRmsNorm(backend, this.scratch, s.q, this.arena, layer.qNorm.offset, this.scratch, s.q, hd, c.rmsEps, c.nHead)
+    ok = ok && this.mv(backend, layer.wk, s.mixed, s.k)
+    ok = ok && opRmsNorm(backend, this.scratch, s.k, this.arena, layer.kNorm.offset, this.scratch, s.k, hd, c.rmsEps, c.nHeadKv)
+    ok = ok && this.mv(backend, layer.wv, s.mixed, s.v)
+    // IMRoPE with every section at the token's position is NeoX rotation of the first ropeDim values
+    ok = ok && opRope(backend, this.scratch, s.q, this.arena, 0, false, c.nHead, hd, c.ropeDim, pos, c.ropeBase, 1)
+    ok = ok && opRope(backend, this.scratch, s.k, this.arena, 0, false, c.nHeadKv, hd, c.ropeDim, pos, c.ropeBase, 1)
+    ok = ok && opKvStore(backend, this.scratch, s.k, this.scratch, s.v, this.kCache, attnIndex * layerBytes, this.vCache, attnIndex * layerBytes,
+        pos, c.nHeadKv, hd, this.maxCtx)
+    ok = ok && opAttentionDecode(backend, this.scratch, s.q, this.kCache, attnIndex * layerBytes, this.vCache, attnIndex * layerBytes,
+        this.scratch, s.att, c.nHead, c.nHeadKv, hd, 0, pos, this.maxCtx, f64ToF32(1.0 / sqrt(f64FromInt(hd))))
+    ok = ok && opSigmoidMul(backend, this.scratch, s.att, this.scratch, s.qgate, this.scratch, s.att, c.nHead * hd)
+    ok && this.mv(backend, layer.wo, s.att, s.blockOut)
+}
+
+// The routed experts' matvec for the chosen ids: w from the arena (buf -1) or a pinned host buffer.
+private fun Qwen4Model.experts(var backend: Backend, w: WeightRef, buf: int, xOffset: int, yOffset: int, stride: int, xStride: int): bool {
+    val kind = weightKind(w.type)
+    val nUsed = this.config.nExpertUsed
+    if (buf < 0) return opMatvecIndexed(backend, kind, this.arena, w.offset, this.scratch, xOffset, this.scratch, yOffset,
+        w.rows / this.config.nExpert, w.cols, this.scratch, this.s.ids, nUsed, stride, xStride, this.scratch, 0, false)
+    opMatvecIndexed(backend, kind, this.pinned[buf], w.offset, this.scratch, xOffset, this.scratch, yOffset,
+        w.rows / this.config.nExpert, w.cols, this.scratch, this.s.ids, nUsed, stride, xStride, this.scratch, 0, false)
+}
+
+private fun Qwen4Model.moe(var backend: Backend, layer: Qwen4Layer): bool {
+    val c = this.config
+    val s = this.s
+    val n = c.nEmbd
+    val nUsed = c.nExpertUsed
+    var ok = this.mv(backend, layer.router, s.mixed, s.router)
+    ok = ok && backend.launch("qwen4_moe_route",
+        kernelArgs().pointer(this.scratch, s.router).u32(c.nExpert).u32(nUsed).pointer(this.scratch, s.ids).pointer(this.scratch, s.weights), [1])
+    val gateStride = layer.gateExps.bytes / c.nExpert
+    val upStride = layer.upExps.bytes / c.nExpert
+    val downStride = layer.downExps.bytes / c.nExpert
+    ok = ok && this.experts(backend, layer.gateExps, layer.gateBuf, s.mixed, s.gateE, gateStride, 0)
+    ok = ok && this.experts(backend, layer.upExps, layer.upBuf, s.mixed, s.upE, upStride, 0)
+    ok = ok && opSiluMul(backend, this.scratch, s.gateE, this.scratch, s.upE, this.scratch, s.actE, nUsed * c.nFfExp)
+    ok = ok && this.experts(backend, layer.downExps, layer.downBuf, s.actE, s.downE, downStride, c.nFfExp)
+    ok = ok && opMoeCombine(backend, this.scratch, s.downE, this.scratch, s.weights, this.scratch, s.moe, n, nUsed)
+    ok = ok && this.mv(backend, layer.shGate, s.mixed, s.shGate)
+    ok = ok && this.mv(backend, layer.shUp, s.mixed, s.shUp)
+    ok = ok && opSiluMul(backend, this.scratch, s.shGate, this.scratch, s.shUp, this.scratch, s.shAct, c.nFfShexp)
+    ok = ok && this.mv(backend, layer.shDown, s.shAct, s.shDown)
+    ok = ok && this.mv(backend, layer.shRouter, s.mixed, s.shLogit)
+    ok && backend.launch("qwen4_shexp_add",
+        kernelArgs().pointer(this.scratch, s.moe).pointer(this.scratch, s.shDown).pointer(this.scratch, s.shLogit)
+            .pointer(this.scratch, s.blockOut).u32(n), [n])
+}
+
+// One token at position `pos` (the sequence's pos-th token; `reset` before a new sequence). Leaves the logits in the scratch.
+fun Qwen4Model.forward(var backend: Backend, token: int, pos: int): bool {
+    val c = this.config
+    val s = this.s
+    qwen4Error = ""
+    if (pos < 0 || pos >= this.maxCtx) {
+        qwen4Error = "position $pos is outside the cache of ${this.maxCtx}"
+        return false
+    }
+    if (pos >= qwen4DenseLimit(c)) {
+        qwen4Error = "position $pos is past ${qwen4DenseLimit(c)} tokens, where Qwen Sparse Attention needs the indexer (not implemented yet)"
+        return false
+    }
+    if (pos != this.tokens.size) {
+        qwen4Error = "position $pos does not follow the ${this.tokens.size} tokens of this sequence"
+        return false
+    }
+    if (token < 0 || token >= c.nVocab) {
+        qwen4Error = "token $token is outside the vocabulary"
+        return false
+    }
+    this.tokens.append(token)
+    if (!this.uploadInputs(backend, token)) return false
+    var ok = backend.launch("qwen4_hc_init",
+        kernelArgs().pointer(this.scratch, s.emb).pointer(this.scratch, s.res).u32(c.nEmbd).u32(c.hc), [c.nEmbd * c.hc])
+    var attnIndex = 0
+    var recrIndex = 0
+    for (index in 0 until c.nLayer) {
+        val layer = this.layers[index]
+        if (index == c.pleLayer) ok = ok && launchOk(this.ple(backend, layer), "the PLE of layer $index")
+        ok = ok && launchOk(this.hcMix(backend, layer.hcAttnNorm, layer.hcAttnDown, layer.hcAttnUp), "the attention mixer of layer $index")
+        if (layer.recurrent) {
+            ok = ok && launchOk(this.deltaNet(backend, layer, recrIndex), "the DeltaNet of layer $index")
+            recrIndex = recrIndex + 1
+        } else {
+            ok = ok && launchOk(this.attention(backend, layer, attnIndex, pos), "the attention of layer $index")
+            attnIndex = attnIndex + 1
+        }
+        ok = ok && launchOk(this.hcCombine(backend), "the attention combine of layer $index")
+        ok = ok && launchOk(this.hcMix(backend, layer.hcFfnNorm, layer.hcFfnDown, layer.hcFfnUp), "the FFN mixer of layer $index")
+        ok = ok && launchOk(this.moe(backend, layer), "the MoE of layer $index")
+        ok = ok && launchOk(this.hcCombine(backend), "the FFN combine of layer $index")
+        if (!ok) return false
+    }
+    ok = ok && launchOk(this.hcMix(backend, this.headNorm, this.headDown, this.headUp), "the output mixer")
+    ok && launchOk(this.mv(backend, this.output, s.mixed, s.logits), "the output projection")
+}
+
+// The logits of the last `forward`, as host floats (waits for the device).
+trusted fun Qwen4Model.readLogits(var backend: Backend): array<f32>? {
+    val bytes = this.config.nVocab * 4
+    val host = nativeByteBuffer(bytes)
+    if (!backend.download(this.scratch, this.s.logits, nativePointerAddress(host.address), bytes)) {
+        qwen4Error = "downloading the logits failed"
+        host.close()
+        return null
+    }
+    val logits: array<f32> = []
+    val base = nativePointerAddress(host.address)
+    for (index in 0 until this.config.nVocab) logits.append(f32FromBits(u32(ablaUnsafeLoadU32(nativePointerFromAddress(base + index * 4)))))
+    host.close()
+    logits
+}

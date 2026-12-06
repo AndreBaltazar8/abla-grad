@@ -7,6 +7,7 @@ val GGML_TYPE_Q8_0 = 8
 val GGML_TYPE_Q4_K = 12
 val GGML_TYPE_Q5_K = 13
 val GGML_TYPE_Q6_K = 14
+val GGML_TYPE_IQ4_NL = 20
 val GGML_TYPE_BF16 = 30
 val GGML_TYPE_NVFP4 = 40
 
@@ -18,6 +19,7 @@ fun ggmlTypeName(type: int): string = when (type) {
     GGML_TYPE_Q4_K -> "Q4_K"
     GGML_TYPE_Q5_K -> "Q5_K"
     GGML_TYPE_Q6_K -> "Q6_K"
+    GGML_TYPE_IQ4_NL -> "IQ4_NL"
     GGML_TYPE_BF16 -> "BF16"
     GGML_TYPE_NVFP4 -> "NVFP4"
     else -> "unknown"
@@ -26,7 +28,7 @@ fun ggmlTypeName(type: int): string = when (type) {
 // Returns the number of values encoded in a block, or zero for an unknown type.
 fun ggmlBlockElements(type: int): int = when (type) {
     GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 -> 1
-    GGML_TYPE_Q8_0 -> 32
+    GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL -> 32
     GGML_TYPE_NVFP4 -> 64
     GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K -> 256
     else -> 0
@@ -38,6 +40,9 @@ fun ggmlBlockBytes(type: int): int = when (type) {
     GGML_TYPE_F16, GGML_TYPE_BF16 -> 2
     // f16 scale at 0 and 32 signed bytes at 2.
     GGML_TYPE_Q8_0 -> 34
+    // f16 scale at 0 and 16 nibble pairs at 2: the low nibbles are values 0-15, the high 16-31, each an index into
+    // the non-linear table {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}.
+    GGML_TYPE_IQ4_NL -> 18
     // f16 scale/min at 0/2, 12 packed scale/min bytes at 4, and 128
     // nibble pairs at 16. Each 32-byte strip packs two groups of 32.
     GGML_TYPE_Q4_K -> 144

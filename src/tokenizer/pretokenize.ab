@@ -4,6 +4,8 @@ import "abla/text"
 // These are the supported GGUF and tokenizer.json pre-tokenizer variants.
 val BPE_PRE_LLAMA3 = 1
 val BPE_PRE_INKLING = 2
+// Qwen 3.5 and Qwen4 (GGUF "qwen35", "qwen4"): letters and marks form words, digits split one at a time.
+val BPE_PRE_QWEN35 = 3
 
 // Decodes each scalar once and records byte positions. Invalid UTF-8 bytes
 // stay individually encodable so arbitrary input bytes round-trip.
@@ -86,6 +88,16 @@ fun BpeRunes.pieceEnd(at: int, variant: int): int {
     if (variant == BPE_PRE_INKLING) {
         val word = this.inklingWord(at)
         if (word > at) return word
+    } else if (variant == BPE_PRE_QWEN35) {
+        val contraction = this.contraction(at)
+        if (contraction > at) return contraction
+        // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+, backtracking off the prefix when no letter follows it
+        val prefix = if (this.prefixAllowed(at)) at + 1 else at
+        val word = this.wordRun(prefix, 6)
+        if (word > prefix) return word
+        val bare = this.wordRun(at, 6)
+        if (bare > at) return bare
+        if ((this.flags[at] & 1) != 0) return at + 1
     } else {
         val contraction = this.contraction(at)
         if (contraction > at) return contraction
@@ -102,7 +114,8 @@ fun BpeRunes.pieceEnd(at: int, variant: int): int {
 
     val punct = if (this.scalars[at] == 32) at + 1 else at
     var end = punct
-    while (end < count && (this.flags[end] & 35) == 0) end += 1
+    val notPunct = if (variant == BPE_PRE_QWEN35) 39 else 35
+    while (end < count && (this.flags[end] & notPunct) == 0) end += 1
     if (end > punct) {
         while (end < count && (this.scalars[end] == 10 || this.scalars[end] == 13 ||
             (variant == BPE_PRE_INKLING && this.scalars[end] == 47))) end += 1

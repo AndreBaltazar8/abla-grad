@@ -1,0 +1,153 @@
+// Hyper-parameters of a Qwen4 GGUF (arch "qwen4exp", llama.cpp e07f2c6 src/models/qwen4exp.cpp load_arch_hparams).
+import "abla/float"
+import "../gguf/reader.ab"
+
+class Qwen4Config(
+    val nLayer: int,
+    val nEmbd: int,
+    val nHead: int,
+    val nHeadKv: int,
+    val headDim: int,
+    val ropeDim: int,
+    val ropeBase: f32,
+    val rmsEps: f32,
+    val nVocab: int,
+    val nCtxTrain: int,
+    // MoE
+    val nExpert: int,
+    val nExpertUsed: int,
+    val nFfExp: int,
+    val nFfShexp: int,
+    // Gated DeltaNet: key heads (ssm.group_count), value heads (ssm.time_step_rank), head size (ssm.state_size), conv kernel
+    val ssmKHeads: int,
+    val ssmVHeads: int,
+    val ssmHeadDim: int,
+    val ssmConv: int,
+    // hyper-connections
+    val hc: int,
+    val hcLowRank: int,
+    // the sparse-attention indexer
+    val indexerHeads: int,
+    val indexerDim: int,
+    val indexerTopK: int,
+    val compressRatio: int,
+    // recurrent (DeltaNet) or attention, per layer
+    val recurrent: array<bool>,
+    // PLE: the layer (-1 without), n-gram size, heads per n-gram, conv kernel, head width, EOS id, hash constants
+    val pleLayer: int,
+    val pleNgram: int,
+    val pleHeadsPerNgram: int,
+    val pleConv: int,
+    val pleHeadDim: int,
+    val pleEos: int,
+    val pleMultipliers: array<int>,
+    val pleOffsets: array<int>,
+    val pleVocab: array<int>
+)
+
+fun Qwen4Config.pleHeads(): int = (this.pleNgram - 1) * this.pleHeadsPerNgram
+
+private var qwen4ConfigError = ""
+
+fun qwen4ConfigLastError(): string = qwen4ConfigError
+
+private fun missing(key: string): Qwen4Config? {
+    qwen4ConfigError = "GGUF metadata key qwen4exp.$key is missing or has the wrong type"
+    null
+}
+
+private fun invalid(message: string): Qwen4Config? {
+    qwen4ConfigError = message
+    null
+}
+
+// `embedding` is token_embd.weight, which a split GGUF keeps in another shard than the metadata.
+fun qwen4ConfigFrom(file: GgufFile, embedding: GgufTensorInfo): Qwen4Config? {
+    qwen4ConfigError = ""
+    if ((file.getString("general.architecture") ?? "") != "qwen4exp") return invalid("general.architecture is not qwen4exp")
+    val p = "qwen4exp."
+    val nLayer = file.getInt(p + "block_count") ?? return missing("block_count")
+    val nEmbd = file.getInt(p + "embedding_length") ?? return missing("embedding_length")
+    val nHead = file.getInt(p + "attention.head_count") ?? return missing("attention.head_count")
+    val nHeadKv = file.getInt(p + "attention.head_count_kv") ?? nHead
+    val headDim = file.getInt(p + "attention.key_length") ?? return missing("attention.key_length")
+    val ropeDim = file.getInt(p + "rope.dimension_count") ?? headDim
+    val ropeBase = file.getFloat(p + "rope.freq_base") ?? 10000000.0
+    val eps = file.getFloat(p + "attention.layer_norm_rms_epsilon") ?? return missing("attention.layer_norm_rms_epsilon")
+    val nCtx = file.getInt(p + "context_length") ?? 262144
+    val nExpert = file.getInt(p + "expert_count") ?? return missing("expert_count")
+    val nExpertUsed = file.getInt(p + "expert_used_count") ?? return missing("expert_used_count")
+    val nFfExp = file.getInt(p + "expert_feed_forward_length") ?? return missing("expert_feed_forward_length")
+    val nFfShexp = file.getInt(p + "expert_shared_feed_forward_length") ?? nFfExp
+    val ssmConv = file.getInt(p + "ssm.conv_kernel") ?? return missing("ssm.conv_kernel")
+    val ssmHeadDim = file.getInt(p + "ssm.state_size") ?? return missing("ssm.state_size")
+    val ssmKHeads = file.getInt(p + "ssm.group_count") ?? return missing("ssm.group_count")
+    val ssmVHeads = file.getInt(p + "ssm.time_step_rank") ?? return missing("ssm.time_step_rank")
+    val hc = file.getInt(p + "hyper_connection.count") ?? return missing("hyper_connection.count")
+    val hcLowRank = file.getInt(p + "hyper_connection.low_rank") ?? return missing("hyper_connection.low_rank")
+    val indexerHeads = file.getInt(p + "attention.indexer.head_count") ?? return missing("attention.indexer.head_count")
+    val indexerDim = file.getInt(p + "attention.indexer.key_length") ?? return missing("attention.indexer.key_length")
+    val indexerTopK = file.getInt(p + "attention.indexer.top_k") ?? return missing("attention.indexer.top_k")
+
+    var recurrent: array<bool> = []
+    val listed = file.getBoolArray(p + "attention.recurrent_layers")
+    if (listed != null && listed.size >= nLayer) {
+        for (index in 0 until nLayer) recurrent.append(listed[index])
+    } else {
+        val interval = file.getInt(p + "full_attention_interval") ?? 4
+        for (index in 0 until nLayer) recurrent.append((index + 1) % interval != 0)
+    }
+    var compressRatio = 0
+    val ratios = file.getIntArray(p + "attention.compress_ratios")
+    if (ratios != null) {
+        for (index in 0 until (if (ratios.size < nLayer) ratios.size else nLayer)) {
+            val r = ratios[index]
+            if (r == 0) continue
+            if (compressRatio != 0 && r != compressRatio) return invalid("QSA layers must share one compress ratio")
+            compressRatio = r
+        }
+    }
+    if (compressRatio == 1 || (compressRatio > 0 && indexerTopK % compressRatio != 0)) return invalid("the QSA compress ratio does not divide the budget")
+
+    var pleLayer = -1
+    var pleNgram = 0
+    var pleHeadsPerNgram = 0
+    var pleConv = 0
+    var pleHeadDim = 0
+    var pleEos = 0
+    var multipliers: array<int> = []
+    var offsets: array<int> = []
+    var vocab: array<int> = []
+    val pleLayers = file.getIntArray(p + "ple.layers")
+    if (pleLayers != null && pleLayers.size > 0) {
+        if (pleLayers.size != 1) return invalid("only one PLE layer is supported")
+        pleLayer = pleLayers[0]
+        pleNgram = file.getInt(p + "ple.ngram_size") ?? return missing("ple.ngram_size")
+        pleHeadsPerNgram = file.getInt(p + "ple.heads_per_ngram") ?? return missing("ple.heads_per_ngram")
+        pleConv = file.getInt(p + "ple.conv_kernel") ?? return missing("ple.conv_kernel")
+        pleHeadDim = file.getInt(p + "embedding_length_per_layer_input") ?? return missing("embedding_length_per_layer_input")
+        pleEos = file.getInt(p + "ple.eos_token_id") ?? return missing("ple.eos_token_id")
+        multipliers = file.getIntArray(p + "ple.layer_multipliers") ?? return missing("ple.layer_multipliers")
+        offsets = file.getIntArray(p + "ple.head_offsets") ?? return missing("ple.head_offsets")
+        vocab = file.getIntArray(p + "ple.head_vocab_sizes") ?? return missing("ple.head_vocab_sizes")
+        val heads = (pleNgram - 1) * pleHeadsPerNgram
+        if (pleNgram < 2 || pleNgram > 8 || multipliers.size < pleNgram || offsets.size < heads || vocab.size < heads) {
+            return invalid("the PLE hash constants do not cover ${heads} heads")
+        }
+        if (pleLayer < 0 || pleLayer >= nLayer || !recurrent[pleLayer]) return invalid("the PLE layer $pleLayer is not a linear-attention layer")
+        if (heads * pleHeadDim != nEmbd) return invalid("the PLE heads are not embedding_length wide")
+        for (index in 0 until heads) if (vocab[index] <= 0) return invalid("PLE head $index has an empty range")
+    }
+
+    if (embedding.dims.size != 2 || embedding.dims[0] != nEmbd) return invalid("token_embd.weight rows are not embedding_length wide")
+    if (nHead % nHeadKv != 0 || ssmVHeads % ssmKHeads != 0) return invalid("head counts do not divide")
+    if (ssmHeadDim != 128) return invalid("the DeltaNet kernels need a head size of 128 (got $ssmHeadDim)")
+    if (headDim > 256) return invalid("the attention kernels need a head size of at most 256")
+    if (nExpert > 256 || nExpertUsed > 8) return invalid("the router needs at most 256 experts and 8 used")
+    Qwen4Config(
+        nLayer, nEmbd, nHead, nHeadKv, headDim, ropeDim, f64ToF32(ropeBase), f64ToF32(eps), embedding.dims[1], nCtx,
+        nExpert, nExpertUsed, nFfExp, nFfShexp, ssmKHeads, ssmVHeads, ssmHeadDim, ssmConv, hc, hcLowRank,
+        indexerHeads, indexerDim, indexerTopK, compressRatio, recurrent,
+        pleLayer, pleNgram, pleHeadsPerNgram, pleConv, pleHeadDim, pleEos, multipliers, offsets, vocab
+    )
+}
