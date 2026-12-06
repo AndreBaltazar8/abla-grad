@@ -309,6 +309,132 @@ extern "C" __global__ void qwen4_rope_step(float *x, const unsigned *step, unsig
     row[pair] = a * cs - b * sn;
     row[pair + pairs] = a * sn + b * cs;
 }
+
+// ---- Qwen Sparse Attention (llama.cpp build_qsa_sel): the indexer caches each token's raw key in f16; when a block of
+// `ratio` tokens completes, its pooled key is the mean of the raw keys, RMS-normed and NeoX-rotated to the block's first
+// position. A token at pos sees the (pos+1)/ratio complete blocks and the (pos+1)%ratio newest tokens (the tail); once
+// the blocks outnumber `budget`, it attends to the `budget` blocks with the largest sum over heads of relu(q_h . k) and
+// to the tail. Until then the selection is every cached token, which the dense path covers.
+static __device__ __forceinline__ unsigned short q4_to_half(float x) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));
+    return h;
+}
+
+static __device__ __forceinline__ float q4_from_half(unsigned short h) {
+    float value;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(value) : "h"(h));
+    return value;
+}
+
+// One block of `dim` threads (a multiple of 32, at most 256).
+extern "C" __global__ void qwen4_idx_store(const float *kraw, unsigned short *raw, unsigned short *pooled, const float *norm,
+    const unsigned *step, unsigned dim, unsigned ratio, unsigned ropeDim, float freqBase, float eps) {
+    __shared__ float scratch[33];
+    __shared__ float vals[256];
+    const unsigned pos = step[1], t = threadIdx.x;
+    raw[static_cast<unsigned long long>(pos) * dim + t] = q4_to_half(kraw[t]);
+    if ((pos + 1) % ratio != 0) return;
+    // every thread reads back only the column it wrote, so the block needs no fence
+    const unsigned first = pos + 1 - ratio;
+    float sum = 0.0f;
+    for (unsigned r = 0; r < ratio; ++r) sum += q4_from_half(raw[static_cast<unsigned long long>(first + r) * dim + t]);
+    const float mean = sum * (1.0f / float(ratio));
+    const float squares = q4_block_sum(mean * mean, scratch);
+    const float y = mean * (1.0f / sqrtf(squares / float(dim) + eps)) * norm[t];
+    vals[t] = y;
+    __syncthreads();
+    float out = y;
+    const unsigned pairs = ropeDim / 2;
+    if (t < ropeDim) {
+        const unsigned pair = t % pairs;
+        const float theta = float(first) / powf(freqBase, float(pair) / float(pairs));
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        const float a = vals[pair], b = vals[pair + pairs];
+        out = t < pairs ? a * cs - b * sn : a * sn + b * cs;
+    }
+    pooled[static_cast<unsigned long long>(pos / ratio) * dim + t] = q4_to_half(out);
+}
+
+// score[b] = scale * sum_h relu(q_h . pooled[b]) for the visible blocks, one warp a block, eight a launch block.
+// Nothing to do while every block fits the budget.
+extern "C" __global__ void qwen4_idx_score(const float *q, const unsigned short *pooled, float *score, const unsigned *step,
+    unsigned nHeads, unsigned dim, unsigned ratio, unsigned budget, float scale) {
+    const unsigned visible = (step[1] + 1) / ratio;
+    if (visible <= budget) return;
+    const unsigned block = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (block >= visible) return;
+    const unsigned short *key = pooled + static_cast<unsigned long long>(block) * dim;
+    float k[8];
+    #pragma unroll
+    for (unsigned i = 0; i < 8; ++i) k[i] = lane + 32 * i < dim ? q4_from_half(key[lane + 32 * i]) : 0.0f;
+    float total = 0.0f;
+    for (unsigned h = 0; h < nHeads; ++h) {
+        const float *qh = q + static_cast<unsigned long long>(h) * dim;
+        float dot = 0.0f;
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) if (lane + 32 * i < dim) dot = fmaf(qh[lane + 32 * i], k[i], dot);
+        for (unsigned width = 16; width; width /= 2) dot += __shfl_xor_sync(0xffffffffu, dot, width);
+        total += fmaxf(dot, 0.0f);
+    }
+    if (lane == 0) score[block] = total * scale;
+}
+
+// sel = [count, cells...]: the cells of the `budget` best blocks and the tail, or count 0 (attend densely) while the
+// blocks fit. The scores are non-negative, so their bits order like the values: a 4-pass radix select finds the
+// budget-th largest, then the blocks above it and enough ties fill the budget. One block of 1024 threads.
+extern "C" __global__ void qwen4_idx_select(const float *score, unsigned *sel, const unsigned *step, unsigned ratio, unsigned budget) {
+    __shared__ unsigned histogram[256];
+    __shared__ unsigned prefix, mask, want, taken, ties;
+    const unsigned pos = step[1], visible = (pos + 1) / ratio, t = threadIdx.x;
+    if (visible <= budget) {
+        if (t == 0) sel[0] = 0;
+        return;
+    }
+    if (t == 0) {
+        prefix = 0;
+        mask = 0;
+        want = budget;
+        taken = 0;
+        ties = 0;
+    }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (unsigned i = t; i < 256; i += blockDim.x) histogram[i] = 0;
+        __syncthreads();
+        for (unsigned i = t; i < visible; i += blockDim.x) {
+            const unsigned bits = __float_as_uint(score[i]);
+            if ((bits & mask) == prefix) atomicAdd(&histogram[(bits >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (t == 0) {
+            unsigned above = 0;
+            for (int digit = 255; digit >= 0; --digit) {
+                if (above + histogram[digit] >= want) {
+                    want -= above;
+                    prefix |= static_cast<unsigned>(digit) << shift;
+                    mask |= 255u << shift;
+                    break;
+                }
+                above += histogram[digit];
+            }
+        }
+        __syncthreads();
+    }
+    // prefix is the budget-th largest score's bits; `want` of the blocks equal to it complete the budget
+    for (unsigned i = t; i < visible; i += blockDim.x) {
+        const unsigned bits = __float_as_uint(score[i]);
+        bool keep = bits > prefix;
+        if (bits == prefix) keep = atomicAdd(&ties, 1u) < want;
+        if (keep) {
+            const unsigned slot = atomicAdd(&taken, 1u);
+            for (unsigned r = 0; r < ratio; ++r) sel[1 + slot * ratio + r] = i * ratio + r;
+        }
+    }
+    const unsigned tail = (pos + 1) % ratio;
+    if (t < tail) sel[1 + budget * ratio + t] = pos - t;
+    if (t == 0) sel[0] = budget * ratio + tail;
+}
 """
 
 // attention_decode over positions [0, step[1]], for a recorded graph (the CUDA set's attention template).
@@ -319,5 +445,81 @@ extern "C" __global__ void qwen4_attention_step(
     const unsigned pos = step[1];
     if (pos >= maxCtx) return;
     attention<false>(q, k, v, nullptr, out, nHead, nKvHead, dim, 0, pos, 0, 0, maxCtx, scale);
+}
+
+// The attention over the cells qwen4_idx_select chose (sel = [count, cells...]), or over [0, step[1]] when count is 0.
+extern "C" __global__ void qwen4_attention_sel(
+    const float *q, const kv_element *k, const kv_element *v, float *out, const unsigned *step, const unsigned *sel,
+    unsigned nHead, unsigned nKvHead, unsigned dim, unsigned maxCtx, float scale) {
+    const unsigned pos = step[1];
+    if (pos >= maxCtx) return;
+    const unsigned count = sel[0];
+    if (count == 0) {
+        attention<false>(q, k, v, nullptr, out, nHead, nKvHead, dim, 0, pos, 0, 0, maxCtx, scale);
+        return;
+    }
+    const unsigned head = blockIdx.x;
+    const unsigned warp = threadIdx.x / 32;
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned kvHead = head / (nHead / nKvHead);
+    const unsigned long long cacheBase = static_cast<unsigned long long>(kvHead) * KV_STRIDE(maxCtx) * dim;
+    const unsigned long long headBase = static_cast<unsigned long long>(head) * dim;
+    const float *query = q + headBase;
+    __shared__ float warpMax[8];
+    __shared__ float warpSum[8];
+    __shared__ float partials[8][256];
+    __shared__ float weights[8];
+    __shared__ float denominator;
+    float accumulated[8] = {};
+    float m = -__int_as_float(0x7f800000);
+    float total = 0.0f;
+    for (unsigned i = warp; i < count; i += 8) {
+        const unsigned long long base = cacheBase + KV_SLOT(static_cast<unsigned long long>(sel[1 + i])) * dim;
+        float score = 0.0f;
+        #pragma unroll
+        for (unsigned e = 0; e < 8; ++e) {
+            const unsigned index = lane + e * 32;
+            if (index < dim) score = fmaf(query[index], kv_load(k, base + index), score);
+        }
+        for (unsigned width = 16; width; width /= 2) score += __shfl_down_sync(0xffffffffu, score, width);
+        score = __shfl_sync(0xffffffffu, score, 0) * scale;
+        const float next = fmaxf(m, score);
+        const float history = total == 0.0f ? 0.0f : expf(m - next);
+        const float current = expf(score - next);
+        total = total * history + current;
+        m = next;
+        #pragma unroll
+        for (unsigned e = 0; e < 8; ++e) {
+            const unsigned index = lane + e * 32;
+            if (index < dim) accumulated[e] = fmaf(current, kv_load(v, base + index), accumulated[e] * history);
+        }
+    }
+    if (lane == 0) {
+        warpSum[warp] = total;
+        warpMax[warp] = m;
+    }
+    #pragma unroll
+    for (unsigned e = 0; e < 8; ++e) {
+        const unsigned index = lane + e * 32;
+        if (index < dim) partials[warp][index] = accumulated[e];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float largest = warpMax[0];
+        for (unsigned i = 0; i < 8; ++i) largest = fmaxf(largest, warpMax[i]);
+        float sum = 0.0f;
+        for (unsigned i = 0; i < 8; ++i) {
+            const float weight = warpSum[i] == 0.0f ? 0.0f : expf(warpMax[i] - largest);
+            weights[i] = weight;
+            sum = fmaf(weight, warpSum[i], sum);
+        }
+        denominator = sum;
+    }
+    __syncthreads();
+    if (threadIdx.x < dim) {
+        float weighted = 0.0f;
+        for (unsigned i = 0; i < 8; ++i) weighted = fmaf(weights[i], partials[i][threadIdx.x], weighted);
+        out[headBase + threadIdx.x] = weighted / denominator;
+    }
 }
 """

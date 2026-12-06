@@ -763,6 +763,14 @@ private fun q4AttentionStepShape(args: KernelArgs, problem: array<int>): bool =
 private fun q4Q4kIndexedShape(args: KernelArgs, problem: array<int>): bool =
     args.words[3] == problem[0] && args.words[4] > 0 && args.words[4] % 256 == 0 && problem[1] >= 1 &&
         args.words[0] % 16 == 0 && args.words[6] % 16 == 0 && args.words[1] % 16 == 0 && args.words[7] % 4 == 0
+private fun q4IdxStoreShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[5] == problem[0] && problem[0] == 128 && args.words[6] > 1 && args.words[7] % 2 == 0 && args.words[7] <= args.words[5]
+private fun q4IdxScoreShape(args: KernelArgs, problem: array<int>): bool =
+    problem[0] > 0 && args.words[5] > 0 && args.words[5] <= 256 && args.words[6] > 1 && args.words[7] > 0
+private fun q4IdxSelectShape(args: KernelArgs, problem: array<int>): bool =
+    problem[0] == 1 && args.words[3] > 1 && args.words[3] <= 1024 && args.words[4] > 0
+private fun q4AttentionSelShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[6] == problem[0] && args.words[7] > 0 && args.words[6] % args.words[7] == 0 && args.words[8] > 0 && args.words[8] <= 256
 private val cudaQwen4Kernels = [
     CudaKernelSpec("qwen4_rmsnorm_rows", kernelQwen4, 1, 256, [q4P, q4P, q4P, q4U, q4F], q4RowsShape),
     CudaKernelSpec("qwen4_silu_scale", kernelQwen4, 256, 256, [q4P, q4F, q4U], q4CountAt(2)),
@@ -779,7 +787,11 @@ private val cudaQwen4Kernels = [
     CudaKernelSpec("qwen4_ple_conv", kernelQwen4, 256, 256, [q4P, q4P, q4P, q4P, q4P, q4U, q4U, q4U], q4PleConvShape),
     CudaKernelSpec("qwen4_q4k_indexed", kernelQwen4, 4, 128, [q4P, q4P, q4P, q4U, q4U, q4P, KERNEL_ARG_U64, q4U], q4Q4kIndexedShape, 2),
     CudaKernelSpec("qwen4_rope_step", kernelQwen4, 128, 128, [q4P, q4P, q4U, q4U, q4U, q4F], q4RopeStepShape),
-    CudaKernelSpec("qwen4_attention_step", kernelQwen4AttentionStep, 1, 256, [q4P, q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4F], q4AttentionStepShape)
+    CudaKernelSpec("qwen4_attention_step", kernelQwen4AttentionStep, 1, 256, [q4P, q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4F], q4AttentionStepShape),
+    CudaKernelSpec("qwen4_attention_sel", kernelQwen4AttentionStep, 1, 256, [q4P, q4P, q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4F], q4AttentionSelShape),
+    CudaKernelSpec("qwen4_idx_store", kernelQwen4, 128, 128, [q4P, q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4F, q4F], q4IdxStoreShape),
+    CudaKernelSpec("qwen4_idx_score", kernelQwen4, 8, 256, [q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4F], q4IdxScoreShape),
+    CudaKernelSpec("qwen4_idx_select", kernelQwen4, 1, 1024, [q4P, q4P, q4P, q4U, q4U], q4IdxSelectShape)
 ]
 
 private val cudaKernels = [

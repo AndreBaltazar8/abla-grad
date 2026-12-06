@@ -1,4 +1,4 @@
-// `abla-grad logits <model.gguf> <ids-file> -o <out.grdl> [--ctx N]`: the logits after every prompt position, in GRDL v1, computed on the GPU
+// `abla-grad logits <model.gguf> <ids-file> -o <out.grdl> [--ctx N] [--from P]`: the logits after every prompt position, in GRDL v1, computed on the GPU
 // (the platform's backend). `ids-file` has one decimal token id per line. Llama-family models only for now.
 import "abla/io"
 import "abla/fs"
@@ -59,6 +59,8 @@ fun cmdLogits(platform: Platform, args: array<string>): int {
     var tapsCheck = ""
     var prefill = false
     var chunk = 512
+    // write only the positions from here on (Qwen4), for contexts too long to keep every row
+    var from = 0
     var noFuse = false
     var noFuseController = false
     val positional: array<string> = []
@@ -109,6 +111,9 @@ fun cmdLogits(platform: Platform, args: array<string>): int {
         } else if (args[index] == "--chunk" && index + 1 < args.size) {
             chunk = args[index + 1].parseInt() ?? 512
             index = index + 2
+        } else if (args[index] == "--from" && index + 1 < args.size) {
+            from = args[index + 1].parseInt() ?? -1
+            index = index + 2
         } else if (args[index] == "--ctx" && index + 1 < args.size) {
             maxCtx = args[index + 1].parseInt() ?? 0
             index = index + 2
@@ -118,7 +123,7 @@ fun cmdLogits(platform: Platform, args: array<string>): int {
         }
     }
     if (positional.size != 2 || out == "") {
-        println("usage: abla-grad logits <model.gguf> <ids-file> -o <out.grdl> [--ctx N]")
+        println("usage: abla-grad logits <model.gguf> <ids-file> -o <out.grdl> [--ctx N] [--from P]")
         return 2
     }
     val ids = readIds(positional[1])
@@ -127,6 +132,7 @@ fun cmdLogits(platform: Platform, args: array<string>): int {
         return 2
     }
     if (halfKv && quantizeKv) { println("logits: select one KV format"); return 2 }
+    if (from < 0 || from >= ids.size) { println("logits: --from must be a position of the prompt"); return 2 }
     val file = ggufOpen(positional[0])
     if (file == null) {
         println("logits: ${ggufLastError()}")
@@ -148,6 +154,7 @@ fun cmdLogits(platform: Platform, args: array<string>): int {
                 println("logits: ${qwen4LastError()} (${platform.lastError()})")
                 return 1
             }
+            if (position < from) continue
             val row = model.readLogits(backend)
             if (row == null) {
                 println("logits: ${qwen4LastError()}")
@@ -156,6 +163,9 @@ fun cmdLogits(platform: Platform, args: array<string>): int {
             for (value in row) all.append(value)
         }
         vocab = model.config.nVocab
+    } else if (from > 0) {
+        println("logits: --from is only implemented for qwen4exp")
+        return 2
     } else if (architecture == "inkling2" || architecture == "inkling2_loop") {
         val config = inklingConfigFrom(file)
         if (config == null) {
@@ -222,11 +232,13 @@ fun cmdLogits(platform: Platform, args: array<string>): int {
         }
         vocab = config.nVocab
     }
-    if (!grdlWrite(out, Grdl(vocab, ids, all))) {
+    val written: array<int> = []
+    for (position in from until ids.size) written.append(ids[position])
+    if (!grdlWrite(out, Grdl(vocab, written, all))) {
         println("logits: cannot write $out")
         return 1
     }
-    println("logits: ${ids.size} positions x $vocab written to $out")
+    println("logits: ${written.size} positions x $vocab written to $out")
     0
 }
 

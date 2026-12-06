@@ -143,6 +143,9 @@ fun qwen4ConfigFrom(file: GgufFile, embedding: GgufTensorInfo): Qwen4Config? {
     if (nHead % nHeadKv != 0 || ssmVHeads % ssmKHeads != 0) return invalid("head counts do not divide")
     if (ssmHeadDim != 128) return invalid("the DeltaNet kernels need a head size of 128 (got $ssmHeadDim)")
     if (headDim > 256) return invalid("the attention kernels need a head size of at most 256")
+    if (compressRatio > 0 && (indexerDim != 128 || ropeDim > indexerDim || indexerTopK / compressRatio > 65536)) {
+        return invalid("the QSA indexer kernels need a key size of 128 (got $indexerDim)")
+    }
     if (nExpert > 256 || nExpertUsed > 8) return invalid("the router needs at most 256 experts and 8 used")
     Qwen4Config(
         nLayer, nEmbd, nHead, nHeadKv, headDim, ropeDim, f64ToF32(ropeBase), f64ToF32(eps), embedding.dims[1], nCtx,

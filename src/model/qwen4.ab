@@ -6,9 +6,9 @@
 // stay in the mapped file; a token reads one embedding row and 16 PLE rows (a few KB), which the host dequantizes and
 // uploads, so the 11 GB table never needs device memory. Split GGUFs (-00001-of-0000N.gguf) load from all their shards.
 //
-// The attention layers attend densely: Qwen Sparse Attention selects every cached token while the complete 4-token
-// blocks number at most top_k / ratio (512), so dense attention is exact up to qwen4DenseLimit tokens. Past that the
-// indexer is needed and forward fails.
+// The attention layers use Qwen Sparse Attention: an indexer caches a key per token and a pooled key per 4-token block,
+// and once the complete blocks outnumber top_k / ratio (512) a token attends to the best-scoring 512 blocks and the
+// incomplete tail; until then it attends densely, which is the same selection.
 import "abla/float"
 import "abla/math"
 import "abla/text"
@@ -84,6 +84,8 @@ class Qwen4Layer(
     // DeltaNet
     val wqkvz: WeightRef, val ssmConv: WeightRef, val ssmDt: WeightRef, val ssmA: WeightRef, val ssmBa: WeightRef,
     val ssmNorm: WeightRef, val ssmOut: WeightRef,
+    // the QSA indexer (attention layers)
+    val idxQ: WeightRef, val idxK: WeightRef, val idxQNorm: WeightRef, val idxKNorm: WeightRef,
     // MoE
     val router: WeightRef, val gateExps: WeightRef, val upExps: WeightRef, val downExps: WeightRef,
     val shRouter: WeightRef, val shGate: WeightRef, val shUp: WeightRef, val shDown: WeightRef,
@@ -108,6 +110,9 @@ private fun layerNames(config: Qwen4Config, layer: int): array<string> {
         names.append(b + "ssm_a")
     } else {
         for (part in ["attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm", "attn_k_norm"]) names.append(b + part + ".weight")
+        if (config.compressRatio > 0) {
+            for (part in ["indexer.q_proj", "indexer.k_proj", "indexer.q_norm", "indexer.k_norm"]) names.append(b + part + ".weight")
+        }
     }
     if (layer == config.pleLayer) {
         for (part in ["ple_key", "ple_value", "ple_norm_key", "ple_norm_query", "ple_norm_conv", "ple_conv1d"]) names.append(b + part + ".weight")
@@ -203,6 +208,8 @@ private fun buildLayers(config: Qwen4Config, plan: Qwen4Plan, pinned: Qwen4Pinne
             ref(plan, b + "attn_q_norm.weight"), ref(plan, b + "attn_k_norm.weight"),
             ref(plan, b + "attn_qkv_gate.weight"), ref(plan, b + "ssm_conv1d.weight"), ref(plan, b + "ssm_dt.bias"), ref(plan, b + "ssm_a"),
             ref(plan, b + "ssm_beta_alpha.weight"), ref(plan, b + "ssm_norm.weight"), ref(plan, b + "ssm_out.weight"),
+            ref(plan, b + "indexer.q_proj.weight"), ref(plan, b + "indexer.k_proj.weight"), ref(plan, b + "indexer.q_norm.weight"),
+            ref(plan, b + "indexer.k_norm.weight"),
             ref(plan, b + "ffn_gate_inp.weight"), expertRef(plan, pinned, b + "ffn_gate_exps.weight"),
             expertRef(plan, pinned, b + "ffn_up_exps.weight"), expertRef(plan, pinned, b + "ffn_down_exps.weight"),
             ref(plan, b + "ffn_gate_inp_shexp.weight"), ref(plan, b + "ffn_gate_shexp.weight"), ref(plan, b + "ffn_up_shexp.weight"),
@@ -296,7 +303,7 @@ private fun pinExperts(var backend: Backend, files: Qwen4Files, config: Qwen4Con
 class Qwen4Scratch(
     val res: int, val xn: int, val lo: int, val gate: int, val mixed: int, val blockOut: int, val emb: int, val ple: int, val step: int,
     val pleKey: int, val pleValue: int, val pleKeyN: int, val pleQueryN: int, val pleGated: int, val pleNorm: int,
-    val qfull: int, val q: int, val qgate: int, val k: int, val v: int, val att: int,
+    val qfull: int, val q: int, val qgate: int, val k: int, val v: int, val att: int, val idxQ: int, val idxK: int,
     val qkvz: int, val conv: int, val ba: int, val beta: int, val g: int, val o: int,
     val router: int, val ids: int, val weights: int, val gateE: int, val upE: int, val actE: int, val downE: int, val moe: int,
     val shGate: int, val shUp: int, val shAct: int, val shDown: int, val shLogit: int,
@@ -343,6 +350,8 @@ private fun scratchFor(config: Qwen4Config): Qwen4Scratch {
     val k = cursor.take(kvDim)
     val v = cursor.take(kvDim)
     val att = cursor.take(qDim)
+    val idxQ = cursor.take(config.indexerHeads * config.indexerDim)
+    val idxK = cursor.take(config.indexerDim)
     val keyDim = config.ssmKHeads * config.ssmHeadDim
     val valueDim = config.ssmVHeads * config.ssmHeadDim
     val qkvz = cursor.take(2 * keyDim + 2 * valueDim)
@@ -366,13 +375,24 @@ private fun scratchFor(config: Qwen4Config): Qwen4Scratch {
     val shLogit = cursor.take(1)
     val logits = cursor.take(config.nVocab)
     Qwen4Scratch(res, xn, lo, gate, mixed, blockOut, emb, ple, step, pleKey, pleValue, pleKeyN, pleQueryN, pleGated, pleNorm,
-        qfull, q, qgate, k, v, att, qkvz, conv, ba, beta, g, o, router, ids, weights, gateE, upE, actE, downE, moe,
+        qfull, q, qgate, k, v, att, idxQ, idxK, qkvz, conv, ba, beta, g, o, router, ids, weights, gateE, upE, actE, downE, moe,
         shGate, shUp, shAct, shDown, shLogit, logits, cursor.at)
 }
 
-// The largest sequence the dense attention path reproduces QSA for: every complete block fits the budget, plus the tail.
-fun qwen4DenseLimit(config: Qwen4Config): int =
-    if (config.compressRatio == 0) 2147483647 else config.indexerTopK + config.compressRatio - 1
+// The QSA indexer's device memory, per attention layer an f16 raw key per position and an f16 pooled key per block,
+// then one shared score per block and the selection [count, cells...].
+class Qwen4IdxLayout(val rawLayer: int, val pooledBase: int, val pooledLayer: int, val score: int, val sel: int, val total: int)
+
+private fun idxLayoutFor(config: Qwen4Config, nAttn: int, maxCtx: int): Qwen4IdxLayout {
+    val ratio = if (config.compressRatio > 0) config.compressRatio else 1
+    val blocks = maxCtx / ratio + 1
+    val rawLayer = alignUp(maxCtx * config.indexerDim * 2)
+    val pooledLayer = alignUp(blocks * config.indexerDim * 2)
+    val pooledBase = nAttn * rawLayer
+    val score = pooledBase + nAttn * pooledLayer
+    val sel = score + alignUp(blocks * 4)
+    Qwen4IdxLayout(rawLayer, pooledBase, pooledLayer, score, sel, sel + alignUp((config.indexerTopK + ratio + 1) * 4))
+}
 
 // ---- the model ----
 
@@ -398,6 +418,8 @@ resource class Qwen4Model(
     // per attention layer [kvHead][maxCtx][headDim] f32
     val kCache: DeviceBuffer,
     val vCache: DeviceBuffer,
+    val idx: Qwen4IdxLayout,
+    val idxCache: DeviceBuffer,
     // per DeltaNet layer: conv history [channels][K-1], state [vHeads][dk][dk]; the PLE conv history [hc*n][(K-1)*ngram]
     val convHist: DeviceBuffer,
     val ssmState: DeviceBuffer,
@@ -431,7 +453,7 @@ fun qwen4Load(var backend: Backend, path: string, maxCtx: int): Qwen4Model? {
     var nAttnLayers = 0
     for (r in config.recurrent) if (!r) nAttnLayers = nAttnLayers + 1
     val convChannelsAll = 2 * config.ssmKHeads * config.ssmHeadDim + config.ssmVHeads * config.ssmHeadDim
-    val extra = 2 * nAttnLayers * config.nHeadKv * maxCtx * config.headDim * 4 + layoutBytes +
+    val extra = 2 * nAttnLayers * config.nHeadKv * maxCtx * config.headDim * 4 + layoutBytes + idxLayoutFor(config, nAttnLayers, maxCtx).total +
         (config.nLayer - nAttnLayers) * (convChannelsAll * (config.ssmConv - 1) + config.ssmVHeads * config.ssmHeadDim * config.ssmHeadDim) * 4 +
         config.hc * config.nEmbd * 64 + 805306368
     val offloaded: array<bool> = []
@@ -491,6 +513,8 @@ fun qwen4Load(var backend: Backend, path: string, maxCtx: int): Qwen4Model? {
     val scratch = allocateBuffer(backend, layout.total, "scratch", { message -> qwen4Error = message }) ?? return null
     val kCache = allocateBuffer(backend, kvBytes, "K cache", { message -> qwen4Error = message }) ?? return null
     val vCache = allocateBuffer(backend, kvBytes, "V cache", { message -> qwen4Error = message }) ?? return null
+    val idx = idxLayoutFor(config, nAttn, maxCtx)
+    val idxCache = allocateBuffer(backend, idx.total, "QSA indexer cache", { message -> qwen4Error = message }) ?? return null
     val convHist = allocateBuffer(backend, convBytes, "DeltaNet conv history", { message -> qwen4Error = message }) ?? return null
     val ssmState = allocateBuffer(backend, stateBytes, "DeltaNet state", { message -> qwen4Error = message }) ?? return null
     val pleHist = allocateBuffer(backend, pleHistBytes, "PLE conv history", { message -> qwen4Error = message }) ?? return null
@@ -499,7 +523,7 @@ fun qwen4Load(var backend: Backend, path: string, maxCtx: int): Qwen4Model? {
     var model = Qwen4Model(
         config, move(files), buildLayers(config, plan, pinned), output, ref(plan, "output_hc_norm.weight"), ref(plan, "output_hc_down.weight"),
         ref(plan, "output_hc_up.weight"), embdAddress, embd.info.type, embdRowBytes, pleAddress, pleType, pleRowBytes, maxCtx, layout,
-        move(arena), move(scratch), move(kCache), move(vCache), move(convHist), move(ssmState), move(pleHist), move(pinnedBuffers), count, move(host), []
+        move(arena), move(scratch), move(kCache), move(vCache), idx, move(idxCache), move(convHist), move(ssmState), move(pleHist), move(pinnedBuffers), count, move(host), []
     )
     if (!model.reset(backend)) return null
     model
@@ -702,6 +726,35 @@ private fun Qwen4Model.deltaNet(var backend: Backend, layer: Qwen4Layer, recrInd
     ok && this.mv(backend, layer.ssmOut, s.o, s.blockOut)
 }
 
+// The QSA indexer for one token (llama.cpp build_qsa_sel): caches its raw key, pools a completed block, and selects the
+// cells to attend to once the blocks outnumber the budget. Reads the block input from s.mixed.
+private fun Qwen4Model.select(var backend: Backend, layer: Qwen4Layer, attnIndex: int): bool {
+    val c = this.config
+    val s = this.s
+    val dim = c.indexerDim
+    val budget = c.indexerTopK / c.compressRatio
+    val raw = attnIndex * this.idx.rawLayer
+    val pooled = this.idx.pooledBase + attnIndex * this.idx.pooledLayer
+    var ok = this.mv(backend, layer.idxK, s.mixed, s.idxK)
+    ok = ok && backend.launch("qwen4_idx_store",
+        kernelArgs().pointer(this.scratch, s.idxK).pointer(this.idxCache, raw).pointer(this.idxCache, pooled)
+            .pointer(this.arena, layer.idxKNorm.offset).pointer(this.scratch, s.step).u32(dim).u32(c.compressRatio).u32(c.ropeDim)
+            .f32(c.ropeBase).f32(c.rmsEps), [dim])
+    ok = ok && this.mv(backend, layer.idxQ, s.mixed, s.idxQ)
+    ok = ok && opRmsNorm(backend, this.scratch, s.idxQ, this.arena, layer.idxQNorm.offset, this.scratch, s.idxQ, dim, c.rmsEps, c.indexerHeads)
+    ok = ok && backend.launch("qwen4_rope_step", kernelArgs().pointer(this.scratch, s.idxQ).pointer(this.scratch, s.step)
+        .u32(c.indexerHeads).u32(dim).u32(c.ropeDim).f32(c.ropeBase), [c.indexerHeads * c.ropeDim / 2])
+    // the launches replay for every token, so they cover the cache's blocks and return early past the visible ones
+    val blocks = this.maxCtx / c.compressRatio + 1
+    ok = ok && backend.launch("qwen4_idx_score",
+        kernelArgs().pointer(this.scratch, s.idxQ).pointer(this.idxCache, pooled).pointer(this.idxCache, this.idx.score)
+            .pointer(this.scratch, s.step).u32(c.indexerHeads).u32(dim).u32(c.compressRatio).u32(budget)
+            .f32(f64ToF32(1.0 / sqrt(f64FromInt(dim)))), [blocks])
+    ok && backend.launch("qwen4_idx_select",
+        kernelArgs().pointer(this.idxCache, this.idx.score).pointer(this.idxCache, this.idx.sel).pointer(this.scratch, s.step)
+            .u32(c.compressRatio).u32(budget), [1])
+}
+
 private fun Qwen4Model.attention(var backend: Backend, layer: Qwen4Layer, attnIndex: int): bool {
     val c = this.config
     val s = this.s
@@ -723,10 +776,19 @@ private fun Qwen4Model.attention(var backend: Backend, layer: Qwen4Layer, attnIn
     ok = ok && backend.launch("kv_store_step",
         kernelArgs().pointer(this.scratch, s.k).pointer(this.scratch, s.v).pointer(this.kCache, attnIndex * layerBytes)
             .pointer(this.vCache, attnIndex * layerBytes).pointer(this.scratch, s.step).u32(c.nHeadKv).u32(hd).u32(this.maxCtx), [c.nHeadKv * hd])
-    ok = ok && backend.launch("qwen4_attention_step",
-        kernelArgs().pointer(this.scratch, s.q).pointer(this.kCache, attnIndex * layerBytes).pointer(this.vCache, attnIndex * layerBytes)
-            .pointer(this.scratch, s.att).pointer(this.scratch, s.step).u32(c.nHead).u32(c.nHeadKv).u32(hd).u32(this.maxCtx)
-            .f32(f64ToF32(1.0 / sqrt(f64FromInt(hd)))), [c.nHead])
+    val scale = f64ToF32(1.0 / sqrt(f64FromInt(hd)))
+    if (c.compressRatio == 0) {
+        ok = ok && backend.launch("qwen4_attention_step",
+            kernelArgs().pointer(this.scratch, s.q).pointer(this.kCache, attnIndex * layerBytes).pointer(this.vCache, attnIndex * layerBytes)
+                .pointer(this.scratch, s.att).pointer(this.scratch, s.step).u32(c.nHead).u32(c.nHeadKv).u32(hd).u32(this.maxCtx)
+                .f32(scale), [c.nHead])
+    } else {
+        ok = ok && this.select(backend, layer, attnIndex)
+        ok = ok && backend.launch("qwen4_attention_sel",
+            kernelArgs().pointer(this.scratch, s.q).pointer(this.kCache, attnIndex * layerBytes).pointer(this.vCache, attnIndex * layerBytes)
+                .pointer(this.scratch, s.att).pointer(this.scratch, s.step).pointer(this.idxCache, this.idx.sel)
+                .u32(c.nHead).u32(c.nHeadKv).u32(hd).u32(this.maxCtx).f32(scale), [c.nHead])
+    }
     ok = ok && opSigmoidMul(backend, this.scratch, s.att, this.scratch, s.qgate, this.scratch, s.att, c.nHead * hd)
     ok && this.mv(backend, layer.wo, s.att, s.blockOut)
 }
@@ -784,10 +846,6 @@ fun Qwen4Model.forward(var backend: Backend, token: int, pos: int): bool {
     qwen4Error = ""
     if (pos < 0 || pos >= this.maxCtx) {
         qwen4Error = "position $pos is outside the cache of ${this.maxCtx}"
-        return false
-    }
-    if (pos >= qwen4DenseLimit(c)) {
-        qwen4Error = "position $pos is past ${qwen4DenseLimit(c)} tokens, where Qwen Sparse Attention needs the indexer (not implemented yet)"
         return false
     }
     if (pos != this.tokens.size) {
