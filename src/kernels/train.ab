@@ -382,6 +382,33 @@ extern "C" __global__ void train_xent(const float *logits, const unsigned *targe
     if (threadIdx.x == 0) loss[blockIdx.x] = logf(sum) + m - logits[base + target];
 }
 
+// ---- AdamW with bf16 moments (the update math in f32; the moments rounded to nearest when stored)
+static __device__ __forceinline__ float train_bf16_to_f32(unsigned short h) { return __uint_as_float(((unsigned)h) << 16); }
+static __device__ __forceinline__ unsigned short train_f32_to_bf16(float f) {
+    unsigned short r;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(r) : "f"(f));
+    return r;
+}
+
+extern "C" __global__ void train_adamw_bf16m(float *p, const float *g, unsigned short *m, unsigned short *v, unsigned long long n,
+    float decay, float b1, float b2, float eps, float stepSize, float bc2sqrt) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float grad = g[i];
+    const float m0 = train_bf16_to_f32(m[i]), v0 = train_bf16_to_f32(v[i]);
+    const float mi = m0 + (1.0f - b1) * (grad - m0);
+    const float vi = v0 * b2 + (1.0f - b2) * grad * grad;
+    m[i] = train_f32_to_bf16(mi);
+    v[i] = train_f32_to_bf16(vi);
+    p[i] = p[i] * decay - stepSize * (mi / (sqrtf(vi) / bc2sqrt + eps));
+}
+
+// ---- bf16 tensors (safetensors checkpoints) widened to f32
+extern "C" __global__ void train_bf16_to_f32_copy(const unsigned short *in, float *out, unsigned long long n) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = train_bf16_to_f32(in[i]);
+}
+
 // ---- AdamW as torch's single-tensor step: p *= 1 - lr * wd; m += (1 - b1)(g - m); v = b2 v + (1 - b2) g^2;
 // p -= stepSize * m / (sqrt(v) / bc2sqrt + eps), stepSize = lr / (1 - b1^t), bc2sqrt = sqrt(1 - b2^t)
 extern "C" __global__ void train_adamw(float *p, const float *g, float *m, float *v, unsigned long long n, float decay,

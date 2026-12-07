@@ -17,13 +17,15 @@ import "../gguf/mapping.ab"
 import "../train/llama_train.ab"
 
 private fun trainUsage(): int {
-    println("usage: abla-grad train --init WEIGHTS.bin --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X] [--save OUT] [--sample N] [--precision f32|bf16]")
+    println("usage: abla-grad train --init WEIGHTS.bin --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X] [--save OUT] [--sample N] [--precision f32|bf16]\n       [--moments f32|bf16] [--recompute 1] [--tokens U32FILE]")
     2
 }
 
 private trusted fun u32At(address: int): int = ablaUnsafeLoadU32(nativePointerFromAddress(address))
 private trusted fun f32At(address: int): f32 = f32FromBits(u32(ablaUnsafeLoadU32(nativePointerFromAddress(address))))
 private trusted fun byteAt(address: int): int = ablaUnsafeLoadU8(nativePointerFromAddress(address))
+// token `index` of a data file: its bytes, or u32 token ids with --tokens
+private fun tokenAt(base: int, index: int, tokenFile: bool): int = if (tokenFile) u32At(base + index * 4) else byteAt(base + index)
 
 trusted fun cmdTrain(platform: Platform, args: array<string>): int {
     var initPath = ""
@@ -36,6 +38,9 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
     var lr = 0.001
     var wd = 0.1
     var precision = "f32"
+    var moments = "f32"
+    var recompute = false
+    var tokensPath = ""
     var i = 0
     while (i + 1 < args.size) {
         val flag = args[i]
@@ -51,10 +56,16 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
             "--lr" -> lr = f64Parse(value)
             "--wd" -> wd = f64Parse(value)
             "--precision" -> precision = value
+            "--moments" -> moments = value
+            "--recompute" -> recompute = value == "1"
+            "--tokens" -> tokensPath = value
             else -> return trainUsage()
         }
         i += 2
     }
+    if (dataPath == "" && tokensPath != "") dataPath = tokensPath
+    val tokenFile = tokensPath != ""
+    if (moments != "f32" && moments != "bf16") return trainUsage()
     if (i != args.size || initPath == "" || dataPath == "" || steps < 0 || batch < 1 || seq < 2 || sample < 0 || (precision != "f32" && precision != "bf16")) return trainUsage()
     val mapper = platform.fileMapper()
     val init = mapper.map(initPath, TRAIN_HEADER_BYTES)
@@ -62,7 +73,8 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
         println("train: cannot map $initPath (${init.failed})")
         return 1
     }
-    val data = mapper.map(dataPath, seq + 2)
+    val width = if (tokenFile) 4 else 1
+    val data = mapper.map(dataPath, (seq + 2) * width)
     if (data.address == 0) {
         println("train: cannot map $dataPath (${data.failed})")
         return 1
@@ -74,15 +86,20 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
     val h = init.address + 8
     val config = TrainConfig(u32At(h), u32At(h + 4), u32At(h + 8), u32At(h + 12), u32At(h + 16), u32At(h + 20), u32At(h + 24),
         u32At(h + 28), f32At(h + 32), f32At(h + 36), batch, seq)
-    if (config.vocab != 256 || config.kvHeads < 1 || config.heads % config.kvHeads != 0 || config.headDim % 2 != 0) {
-        println("train: the weight file's configuration is not one this trainer handles (byte vocabulary, whole k/v groups, even head size)")
+    if ((!tokenFile && config.vocab != 256) || config.kvHeads < 1 || config.heads % config.kvHeads != 0 || config.headDim % 2 != 0) {
+        println("train: the weight file's configuration is not one this trainer handles (a byte vocabulary for text data, whole k/v groups, even head size)")
         return 1
     }
     var backend = platform.createBackend(0) ?? return 1
-    val created = trainModelCreate(backend, config, init.address + TRAIN_HEADER_BYTES, init.size - TRAIN_HEADER_BYTES, precision == "bf16")
+    val created = trainModelCreate(backend, config, TrainOptions(precision == "bf16", recompute, moments == "bf16"))
     if (created == null) println("train: ${trainLastError()} ${platform.lastDiagnostic()}")
     var model = move(created) ?? return 1
-    val span = data.size - seq - 1
+    if (!model.uploadParameters(backend, init.address + TRAIN_HEADER_BYTES, init.size - TRAIN_HEADER_BYTES)) {
+        println("train: ${trainLastError()} ${platform.lastDiagnostic()}")
+        return 1
+    }
+    val count = data.size / width
+    val span = count - seq - 1
     var total = 0
     for (step in 0 until steps) {
         val inputs: array<int> = []
@@ -90,8 +107,8 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
         for (b in 0 until batch) {
             val offset = ((step * batch + b) * seq) % span
             for (t in 0 until seq) {
-                inputs.append(byteAt(data.address + offset + t))
-                targets.append(byteAt(data.address + offset + t + 1))
+                inputs.append(tokenAt(data.address, offset + t, tokenFile))
+                targets.append(tokenAt(data.address, offset + t + 1, tokenFile))
             }
         }
         val start = monotonicNanoseconds()
@@ -117,8 +134,8 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
         // the last real token does not matter)
         val context: array<int> = []
         var at = 0
-        while (at < data.size && at < seq / 2) {
-            val byte = byteAt(data.address + at)
+        while (at < count && at < seq / 2) {
+            val byte = tokenAt(data.address, at, tokenFile)
             context.append(byte)
             at += 1
             if (byte == 10) break
@@ -138,7 +155,7 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
             var best = 0
             for (v in 1 until logits.size) if (logits[v] > logits[best]) best = v
             context.append(best)
-            text = text + byteEncode(best)
+            text = if (tokenFile) text + " $best" else text + byteEncode(best)
         }
         println("sample: $text")
     }

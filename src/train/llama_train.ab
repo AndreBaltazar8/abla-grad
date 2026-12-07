@@ -1,9 +1,11 @@
-// Training a Llama/Qwen3-style decoder, f32 throughout: embedding, per layer RMSNorm -> attention (q, k, v, o
-// projections; grouped-query heads; Qwen3's per-head q/k RMSNorm when flag 1; NeoX rotary on q and k; causal softmax)
-// -> residual, RMSNorm -> SwiGLU MLP -> residual, a final RMSNorm and an output projection (wte itself when flag 2),
-// mean cross-entropy. The forward keeps every activation the backward needs; the backward runs the layers in
-// reverse with hand-written kernels (src/kernels/train.ab); AdamW updates all parameters as torch.optim.AdamW does.
-// tools/train_ref.py is the PyTorch twin the losses must match; its weight file is the format read and written here.
+// Training a Llama/Qwen3-style decoder: embedding, per layer RMSNorm -> attention (q, k, v, o projections;
+// grouped-query heads; Qwen3's per-head q/k RMSNorm when flag 1; NeoX rotary on q and k; causal softmax) -> residual,
+// RMSNorm -> SwiGLU MLP -> residual, a final RMSNorm and an output projection (wte itself when flag 2), mean
+// cross-entropy. Parameters are f32 master weights; matrix products run in f32 or on tensor cores with bf16 operands.
+// The backward runs the layers in reverse with hand-written kernels (src/kernels/train.ab) and applies AdamW (as
+// torch.optim.AdamW) to each layer as soon as its gradients are complete, so only one layer's gradients (and the
+// embedding's) exist at a time. With recompute the forward keeps only each layer's input and the backward reruns
+// the layer. tools/train_ref.py is the PyTorch twin the losses must match; its weight file is read and written here.
 import "abla/float"
 import "abla/math"
 import "abla/unsafe/memory"
@@ -25,17 +27,21 @@ fun TrainConfig.group(): int = this.heads / this.kvHeads
 fun TrainConfig.qkNorm(): bool = this.flags % 2 == 1
 fun TrainConfig.tied(): bool = this.flags / 2 % 2 == 1
 
-// Byte offsets of one layer's parameters (and of its gradients and optimizer moments, laid out the same way);
-// qNorm and kNorm are -1 without q/k norms.
-class TrainLayerParams(val attnNorm: int, val wq: int, val wk: int, val wv: int, val wo: int, val qNorm: int, val kNorm: int,
-    val mlpNorm: int, val w1: int, val w3: int, val w2: int)
+// tensorCores: matrix products with bf16 operands (f32 accumulation); recompute: rerun each layer's forward in the
+// backward instead of keeping its activations; bf16Moments: AdamW's moments stored as bf16.
+class TrainOptions(val tensorCores: bool = false, val recompute: bool = false, val bf16Moments: bool = false)
 
-// One layer's saved activations: the residual stream into the layer (xin) and after attention (xmid), the normed inputs
-// (an, mn) and their 1/rms (r1, r2); q and k before their per-head norms (qraw, kraw) and those norms' 1/rms (rq, rk);
-// q and k rotated and v, head-major [batch, heads, seq, headDim]; the attention probabilities P; the attention output in
-// token rows (ao); the MLP's two projections (h1, h3) and their SwiGLU (g).
-class TrainLayerActs(val xin: int, val an: int, val r1: int, val qraw: int, val rq: int, val kraw: int, val rk: int, val qh: int,
-    val kh: int, val vh: int, val p: int, val ao: int, val xmid: int, val mn: int, val r2: int, val h1: int, val h3: int, val g: int)
+// Byte offsets of one layer's parameters (in the parameter and moment buffers); qNorm and kNorm are -1 without q/k
+// norms. A layer's tensors are contiguous from attnNorm for `bytes`.
+class TrainLayerParams(val attnNorm: int, val wq: int, val wk: int, val wv: int, val wo: int, val qNorm: int, val kNorm: int,
+    val mlpNorm: int, val w1: int, val w3: int, val w2: int, val bytes: int)
+
+// One layer's activations: the normed inputs (an, mn) and their 1/rms (r1, r2); q and k before their per-head norms
+// (qraw, kraw) and those norms' 1/rms (rq, rk); q and k rotated and v, head-major [batch, heads, seq, headDim]; the
+// attention probabilities P; the attention output in token rows (ao); the residual after attention (xmid); the MLP's
+// two projections (h1, h3) and their SwiGLU (g).
+class TrainLayerActs(val an: int, val r1: int, val qraw: int, val rq: int, val kraw: int, val rk: int, val qh: int, val kh: int,
+    val vh: int, val p: int, val ao: int, val xmid: int, val mn: int, val r2: int, val h1: int, val h3: int, val g: int)
 
 // Scratch for the backward and the step's tokens.
 class TrainScratch(val dx: int, val dn: int, val dq: int, val dk: int, val dv: int, val dqr: int, val dkr: int, val dqh: int,
@@ -52,28 +58,38 @@ private class TrainCursor(var at: int = 0) {
 
 resource class TrainModel(
     val config: TrainConfig,
+    val options: TrainOptions,
     val paramCount: int,
     val wte: int,
     val layers: array<TrainLayerParams>,
     val finalNorm: int,
     val wout: int,
-    val acts: array<TrainLayerActs>,
-    // the last layer's output (the final norm's input), the final norm's output and 1/rms, the logits
+    // each layer's input (the residual stream) and the last layer's output (the final norm's input)
+    val xin: array<int>,
     val xfinal: int,
+    // one set of layer activations with recompute, else one per layer
+    val acts: array<TrainLayerActs>,
+    // the final norm's output and 1/rms, the logits
     val fn: int,
     val rf: int,
     val logits: int,
     val s: TrainScratch,
     val params: DeviceBuffer,
-    val grads: DeviceBuffer,
+    // gradients: the embedding's (wte), the tail's (final norm and an untied wout, from finalNorm), one layer's
+    val gradEmbed: DeviceBuffer,
+    val gradTail: DeviceBuffer,
+    val gradLayer: DeviceBuffer,
     val m: DeviceBuffer,
     val v: DeviceBuffer,
     val actBuffer: DeviceBuffer,
     val scratch: DeviceBuffer,
     val host: NativeByteBuffer,
-    // matrix products on tensor cores with bf16 operands (f32 accumulation) instead of exact f32
-    val tensorCores: bool,
-    var step: int = 0
+    var step: int = 0,
+    // this step's AdamW constants
+    var lr: f64 = 0.0,
+    var weightDecay: f64 = 0.0,
+    var stepSize: f64 = 0.0,
+    var bc2sqrt: f64 = 1.0
 )
 
 private var trainError = ""
@@ -84,9 +100,17 @@ private fun trainFail(message: string): TrainModel? {
     null
 }
 
-// Allocates the model for `config` with the parameters at `address` (the f32 tensors of tools/train_ref.py's file, in
-// its order); gradients and moments start at zero.
-fun trainModelCreate(var backend: Backend, config: TrainConfig, address: int, bytes: int, tensorCores: bool = false): TrainModel? {
+// The parameters `config` has, in bytes of f32, in the weight file's order.
+fun trainParameterBytes(config: TrainConfig): int {
+    val D = config.dim
+    var perLayer = 2 * D + (2 * config.qDim() + 2 * config.kvDim() + 3 * config.ffn) * D
+    if (config.qkNorm()) perLayer = perLayer + 2 * config.headDim
+    (config.vocab * D * (if (config.tied()) 1 else 2) + config.layers * perLayer + D) * 4
+}
+
+// Allocates the model for `config`; its parameters are then filled by uploadParameters (or a checkpoint loader), and
+// the moments start at zero.
+fun trainModelCreate(var backend: Backend, config: TrainConfig, options: TrainOptions): TrainModel? {
     val D = config.dim
     val F = config.ffn
     val QD = config.qDim()
@@ -95,6 +119,7 @@ fun trainModelCreate(var backend: Backend, config: TrainConfig, address: int, by
     val wte = at
     at = at + config.vocab * D * 4
     val layers: array<TrainLayerParams> = []
+    var layerBytes = 0
     for (l in 0 until config.layers) {
         val attnNorm = at
         val wq = attnNorm + D * 4
@@ -114,7 +139,8 @@ fun trainModelCreate(var backend: Backend, config: TrainConfig, address: int, by
         val w3 = w1 + F * D * 4
         val w2 = w3 + F * D * 4
         at = w2 + D * F * 4
-        layers.append(TrainLayerParams(attnNorm, wq, wk, wv, wo, qNorm, kNorm, mlpNorm, w1, w3, w2))
+        layerBytes = at - attnNorm
+        layers.append(TrainLayerParams(attnNorm, wq, wk, wv, wo, qNorm, kNorm, mlpNorm, w1, w3, w2, layerBytes))
     }
     val finalNorm = at
     at = finalNorm + D * 4
@@ -123,26 +149,28 @@ fun trainModelCreate(var backend: Backend, config: TrainConfig, address: int, by
         wout = at
         at = at + config.vocab * D * 4
     }
-    if (at != bytes) return trainFail("the weight file holds $bytes bytes of tensors, the configuration needs $at")
+    val bytes = at
+    val tailBytes = bytes - finalNorm
 
     val N = config.rows()
     val H = config.heads
     val KV = config.kvHeads
     val att = config.batch * H * config.seq * config.seq
     var a = TrainCursor()
+    val xin: array<int> = []
+    for (l in 0 until config.layers) xin.append(a.take(N * D))
+    val xfinal = a.take(N * D)
     val acts: array<TrainLayerActs> = []
-    for (l in 0 until config.layers) {
-        val xin = a.take(N * D)
+    for (l in 0 until (if (options.recompute) 1 else config.layers)) {
         val an = a.take(N * D)
         val r1 = a.take(N)
         val qraw = if (config.qkNorm()) a.take(N * QD) else -1
         val rq = if (config.qkNorm()) a.take(N * H) else -1
         val kraw = if (config.qkNorm()) a.take(N * KD) else -1
         val rk = if (config.qkNorm()) a.take(N * KV) else -1
-        acts.append(TrainLayerActs(xin, an, r1, qraw, rq, kraw, rk, a.take(N * QD), a.take(N * KD), a.take(N * KD), a.take(att),
-            a.take(N * QD), a.take(N * D), a.take(N * D), a.take(N), a.take(N * F), a.take(N * F), a.take(N * F)))
+        acts.append(TrainLayerActs(an, r1, qraw, rq, kraw, rk, a.take(N * QD), a.take(N * KD), a.take(N * KD), a.take(att), a.take(N * QD),
+            a.take(N * D), a.take(N * D), a.take(N), a.take(N * F), a.take(N * F), a.take(N * F)))
     }
-    val xfinal = a.take(N * D)
     val fn = a.take(N * D)
     val rf = a.take(N)
     val logits = a.take(N * config.vocab)
@@ -151,18 +179,36 @@ fun trainModelCreate(var backend: Backend, config: TrainConfig, address: int, by
         c.take(N * QD), c.take(N * QD), c.take(N * QD), c.take(N * KD), c.take(N * KD), c.take(N * QD), c.take(N * QD), c.take(att),
         c.take(N * F), c.take(N * F), c.take(N * F), c.take(N * config.vocab), c.take(N), c.take(N), c.take(N), c.at)
 
+    val momentBytes = if (options.bf16Moments) bytes / 2 else bytes
     val params = allocateBuffer(backend, bytes, "parameters", { message -> trainError = message }) ?? return null
-    val grads = allocateBuffer(backend, bytes, "gradients", { message -> trainError = message }) ?? return null
-    val m = allocateBuffer(backend, bytes, "first moments", { message -> trainError = message }) ?? return null
-    val v = allocateBuffer(backend, bytes, "second moments", { message -> trainError = message }) ?? return null
+    val gradEmbed = allocateBuffer(backend, config.vocab * D * 4, "embedding gradients", { message -> trainError = message }) ?? return null
+    val gradTail = allocateBuffer(backend, tailBytes, "output gradients", { message -> trainError = message }) ?? return null
+    val gradLayer = allocateBuffer(backend, layerBytes, "layer gradients", { message -> trainError = message }) ?? return null
+    val m = allocateBuffer(backend, momentBytes, "first moments", { message -> trainError = message }) ?? return null
+    val v = allocateBuffer(backend, momentBytes, "second moments", { message -> trainError = message }) ?? return null
     val actBuffer = allocateBuffer(backend, a.at, "activations", { message -> trainError = message }) ?? return null
     val scratch = allocateBuffer(backend, s.total, "backward scratch", { message -> trainError = message }) ?? return null
-    if (!backend.upload(params, 0, address, bytes)) return trainFail("uploading the parameters failed")
     val hostBytes = if (N * 8 + 16 > config.vocab * 4) N * 8 + 16 else config.vocab * 4
-    var model = TrainModel(config, bytes / 4, wte, layers, finalNorm, wout, acts, xfinal, fn, rf, logits, s, move(params),
-        move(grads), move(m), move(v), move(actBuffer), move(scratch), nativeByteBuffer(hostBytes), tensorCores)
-    if (!model.fill(backend, model.m, 0, bytes / 4) || !model.fill(backend, model.v, 0, bytes / 4)) return trainFail("clearing the moments failed")
+    var model = TrainModel(config, options, bytes / 4, wte, layers, finalNorm, wout, xin, xfinal, acts, fn, rf, logits, s, move(params),
+        move(gradEmbed), move(gradTail), move(gradLayer), move(m), move(v), move(actBuffer), move(scratch), nativeByteBuffer(hostBytes))
+    // bf16 zero is all-zero bits too, so clearing momentBytes / 4 floats clears either kind
+    if (!model.fill(backend, model.m, 0, momentBytes / 4) || !model.fill(backend, model.v, 0, momentBytes / 4)) {
+        return trainFail("clearing the moments failed")
+    }
     model
+}
+
+// The parameters from `bytes` of f32 at host `address` (the weight file's tensors, in its order).
+fun TrainModel.uploadParameters(var backend: Backend, address: int, bytes: int): bool {
+    if (bytes != this.paramCount * 4) {
+        trainError = "the weight file holds $bytes bytes of tensors, the configuration needs ${this.paramCount * 4}"
+        return false
+    }
+    if (!backend.upload(this.params, 0, address, bytes)) {
+        trainError = "uploading the parameters failed"
+        return false
+    }
+    true
 }
 
 // ---- kernel helpers
@@ -178,9 +224,9 @@ private fun TrainModel.copy(var backend: Backend, src: DeviceBuffer, srcOffset: 
 private fun TrainModel.gemm(var backend: Backend, a: DeviceBuffer, aOffset: int, b: DeviceBuffer, bOffset: int, c: DeviceBuffer, cOffset: int,
     M: int, N: int, K: int, lda: int, ldb: int, ldc: int, transA: bool, transB: bool, alpha: f32, beta: f32,
     batches: int = 1, sA: int = 0, sB: int = 0, sC: int = 0, aDiv: int = 1, bDiv: int = 1): bool {
-    val tile = if (this.tensorCores) 128 else 64
+    val tile = if (this.options.tensorCores) 128 else 64
     val mTiles = (M + tile - 1) / tile
-    backend.launch(if (this.tensorCores) "train_hgemm" else "train_sgemm",
+    backend.launch(if (this.options.tensorCores) "train_hgemm" else "train_sgemm",
         kernelArgs().pointer(a, aOffset).pointer(b, bOffset).pointer(c, cOffset).u32(M).u32(N).u32(K).u32(lda).u32(ldb).u32(ldc)
             .u32(if (transA) 1 else 0).u32(if (transB) 1 else 0).u64(sA).u64(sB).u64(sC).f32(alpha).f32(beta).u32(mTiles).u32(aDiv).u32(bDiv),
         [N, mTiles * batches])
@@ -192,12 +238,12 @@ private fun TrainModel.linear(var backend: Backend, x: DeviceBuffer, xOffset: in
     this.gemm(backend, x, xOffset, this.params, w, y, yOffset, rows, outputs, inputs, inputs, inputs, outputs, false, true, 1.0,
         if (accumulate) 1.0 else 0.0)
 
-// The backward of linear: dx[rows, in] (+)= dy[rows, out] . W[out, in]; dW[out, in] += dy^T . x
+// The backward of linear: dx[rows, in] (+)= dy[rows, out] . W[out, in]; dW[out, in] (at gw, gwOffset) += dy^T . x
 private fun TrainModel.linearBack(var backend: Backend, dy: DeviceBuffer, dyOffset: int, x: DeviceBuffer, xOffset: int, w: int,
-    dx: DeviceBuffer, dxOffset: int, rows: int, inputs: int, outputs: int, accumulate: bool): bool =
+    gw: DeviceBuffer, gwOffset: int, dx: DeviceBuffer, dxOffset: int, rows: int, inputs: int, outputs: int, accumulate: bool): bool =
     this.gemm(backend, dy, dyOffset, this.params, w, dx, dxOffset, rows, inputs, outputs, outputs, inputs, inputs, false, false, 1.0,
         if (accumulate) 1.0 else 0.0) &&
-    this.gemm(backend, dy, dyOffset, x, xOffset, this.grads, w, outputs, inputs, rows, outputs, inputs, inputs, true, false, 1.0, 1.0)
+    this.gemm(backend, dy, dyOffset, x, xOffset, gw, gwOffset, outputs, inputs, rows, outputs, inputs, inputs, true, false, 1.0, 1.0)
 
 // Moves between token rows [rows, heads * headDim] and head-major [batch, heads, seq, headDim], rotating by the rotary
 // angle (rotate 1), its inverse (-1) or not (0).
@@ -209,18 +255,26 @@ private fun TrainModel.rope(var backend: Backend, src: DeviceBuffer, srcOffset: 
             .i32(rotate).u32(if (toHeads) 1 else 0), [c.rows() * heads * c.headDim / 2])
 }
 
-private fun TrainModel.normFwd(var backend: Backend, x: DeviceBuffer, xOffset: int, w: int, out: DeviceBuffer, outOffset: int, rstd: int,
-    rows: int, dim: int): bool =
+private fun TrainModel.normFwd(var backend: Backend, x: int, w: int, out: DeviceBuffer, outOffset: int, rstd: int, rows: int, dim: int): bool =
     backend.launch("train_rmsnorm_fwd",
-        kernelArgs().pointer(x, xOffset).pointer(this.params, w).pointer(out, outOffset).pointer(this.actBuffer, rstd).u32(dim)
+        kernelArgs().pointer(this.actBuffer, x).pointer(this.params, w).pointer(out, outOffset).pointer(this.actBuffer, rstd).u32(dim)
             .f32(this.config.eps), [rows])
 
-// dx += the norm's input gradient; the weight's gradient accumulates
-private fun TrainModel.normBwd(var backend: Backend, dout: DeviceBuffer, doutOffset: int, x: int, w: int, rstd: int, dx: DeviceBuffer,
-    dxOffset: int, rows: int, dim: int): bool =
+// dx += the norm's input gradient; the weight's gradient (at gw, gwOffset) accumulates
+private fun TrainModel.normBwd(var backend: Backend, dout: DeviceBuffer, doutOffset: int, x: int, w: int, gw: DeviceBuffer, gwOffset: int,
+    rstd: int, dx: DeviceBuffer, dxOffset: int, rows: int, dim: int): bool =
     backend.launch("train_rmsnorm_bwd",
         kernelArgs().pointer(dout, doutOffset).pointer(this.actBuffer, x).pointer(this.params, w).pointer(this.actBuffer, rstd)
-            .pointer(dx, dxOffset).pointer(this.grads, w).u32(dim), [rows])
+            .pointer(dx, dxOffset).pointer(gw, gwOffset).u32(dim), [rows])
+
+// AdamW on `count` parameters from byte `offset` with their gradients at (grads, gradOffset).
+private fun TrainModel.adamw(var backend: Backend, offset: int, grads: DeviceBuffer, gradOffset: int, count: int): bool {
+    val momentOffset = if (this.options.bf16Moments) offset / 2 else offset
+    backend.launch(if (this.options.bf16Moments) "train_adamw_bf16m" else "train_adamw",
+        kernelArgs().pointer(this.params, offset).pointer(grads, gradOffset).pointer(this.m, momentOffset).pointer(this.v, momentOffset)
+            .u64(count).f32(f64ToF32(1.0 - this.lr * this.weightDecay)).f32(f64ToF32(0.9)).f32(f64ToF32(0.95))
+            .f32(f64ToF32(0.00000001)).f32(f64ToF32(this.stepSize)).f32(f64ToF32(this.bc2sqrt)), [count])
+}
 
 // ---- one training step
 
@@ -235,15 +289,26 @@ private trusted fun TrainModel.uploadBatch(var backend: Backend, inputs: array<i
     backend.upload(this.scratch, this.s.tokens, base, N * 4) && backend.upload(this.scratch, this.s.targets, base + N * 4, N * 4)
 }
 
-// Forward and backward on `inputs` -> `targets` (rows() tokens each), then AdamW; returns the mean loss, or a negative
-// number on failure.
+// Forward and backward on `inputs` -> `targets` (rows() tokens each) with AdamW at learning rate `lr`; returns the
+// mean loss, or a negative number on failure.
 trusted fun TrainModel.trainStep(var backend: Backend, inputs: array<int>, targets: array<int>, lr: f64, weightDecay: f64): f64 {
     val N = this.config.rows()
     if (!this.uploadBatch(backend, inputs, targets)) {
         trainError = "uploading the batch failed"
         return -1.0
     }
-    if (!this.forward(backend) || !this.backward(backend) || !this.adamw(backend, lr, weightDecay)) {
+    this.step = this.step + 1
+    var b1t = 1.0
+    var b2t = 1.0
+    for (i in 0 until this.step) {
+        b1t = b1t * 0.9
+        b2t = b2t * 0.95
+    }
+    this.lr = lr
+    this.weightDecay = weightDecay
+    this.stepSize = lr / (1.0 - b1t)
+    this.bc2sqrt = sqrt(1.0 - b2t)
+    if (!this.forward(backend) || !this.backward(backend)) {
         if (trainError == "") trainError = "a kernel launch failed"
         return -1.0
     }
@@ -252,6 +317,17 @@ trusted fun TrainModel.trainStep(var backend: Backend, inputs: array<int>, targe
         trainError = "downloading the loss failed"
         return -1.0
     }
+    var sum = 0.0
+    for (i in 0 until N) sum = sum + f32ToF64(f32FromBits(u32(ablaUnsafeLoadU32(nativePointerFromAddress(base + i * 4)))))
+    sum / f64FromInt(N)
+}
+
+// The mean loss on `inputs` -> `targets` without training; negative on failure.
+trusted fun TrainModel.evalLoss(var backend: Backend, inputs: array<int>, targets: array<int>): f64 {
+    val N = this.config.rows()
+    if (!this.uploadBatch(backend, inputs, targets) || !this.forward(backend)) return -1.0
+    val base = nativePointerAddress(this.host.address)
+    if (!backend.download(this.scratch, this.s.loss, base, N * 4)) return -1.0
     var sum = 0.0
     for (i in 0 until N) sum = sum + f32ToF64(f32FromBits(u32(ablaUnsafeLoadU32(nativePointerFromAddress(base + i * 4)))))
     sum / f64FromInt(N)
@@ -268,7 +344,28 @@ trusted fun TrainModel.logitsAt(var backend: Backend, inputs: array<int>, row: i
     true
 }
 
+private fun TrainModel.actsOf(l: int): TrainLayerActs = if (this.options.recompute) this.acts[0] else this.acts[l]
+
 private fun TrainModel.forward(var backend: Backend): bool {
+    val c = this.config
+    val N = c.rows()
+    val D = c.dim
+    var ok = backend.launch("train_embed_fwd",
+        kernelArgs().pointer(this.scratch, this.s.tokens).pointer(this.params, this.wte).pointer(this.actBuffer, this.xin[0]).u32(N).u32(D),
+        [N * D])
+    for (l in 0 until c.layers) {
+        ok = ok && this.forwardLayer(backend, l)
+        if (!ok) return false
+    }
+    ok = ok && this.normFwd(backend, this.xfinal, this.finalNorm, this.actBuffer, this.fn, this.rf, N, D)
+    ok = ok && this.linear(backend, this.actBuffer, this.fn, this.wout, this.actBuffer, this.logits, N, D, c.vocab, false)
+    ok && backend.launch("train_xent",
+        kernelArgs().pointer(this.actBuffer, this.logits).pointer(this.scratch, this.s.targets).pointer(this.scratch, this.s.dlogits)
+            .pointer(this.scratch, this.s.loss).u32(c.vocab).u32(N), [N])
+}
+
+// Layer l from its input xin[l] to the next layer's input (or xfinal), keeping its activations.
+private fun TrainModel.forwardLayer(var backend: Backend, l: int): bool {
     val c = this.config
     val N = c.rows()
     val D = c.dim
@@ -281,57 +378,78 @@ private fun TrainModel.forward(var backend: Backend): bool {
     val KD = c.kvDim()
     val bh = c.batch * H
     val s = this.s
-    var ok = backend.launch("train_embed_fwd",
-        kernelArgs().pointer(this.scratch, s.tokens).pointer(this.params, this.wte).pointer(this.actBuffer, this.acts[0].xin).u32(N).u32(D),
-        [N * D])
-    for (l in 0 until c.layers) {
-        val p = this.layers[l]
-        val a = this.acts[l]
-        val next = if (l + 1 < c.layers) this.acts[l + 1].xin else this.xfinal
-        ok = ok && this.normFwd(backend, this.actBuffer, a.xin, p.attnNorm, this.actBuffer, a.an, a.r1, N, D)
-        // q and k (per-head normed with flag 1) rotated into head-major layout; v moved there unrotated
-        if (c.qkNorm()) {
-            ok = ok && this.linear(backend, this.actBuffer, a.an, p.wq, this.actBuffer, a.qraw, N, D, QD, false)
-            ok = ok && this.normFwd(backend, this.actBuffer, a.qraw, p.qNorm, this.scratch, s.dq, a.rq, N * H, hd)
-            ok = ok && this.linear(backend, this.actBuffer, a.an, p.wk, this.actBuffer, a.kraw, N, D, KD, false)
-            ok = ok && this.normFwd(backend, this.actBuffer, a.kraw, p.kNorm, this.scratch, s.dk, a.rk, N * KV, hd)
-        } else {
-            ok = ok && this.linear(backend, this.actBuffer, a.an, p.wq, this.scratch, s.dq, N, D, QD, false)
-            ok = ok && this.linear(backend, this.actBuffer, a.an, p.wk, this.scratch, s.dk, N, D, KD, false)
-        }
-        ok = ok && this.rope(backend, this.scratch, s.dq, this.actBuffer, a.qh, H, 1, true)
-        ok = ok && this.rope(backend, this.scratch, s.dk, this.actBuffer, a.kh, KV, 1, true)
-        ok = ok && this.linear(backend, this.actBuffer, a.an, p.wv, this.scratch, s.dv, N, D, KD, false)
-        ok = ok && this.rope(backend, this.scratch, s.dv, this.actBuffer, a.vh, KV, 0, true)
-        // P = softmax(q k^T / sqrt(hd)) causally, per (batch, head)
-        ok = ok && this.gemm(backend, this.actBuffer, a.qh, this.actBuffer, a.kh, this.actBuffer, a.p, T, T, hd, hd, hd, T, false, true,
-            f64ToF32(1.0 / sqrt(f64FromInt(hd))), 0.0, bh, T * hd, T * hd, T * T, 1, c.group())
-        ok = ok && backend.launch("train_softmax_causal", kernelArgs().pointer(this.actBuffer, a.p).u32(T), [bh * T])
-        // O = P v (head-major, in doh), back to token rows in ao
-        ok = ok && this.gemm(backend, this.actBuffer, a.p, this.actBuffer, a.vh, this.scratch, s.doh, T, hd, T, T, hd, hd, false, false,
-            1.0, 0.0, bh, T * T, T * hd, T * hd, 1, c.group())
-        ok = ok && this.rope(backend, this.scratch, s.doh, this.actBuffer, a.ao, H, 0, false)
-        // xmid = xin + ao Wo^T
-        ok = ok && this.copy(backend, this.actBuffer, a.xin, this.actBuffer, a.xmid, N * D)
-        ok = ok && this.linear(backend, this.actBuffer, a.ao, p.wo, this.actBuffer, a.xmid, N, QD, D, true)
-        // next = xmid + (silu(mn W1^T) * (mn W3^T)) W2^T
-        ok = ok && this.normFwd(backend, this.actBuffer, a.xmid, p.mlpNorm, this.actBuffer, a.mn, a.r2, N, D)
-        ok = ok && this.linear(backend, this.actBuffer, a.mn, p.w1, this.actBuffer, a.h1, N, D, F, false)
-        ok = ok && this.linear(backend, this.actBuffer, a.mn, p.w3, this.actBuffer, a.h3, N, D, F, false)
-        ok = ok && backend.launch("train_swiglu_fwd",
-            kernelArgs().pointer(this.actBuffer, a.h1).pointer(this.actBuffer, a.h3).pointer(this.actBuffer, a.g).u64(N * F), [N * F])
-        ok = ok && this.copy(backend, this.actBuffer, a.xmid, this.actBuffer, next, N * D)
-        ok = ok && this.linear(backend, this.actBuffer, a.g, p.w2, this.actBuffer, next, N, F, D, true)
-        if (!ok) return false
+    val p = this.layers[l]
+    val a = this.actsOf(l)
+    val xin = this.xin[l]
+    val next = if (l + 1 < c.layers) this.xin[l + 1] else this.xfinal
+    var ok = this.normFwd(backend, xin, p.attnNorm, this.actBuffer, a.an, a.r1, N, D)
+    // q and k (per-head normed with flag 1) rotated into head-major layout; v moved there unrotated
+    if (c.qkNorm()) {
+        ok = ok && this.linear(backend, this.actBuffer, a.an, p.wq, this.actBuffer, a.qraw, N, D, QD, false)
+        ok = ok && this.normFwd(backend, a.qraw, p.qNorm, this.scratch, s.dq, a.rq, N * H, hd)
+        ok = ok && this.linear(backend, this.actBuffer, a.an, p.wk, this.actBuffer, a.kraw, N, D, KD, false)
+        ok = ok && this.normFwd(backend, a.kraw, p.kNorm, this.scratch, s.dk, a.rk, N * KV, hd)
+    } else {
+        ok = ok && this.linear(backend, this.actBuffer, a.an, p.wq, this.scratch, s.dq, N, D, QD, false)
+        ok = ok && this.linear(backend, this.actBuffer, a.an, p.wk, this.scratch, s.dk, N, D, KD, false)
     }
-    ok = ok && this.normFwd(backend, this.actBuffer, this.xfinal, this.finalNorm, this.actBuffer, this.fn, this.rf, N, D)
-    ok = ok && this.linear(backend, this.actBuffer, this.fn, this.wout, this.actBuffer, this.logits, N, D, c.vocab, false)
-    ok && backend.launch("train_xent",
-        kernelArgs().pointer(this.actBuffer, this.logits).pointer(this.scratch, s.targets).pointer(this.scratch, s.dlogits)
-            .pointer(this.scratch, s.loss).u32(c.vocab).u32(N), [N])
+    ok = ok && this.rope(backend, this.scratch, s.dq, this.actBuffer, a.qh, H, 1, true)
+    ok = ok && this.rope(backend, this.scratch, s.dk, this.actBuffer, a.kh, KV, 1, true)
+    ok = ok && this.linear(backend, this.actBuffer, a.an, p.wv, this.scratch, s.dv, N, D, KD, false)
+    ok = ok && this.rope(backend, this.scratch, s.dv, this.actBuffer, a.vh, KV, 0, true)
+    // P = softmax(q k^T / sqrt(hd)) causally, per (batch, head)
+    ok = ok && this.gemm(backend, this.actBuffer, a.qh, this.actBuffer, a.kh, this.actBuffer, a.p, T, T, hd, hd, hd, T, false, true,
+        f64ToF32(1.0 / sqrt(f64FromInt(hd))), 0.0, bh, T * hd, T * hd, T * T, 1, c.group())
+    ok = ok && backend.launch("train_softmax_causal", kernelArgs().pointer(this.actBuffer, a.p).u32(T), [bh * T])
+    // O = P v (head-major, in doh), back to token rows in ao
+    ok = ok && this.gemm(backend, this.actBuffer, a.p, this.actBuffer, a.vh, this.scratch, s.doh, T, hd, T, T, hd, hd, false, false,
+        1.0, 0.0, bh, T * T, T * hd, T * hd, 1, c.group())
+    ok = ok && this.rope(backend, this.scratch, s.doh, this.actBuffer, a.ao, H, 0, false)
+    // xmid = xin + ao Wo^T
+    ok = ok && this.copy(backend, this.actBuffer, xin, this.actBuffer, a.xmid, N * D)
+    ok = ok && this.linear(backend, this.actBuffer, a.ao, p.wo, this.actBuffer, a.xmid, N, QD, D, true)
+    // next = xmid + (silu(mn W1^T) * (mn W3^T)) W2^T
+    ok = ok && this.normFwd(backend, a.xmid, p.mlpNorm, this.actBuffer, a.mn, a.r2, N, D)
+    ok = ok && this.linear(backend, this.actBuffer, a.mn, p.w1, this.actBuffer, a.h1, N, D, F, false)
+    ok = ok && this.linear(backend, this.actBuffer, a.mn, p.w3, this.actBuffer, a.h3, N, D, F, false)
+    ok = ok && backend.launch("train_swiglu_fwd",
+        kernelArgs().pointer(this.actBuffer, a.h1).pointer(this.actBuffer, a.h3).pointer(this.actBuffer, a.g).u64(N * F), [N * F])
+    ok = ok && this.copy(backend, this.actBuffer, a.xmid, this.actBuffer, next, N * D)
+    ok && this.linear(backend, this.actBuffer, a.g, p.w2, this.actBuffer, next, N, F, D, true)
 }
 
 private fun TrainModel.backward(var backend: Backend): bool {
+    val c = this.config
+    val N = c.rows()
+    val D = c.dim
+    val s = this.s
+    val tailFloats = (this.paramCount * 4 - this.finalNorm) / 4
+    var ok = this.fill(backend, this.gradEmbed, 0, c.vocab * D) && this.fill(backend, this.gradTail, 0, tailFloats)
+    // the head: dfn = dlogits Wout, dWout += dlogits^T fn; dx = the final norm's backward; then the tail's AdamW
+    val woutGrad = if (c.tied()) 0 else this.wout - this.finalNorm
+    if (c.tied()) {
+        ok = ok && this.linearBack(backend, this.scratch, s.dlogits, this.actBuffer, this.fn, this.wout, this.gradEmbed, 0, this.scratch, s.dn,
+            N, D, c.vocab, false)
+    } else {
+        ok = ok && this.linearBack(backend, this.scratch, s.dlogits, this.actBuffer, this.fn, this.wout, this.gradTail, woutGrad, this.scratch,
+            s.dn, N, D, c.vocab, false)
+    }
+    ok = ok && this.fill(backend, this.scratch, s.dx, N * D)
+    ok = ok && this.normBwd(backend, this.scratch, s.dn, this.xfinal, this.finalNorm, this.gradTail, 0, this.rf, this.scratch, s.dx, N, D)
+    ok = ok && this.adamw(backend, this.finalNorm, this.gradTail, 0, tailFloats)
+    var l = c.layers - 1
+    while (ok && l >= 0) {
+        if (this.options.recompute) ok = ok && this.forwardLayer(backend, l)
+        ok = ok && this.backwardLayer(backend, l)
+        l = l - 1
+    }
+    ok = ok && backend.launch("train_embed_bwd",
+        kernelArgs().pointer(this.scratch, s.tokens).pointer(this.scratch, s.dx).pointer(this.gradEmbed, 0).u32(N).u32(D), [N * D])
+    ok && this.adamw(backend, this.wte, this.gradEmbed, 0, c.vocab * D)
+}
+
+// Layer l's backward from dx (the gradient at its output) to dx at its input, then its AdamW.
+private fun TrainModel.backwardLayer(var backend: Backend, l: int): bool {
     val c = this.config
     val N = c.rows()
     val D = c.dim
@@ -346,83 +464,57 @@ private fun TrainModel.backward(var backend: Backend): bool {
     val bh = c.batch * H
     val s = this.s
     val scale = f64ToF32(1.0 / sqrt(f64FromInt(hd)))
-    var ok = this.fill(backend, this.grads, 0, this.paramCount)
-    // the head: dfn = dlogits Wout, dWout += dlogits^T fn; dx = the final norm's backward
-    ok = ok && this.linearBack(backend, this.scratch, s.dlogits, this.actBuffer, this.fn, this.wout, this.scratch, s.dn, N, D, c.vocab, false)
-    ok = ok && this.fill(backend, this.scratch, s.dx, N * D)
-    ok = ok && this.normBwd(backend, this.scratch, s.dn, this.xfinal, this.finalNorm, this.rf, this.scratch, s.dx, N, D)
-    var l = c.layers - 1
-    while (ok && l >= 0) {
-        val p = this.layers[l]
-        val a = this.acts[l]
-        // MLP: dg = dx W2, dW2 += dx^T g; SwiGLU; dn = dh1 W1 + dh3 W3 (and their weight gradients); the norm adds into dx
-        ok = ok && this.linearBack(backend, this.scratch, s.dx, this.actBuffer, a.g, p.w2, this.scratch, s.dg, N, F, D, false)
-        ok = ok && backend.launch("train_swiglu_bwd",
-            kernelArgs().pointer(this.scratch, s.dg).pointer(this.actBuffer, a.h1).pointer(this.actBuffer, a.h3).pointer(this.scratch, s.dh1)
-                .pointer(this.scratch, s.dh3).u64(N * F), [N * F])
-        ok = ok && this.linearBack(backend, this.scratch, s.dh1, this.actBuffer, a.mn, p.w1, this.scratch, s.dn, N, D, F, false)
-        ok = ok && this.linearBack(backend, this.scratch, s.dh3, this.actBuffer, a.mn, p.w3, this.scratch, s.dn, N, D, F, true)
-        ok = ok && this.normBwd(backend, this.scratch, s.dn, a.xmid, p.mlpNorm, a.r2, this.scratch, s.dx, N, D)
-        // attention output: dao = dx Wo, dWo += dx^T ao; to head-major dO
-        ok = ok && this.linearBack(backend, this.scratch, s.dx, this.actBuffer, a.ao, p.wo, this.scratch, s.dao, N, QD, D, false)
-        ok = ok && this.rope(backend, this.scratch, s.dao, this.scratch, s.doh, H, 0, true)
-        // dP = dO v^T; dv = P^T dO per query head, summed over each k/v head's group; dS = softmax backward;
-        // dq = scale dS k; dk = scale dS^T q, summed likewise
-        ok = ok && this.gemm(backend, this.scratch, s.doh, this.actBuffer, a.vh, this.scratch, s.dp, T, T, hd, hd, hd, T, false, true, 1.0, 0.0,
-            bh, T * hd, T * hd, T * T, 1, g)
-        ok = ok && this.gemm(backend, this.actBuffer, a.p, this.scratch, s.doh, this.scratch, if (g == 1) s.dvh else s.dvFull, T, hd, T, T, hd, hd,
-            true, false, 1.0, 0.0, bh, T * T, T * hd, T * hd)
-        ok = ok && backend.launch("train_softmax_bwd", kernelArgs().pointer(this.actBuffer, a.p).pointer(this.scratch, s.dp).u32(T), [bh * T])
-        ok = ok && this.gemm(backend, this.scratch, s.dp, this.actBuffer, a.kh, this.scratch, s.dqh, T, hd, T, T, hd, hd, false, false, scale, 0.0,
-            bh, T * T, T * hd, T * hd, 1, g)
-        ok = ok && this.gemm(backend, this.scratch, s.dp, this.actBuffer, a.qh, this.scratch, if (g == 1) s.dkh else s.dkFull, T, hd, T, T, hd, hd,
-            true, false, scale, 0.0, bh, T * T, T * hd, T * hd)
-        if (g > 1) {
-            ok = ok && backend.launch("train_group_sum",
-                kernelArgs().pointer(this.scratch, s.dvFull).pointer(this.scratch, s.dvh).u64(T * hd).u32(g).u64(N * KD), [N * KD])
-            ok = ok && backend.launch("train_group_sum",
-                kernelArgs().pointer(this.scratch, s.dkFull).pointer(this.scratch, s.dkh).u64(T * hd).u32(g).u64(N * KD), [N * KD])
-        }
-        // back to token rows, undoing the rotation, and through the per-head norms
-        ok = ok && this.rope(backend, this.scratch, s.dqh, this.scratch, s.dq, H, -1, false)
-        ok = ok && this.rope(backend, this.scratch, s.dkh, this.scratch, s.dk, KV, -1, false)
-        ok = ok && this.rope(backend, this.scratch, s.dvh, this.scratch, s.dv, KV, 0, false)
-        var dqAt = s.dq
-        var dkAt = s.dk
-        if (c.qkNorm()) {
-            ok = ok && this.fill(backend, this.scratch, s.dqr, N * QD) && this.fill(backend, this.scratch, s.dkr, N * KD)
-            ok = ok && this.normBwd(backend, this.scratch, s.dq, a.qraw, p.qNorm, a.rq, this.scratch, s.dqr, N * H, hd)
-            ok = ok && this.normBwd(backend, this.scratch, s.dk, a.kraw, p.kNorm, a.rk, this.scratch, s.dkr, N * KV, hd)
-            dqAt = s.dqr
-            dkAt = s.dkr
-        }
-        // dn = dq Wq + dk Wk + dv Wv (and their weight gradients); the norm adds into dx
-        ok = ok && this.linearBack(backend, this.scratch, dqAt, this.actBuffer, a.an, p.wq, this.scratch, s.dn, N, D, QD, false)
-        ok = ok && this.linearBack(backend, this.scratch, dkAt, this.actBuffer, a.an, p.wk, this.scratch, s.dn, N, D, KD, true)
-        ok = ok && this.linearBack(backend, this.scratch, s.dv, this.actBuffer, a.an, p.wv, this.scratch, s.dn, N, D, KD, true)
-        ok = ok && this.normBwd(backend, this.scratch, s.dn, a.xin, p.attnNorm, a.r1, this.scratch, s.dx, N, D)
-        l = l - 1
+    val p = this.layers[l]
+    val a = this.actsOf(l)
+    val o = p.attnNorm
+    var ok = this.fill(backend, this.gradLayer, 0, p.bytes / 4)
+    // MLP: dg = dx W2, dW2 += dx^T g; SwiGLU; dn = dh1 W1 + dh3 W3 (and their weight gradients); the norm adds into dx
+    ok = ok && this.linearBack(backend, this.scratch, s.dx, this.actBuffer, a.g, p.w2, this.gradLayer, p.w2 - o, this.scratch, s.dg, N, F, D, false)
+    ok = ok && backend.launch("train_swiglu_bwd",
+        kernelArgs().pointer(this.scratch, s.dg).pointer(this.actBuffer, a.h1).pointer(this.actBuffer, a.h3).pointer(this.scratch, s.dh1)
+            .pointer(this.scratch, s.dh3).u64(N * F), [N * F])
+    ok = ok && this.linearBack(backend, this.scratch, s.dh1, this.actBuffer, a.mn, p.w1, this.gradLayer, p.w1 - o, this.scratch, s.dn, N, D, F, false)
+    ok = ok && this.linearBack(backend, this.scratch, s.dh3, this.actBuffer, a.mn, p.w3, this.gradLayer, p.w3 - o, this.scratch, s.dn, N, D, F, true)
+    ok = ok && this.normBwd(backend, this.scratch, s.dn, a.xmid, p.mlpNorm, this.gradLayer, p.mlpNorm - o, a.r2, this.scratch, s.dx, N, D)
+    // attention output: dao = dx Wo, dWo += dx^T ao; to head-major dO
+    ok = ok && this.linearBack(backend, this.scratch, s.dx, this.actBuffer, a.ao, p.wo, this.gradLayer, p.wo - o, this.scratch, s.dao, N, QD, D, false)
+    ok = ok && this.rope(backend, this.scratch, s.dao, this.scratch, s.doh, H, 0, true)
+    // dP = dO v^T; dv = P^T dO per query head, summed over each k/v head's group; dS = softmax backward;
+    // dq = scale dS k; dk = scale dS^T q, summed likewise
+    ok = ok && this.gemm(backend, this.scratch, s.doh, this.actBuffer, a.vh, this.scratch, s.dp, T, T, hd, hd, hd, T, false, true, 1.0, 0.0,
+        bh, T * hd, T * hd, T * T, 1, g)
+    ok = ok && this.gemm(backend, this.actBuffer, a.p, this.scratch, s.doh, this.scratch, if (g == 1) s.dvh else s.dvFull, T, hd, T, T, hd, hd,
+        true, false, 1.0, 0.0, bh, T * T, T * hd, T * hd)
+    ok = ok && backend.launch("train_softmax_bwd", kernelArgs().pointer(this.actBuffer, a.p).pointer(this.scratch, s.dp).u32(T), [bh * T])
+    ok = ok && this.gemm(backend, this.scratch, s.dp, this.actBuffer, a.kh, this.scratch, s.dqh, T, hd, T, T, hd, hd, false, false, scale, 0.0,
+        bh, T * T, T * hd, T * hd, 1, g)
+    ok = ok && this.gemm(backend, this.scratch, s.dp, this.actBuffer, a.qh, this.scratch, if (g == 1) s.dkh else s.dkFull, T, hd, T, T, hd, hd,
+        true, false, scale, 0.0, bh, T * T, T * hd, T * hd)
+    if (g > 1) {
+        ok = ok && backend.launch("train_group_sum",
+            kernelArgs().pointer(this.scratch, s.dvFull).pointer(this.scratch, s.dvh).u64(T * hd).u32(g).u64(N * KD), [N * KD])
+        ok = ok && backend.launch("train_group_sum",
+            kernelArgs().pointer(this.scratch, s.dkFull).pointer(this.scratch, s.dkh).u64(T * hd).u32(g).u64(N * KD), [N * KD])
     }
-    ok && backend.launch("train_embed_bwd",
-        kernelArgs().pointer(this.scratch, s.tokens).pointer(this.scratch, s.dx).pointer(this.grads, this.wte).u32(N).u32(D), [N * D])
-}
-
-private fun TrainModel.adamw(var backend: Backend, lr: f64, weightDecay: f64): bool {
-    this.step = this.step + 1
-    val b1 = 0.9
-    val b2 = 0.95
-    var b1t = 1.0
-    var b2t = 1.0
-    for (i in 0 until this.step) {
-        b1t = b1t * b1
-        b2t = b2t * b2
+    // back to token rows, undoing the rotation, and through the per-head norms
+    ok = ok && this.rope(backend, this.scratch, s.dqh, this.scratch, s.dq, H, -1, false)
+    ok = ok && this.rope(backend, this.scratch, s.dkh, this.scratch, s.dk, KV, -1, false)
+    ok = ok && this.rope(backend, this.scratch, s.dvh, this.scratch, s.dv, KV, 0, false)
+    var dqAt = s.dq
+    var dkAt = s.dk
+    if (c.qkNorm()) {
+        ok = ok && this.fill(backend, this.scratch, s.dqr, N * QD) && this.fill(backend, this.scratch, s.dkr, N * KD)
+        ok = ok && this.normBwd(backend, this.scratch, s.dq, a.qraw, p.qNorm, this.gradLayer, p.qNorm - o, a.rq, this.scratch, s.dqr, N * H, hd)
+        ok = ok && this.normBwd(backend, this.scratch, s.dk, a.kraw, p.kNorm, this.gradLayer, p.kNorm - o, a.rk, this.scratch, s.dkr, N * KV, hd)
+        dqAt = s.dqr
+        dkAt = s.dkr
     }
-    val stepSize = lr / (1.0 - b1t)
-    val bc2sqrt = sqrt(1.0 - b2t)
-    backend.launch("train_adamw",
-        kernelArgs().pointer(this.params).pointer(this.grads).pointer(this.m).pointer(this.v).u64(this.paramCount)
-            .f32(f64ToF32(1.0 - lr * weightDecay)).f32(f64ToF32(b1)).f32(f64ToF32(b2)).f32(f64ToF32(0.00000001))
-            .f32(f64ToF32(stepSize)).f32(f64ToF32(bc2sqrt)), [this.paramCount])
+    // dn = dq Wq + dk Wk + dv Wv (and their weight gradients); the norm adds into dx
+    ok = ok && this.linearBack(backend, this.scratch, dqAt, this.actBuffer, a.an, p.wq, this.gradLayer, p.wq - o, this.scratch, s.dn, N, D, QD, false)
+    ok = ok && this.linearBack(backend, this.scratch, dkAt, this.actBuffer, a.an, p.wk, this.gradLayer, p.wk - o, this.scratch, s.dn, N, D, KD, true)
+    ok = ok && this.linearBack(backend, this.scratch, s.dv, this.actBuffer, a.an, p.wv, this.gradLayer, p.wv - o, this.scratch, s.dn, N, D, KD, true)
+    ok = ok && this.normBwd(backend, this.scratch, s.dn, this.xin[l], p.attnNorm, this.gradLayer, 0, a.r1, this.scratch, s.dx, N, D)
+    ok && this.adamw(backend, o, this.gradLayer, 0, p.bytes / 4)
 }
 
 // ---- checkpoints
@@ -433,24 +525,30 @@ private trusted fun storeU32(address: int, value: int): void = ablaUnsafeStoreU3
 trusted fun TrainModel.save(var backend: Backend, path: string): bool {
     val c = this.config
     val bytes = this.paramCount * 4
-    val host = nativeByteBuffer(TRAIN_HEADER_BYTES + bytes)
-    val base = nativePointerAddress(host.address)
-    storeU32(base, 0x52544241)
-    val header = [2, c.vocab, c.dim, c.layers, c.heads, c.kvHeads, c.headDim, c.ffn, c.flags]
-    for (i in 0 until header.size) storeU32(base + 4 + i * 4, header[i])
-    storeU32(base + 40, f32ToBits(c.base))
-    storeU32(base + 44, f32ToBits(c.eps))
-    if (!backend.download(this.params, 0, base + TRAIN_HEADER_BYTES, bytes)) {
-        trainError = "downloading the parameters failed"
-        return false
-    }
     val file = trainFileCreate(path)
     if (file == null) {
         trainError = "cannot create $path"
         return false
     }
-    val written = file.write(base, TRAIN_HEADER_BYTES + bytes)
+    val header = nativeByteBuffer(TRAIN_HEADER_BYTES)
+    val base = nativePointerAddress(header.address)
+    storeU32(base, 0x52544241)
+    val fields = [2, c.vocab, c.dim, c.layers, c.heads, c.kvHeads, c.headDim, c.ffn, c.flags]
+    for (i in 0 until fields.size) storeU32(base + 4 + i * 4, fields[i])
+    storeU32(base + 40, f32ToBits(c.base))
+    storeU32(base + 44, f32ToBits(c.eps))
+    var ok = file.write(base, TRAIN_HEADER_BYTES)
+    // the parameters in 64 MiB pieces
+    val chunk = 67108864
+    val staging = nativeByteBuffer(chunk)
+    val at = nativePointerAddress(staging.address)
+    var done = 0
+    while (ok && done < bytes) {
+        val piece = if (bytes - done < chunk) bytes - done else chunk
+        ok = backend.download(this.params, done, at, piece) && file.write(at, piece)
+        done = done + piece
+    }
     file.close()
-    if (!written) trainError = "writing $path failed"
-    written
+    if (!ok) trainError = "writing $path failed"
+    ok
 }

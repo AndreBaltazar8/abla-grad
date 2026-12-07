@@ -914,6 +914,8 @@ private val cudaTrainKernels = [
     CudaKernelSpec("train_swiglu_fwd", kernelTrain, 256, 256, [trP, trP, trP, trW], trainCountAt(3)),
     CudaKernelSpec("train_swiglu_bwd", kernelTrain, 256, 256, [trP, trP, trP, trP, trP, trW], trainCountAt(5)),
     CudaKernelSpec("train_xent", kernelTrain, 1, 256, [trP, trP, trP, trP, trU, trU], { args: KernelArgs, problem: array<int> -> args.words[5] == problem[0] }),
+    CudaKernelSpec("train_adamw_bf16m", kernelTrain, 256, 256, [trP, trP, trP, trP, trW, trF, trF, trF, trF, trF, trF], trainCountAt(4)),
+    CudaKernelSpec("train_bf16_to_f32_copy", kernelTrain, 256, 256, [trP, trP, trW], trainCountAt(2)),
     CudaKernelSpec("train_adamw", kernelTrain, 256, 256, [trP, trP, trP, trP, trW, trF, trF, trF, trF, trF, trF], trainCountAt(4))
 ]
 
