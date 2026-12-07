@@ -1,0 +1,12 @@
+// The dense prefill matmuls (../prefill_matmul_support.ab) with the metal set's tile-intrinsic kernels
+// (src/kernels/metal/tile/matmul.ab). The test installs the tile specs itself (metalInstallTileSpecs) and lives outside
+// the tests/kernels/*_test.ab glob, so only make test-gpu-metal (the branch compiler) builds it.
+import "../../../src/kernels/metal/registry.ab"
+import "../../../src/kernels/metal/tile/registry.ab"
+import "../device_test_support.ab"
+import "../prefill_matmul_support.ab"
+
+fun main: int {
+    metalInstallTileSpecs(metalTileKernelSpecs)
+    runCudaKernelTest("dense prefill matmuls (tile intrinsics)", verifyPrefillMatmul)
+}

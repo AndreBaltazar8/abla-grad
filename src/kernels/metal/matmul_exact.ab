@@ -1,0 +1,77 @@
+// The exact-order split-k matmuls of the metal kernel set, under the CUDA registry's launch names (src/backend/cuda.ab;
+// the CUDA set's kernelPrefillMatmulF32ExactSplit, src/kernels/prefill_small.ab): slice `slice` of y holds, for each
+// token and row, the sum over the slice's columns (cols / split from slice * cols / split) of w[row][col] *
+// x[token][col], one f32 fma a column in column order, the CUDA kernel's arithmetic step for step. w is f32 or bf16
+// (bytes), x f32 [tokens][cols], slice s of y f32 [tokens][rows] at s * tokens * rows. A threadgroup of 256 threads
+// takes 16 rows by 16 tokens (a thread each); each k step of 32 stages both 16 x 32 blocks in threadgroup memory,
+// rows 33 floats apart so a row's column and the next row's fall in different banks.
+import "abla/float"
+import "abla/kernel"
+import "quant.ab"
+
+// The launch names of the kernels below (their entries are metal_<name>).
+val metalMatmulF32ExactSplitKernel = "matmul_f32_exact_split"
+val metalMatmulBf16ExactSplitKernel = "matmul_bf16_exact_split"
+
+// Weight `index` of w as an f32: an f32's bits, or a bf16's as their high half.
+private trusted fun metalExactWeight(bf16: bool, w: KernelU8Buffer, index: int, fast: bool): f32 =
+    if (bf16) f32FromBits(u32(metalU16(w, index * 2, fast) << 16))
+        else f32FromBits(u32(metalU32(w, index * 4, fast)))
+
+private trusted fun metalExactSplit(bf16: bool, w: KernelU8Buffer, x: KernelF32Buffer,
+    y: KernelF32Buffer, rows: int, cols: int, tokens: int, split: int, xs: KernelF32Buffer,
+    ws: KernelF32Buffer) {
+    val local = kernelLocalId()
+    val tx = local & 15
+    val ty = local >> 4
+    val tiles = (tokens + 15) / 16
+    val slice = kernelGroupIdY() / tiles
+    val rowBase = kernelGroupId() * 16
+    val tokenBase = kernelGroupIdY() % tiles * 16
+    val bytes = if (bf16) 2 else 4
+    val fast = metalBytesFast(w, 0, rows * cols * bytes, bytes)
+    val per = cols / split
+    var k0 = slice * per
+    val end = k0 + per
+    var sum = f32(0.0)
+    while (k0 < end) {
+        var i = local
+        while (i < 512) {
+            val r = i >> 5
+            val c = i & 31
+            val row = rowBase + r
+            val token = tokenBase + r
+            val weight = if (row < rows) metalExactWeight(bf16, w, row * cols + k0 + c, fast)
+                else f32(0.0)
+            ws.store(r * 33 + c, weight)
+            xs.store(r * 33 + c, if (token < tokens) x.load(token * cols + k0 + c) else f32(0.0))
+            i += 256
+        }
+        kernelBarrier()
+        for (c in 0 until 32) sum = kernelFma(xs.load(ty * 33 + c), ws.load(tx * 33 + c), sum)
+        kernelBarrier()
+        k0 += 32
+    }
+    val row = rowBase + tx
+    val token = tokenBase + ty
+    if (row < rows && token < tokens) y.store((slice * tokens + token) * rows + row, sum)
+}
+
+/**
+ * Slice s (of `split`) of y[token][row] = row `row` of the f32 matrix w (rows x cols, its bytes) dot token `token` of
+ * x over the slice's columns, at y[s * tokens * rows + token * rows + row] (sum_slices adds them), in CUDA's order.
+ */
+@kernel
+trusted fun metal_matmul_f32_exact_split(w: KernelU8Buffer, x: KernelF32Buffer,
+    y: KernelF32Buffer, rows: int, cols: int, tokens: int, split: int) {
+    metalExactSplit(false, w, x, y, rows, cols, tokens, split, kernelSharedF32(528),
+        kernelSharedF32(528))
+}
+
+/** matmul_f32_exact_split of a bf16 matrix (w its bytes). */
+@kernel
+trusted fun metal_matmul_bf16_exact_split(w: KernelU8Buffer, x: KernelF32Buffer,
+    y: KernelF32Buffer, rows: int, cols: int, tokens: int, split: int) {
+    metalExactSplit(true, w, x, y, rows, cols, tokens, split, kernelSharedF32(528),
+        kernelSharedF32(528))
+}

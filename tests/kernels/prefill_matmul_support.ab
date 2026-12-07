@@ -1,0 +1,243 @@
+// The dense prefill matmuls against an f64 CPU reference: matmul_q8_0, matmul_nvfp4, matmul_f32 and matmul_bf16, the
+// k-split matmul_f32_split and matmul_bf16_split (each slice checked before summation), matmul_q8_0_i8 on int8
+// activations in quantize_rows_i8's layout, and the five-projection matmul_q8_0_x5 and matmul_q8_0_i8_x5. The CUDA
+// kernels round x (and the Q8_0 product scale * q) to f16, so the tolerance is 2e-3 of the sum of the absolute terms
+// of each dot product (about 4 f16 roundings of 2^-11 each). The shapes cover rows and tokens that are not a multiple
+// of the kernels' tiles, a single token, more than one token tile and five projections of unequal rows. Shared by
+// prefill_matmul_test.ab (the cuda set) and tile/prefill_matmul_test.ab (the metal set, whose kernels are tile ones).
+import "../../src/backend/backend.ab"
+import "../gguf_quant_oracle.ab"
+import "device_test_support.ab"
+import "abla/float"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+// A weight matrix's bytes in its format and its values as the format decodes them, row by row.
+class PrefillMatrix(val bytes: NativeByteBuffer, val values: array<f32>)
+
+trusted fun prefillMatrix(kind: string, rows: int, cols: int, seed: int): PrefillMatrix {
+    val values: array<f32> = []
+    if (kind == "f32" || kind == "bf16") {
+        val size = if (kind == "f32") 4 else 2
+        val bytes = nativeByteBuffer(rows * cols * size)
+        val address = nativePointerAddress(bytes.address)
+        val scratch = nativeByteBuffer(4)
+        val word = nativePointerAddress(scratch.address)
+        for (i in 0 until rows * cols) {
+            val value = f32FromInt((i * 13 + i / 5 + seed * 7) % 41 - 20) / 16.0
+            values.append(value)
+            if (kind == "f32") {
+                testStoreFloat(address, i, value)
+            } else {
+                testStoreFloat(word, 0, value)
+                bytes.store(2 * i, scratch.load(2))
+                bytes.store(2 * i + 1, scratch.load(3))
+            }
+        }
+        return PrefillMatrix(move(bytes), values)
+    }
+    val elements = if (kind == "q8_0") 32 else 64
+    val blockBytes = if (kind == "q8_0") 34 else 36
+    val blocks = cols / elements
+    val rowBytes = blocks * blockBytes
+    val weights = nativeByteBuffer(rows * rowBytes)
+    val wa = nativePointerAddress(weights.address)
+    for (byte in 0 until weights.capacity) weights.store(byte, (byte * 29 + byte / 17 * 11 + byte / 7 + seed) & 255)
+    for (block in 0 until rows * blocks) {
+        val p = block * blockBytes
+        if (kind == "q8_0") {
+            weights.store(p, (block * 17 + seed) & 255)
+            weights.store(p + 1, if (block % 3 == 0) 0xb4 else 0x34)
+        } else if (block % 5 == 0) {
+            weights.store(p, 0x38)
+            weights.store(p + 1, 0x7f)
+            weights.store(p + 2, 0x00)
+            weights.store(p + 3, 0x44)
+        }
+    }
+    for (row in 0 until rows) {
+        for (block in 0 until blocks) {
+            val decoded = if (kind == "q8_0") oracleQ8_0(testBlockBytes(wa + row * rowBytes + block * blockBytes, blockBytes))
+                else oracleNvfp4(testBlockBytes(wa + row * rowBytes + block * blockBytes, blockBytes))
+            for (value in decoded) values.append(value)
+        }
+    }
+    PrefillMatrix(move(weights), values)
+}
+
+// Activations x [tokens][cols] as f32 bytes and as values.
+trusted fun prefillActivations(tokens: int, cols: int, seed: int): PrefillMatrix {
+    val values: array<f32> = []
+    val bytes = nativeByteBuffer(tokens * cols * 4)
+    val address = nativePointerAddress(bytes.address)
+    for (index in 0 until tokens * cols) {
+        val value = f32FromInt((index * 17 + index / 7 + index / cols * 5 + seed * 3) % 37 - 18) / 32.0
+        values.append(value)
+        testStoreFloat(address, index, value)
+    }
+    PrefillMatrix(move(bytes), values)
+}
+
+// quantize_rows_i8-style activations: qx (signed bytes, the two halves of each 16 values interleaved in pairs: word w
+// holds values lo, lo + 8, lo + 1 and lo + 9, lo = 16 (w / 4) + 2 (w mod 4)), sx (a scale for each 32 values), and the
+// values scale * q they stand for.
+class PrefillInt8(val qx: NativeByteBuffer, val sx: NativeByteBuffer, val values: array<f32>)
+
+trusted fun prefillInt8(tokens: int, cols: int, seed: int): PrefillInt8 {
+    val qx = nativeByteBuffer(tokens * cols)
+    val sx = nativeByteBuffer(tokens * cols / 32 * 4)
+    val sa = nativePointerAddress(sx.address)
+    for (group in 0 until tokens * cols / 32) testStoreFloat(sa, group, f32FromInt(1 + (group * 3 + seed) % 7) / 512.0)
+    val values: array<f32> = []
+    for (index in 0 until tokens * cols) {
+        val q = (index * 31 + index / 9 * 5 + seed * 11) % 255 - 127
+        values.append(testLoadFloat(sa, index / 32) * f32FromInt(q))
+        val j = index % 16
+        val half = if (j < 8) j else j - 8
+        val byte = index - j + half / 2 * 4 + half % 2 * 2 + (if (j < 8) 0 else 1)
+        qx.store(byte, q & 255)
+    }
+    PrefillInt8(move(qx), move(sx), values)
+}
+
+// y (at `address`, slice `slice` of tokens x rows) against the reference over columns c0 to c1 - 1.
+trusted fun prefillCheck(label: string, address: int, slice: int, w: array<f32>, x: array<f32>, rows: int, cols: int,
+    tokens: int, c0: int, c1: int): bool {
+    for (token in 0 until tokens) {
+        for (row in 0 until rows) {
+            var expected = 0.0
+            var magnitude = 0.0
+            for (col in c0 until c1) {
+                val term = f32ToF64(w[row * cols + col]) * f32ToF64(x[token * cols + col])
+                expected += term
+                magnitude += if (term < 0.0) -term else term
+            }
+            val at = (slice * tokens + token) * rows + row
+            if (!testNear("$label token $token", row, testLoadFloat(address, at), expected, 0.0,
+                0.002 * magnitude + 0.00001)) return false
+        }
+    }
+    true
+}
+
+trusted fun prefillUpload(backend: Backend, bytes: NativeByteBuffer): DeviceBuffer? {
+    val device = backend.allocate(bytes.capacity) ?? return null
+    if (!backend.upload(device, 0, nativePointerAddress(bytes.address), bytes.capacity)) return null
+    device
+}
+
+// matmul_<kind> (split 0) or matmul_<kind>_split with `split` slices.
+trusted fun testPrefillDense(backend: Backend, kind: string, rows: int, cols: int, tokens: int, split: int): bool {
+    val w = prefillMatrix(kind, rows, cols, rows + cols)
+    val x = prefillActivations(tokens, cols, tokens)
+    val slices = if (split == 0) 1 else split
+    val y = nativeByteBuffer(slices * tokens * rows * 4)
+    val dw = prefillUpload(backend, w.bytes) ?? return false
+    val dx = prefillUpload(backend, x.bytes) ?? return false
+    val dy = backend.allocate(y.capacity) ?? return false
+    val name = if (split == 0) "matmul_$kind" else "matmul_${kind}_split"
+    val args = kernelArgs().pointer(dw).pointer(dx).pointer(dy).u32(rows).u32(cols).u32(tokens)
+    if (split > 0) args.u32(split)
+    if (!backend.launch(name, args, [rows, (tokens + 63) / 64 * slices]) ||
+        !backend.download(dy, 0, nativePointerAddress(y.address), y.capacity)) return false
+    val per = cols / slices
+    for (slice in 0 until slices) {
+        if (!prefillCheck("$name ${rows}x${cols}x$tokens slice $slice", nativePointerAddress(y.address), slice,
+            w.values, x.values, rows, cols, tokens, slice * per, (slice + 1) * per)) return false
+    }
+    true
+}
+
+trusted fun testPrefillQ8I8(backend: Backend, rows: int, cols: int, tokens: int): bool {
+    val w = prefillMatrix("q8_0", rows, cols, rows)
+    val x = prefillInt8(tokens, cols, tokens)
+    val y = nativeByteBuffer(tokens * rows * 4)
+    val dw = prefillUpload(backend, w.bytes) ?? return false
+    val dqx = prefillUpload(backend, x.qx) ?? return false
+    val dsx = prefillUpload(backend, x.sx) ?? return false
+    val dy = backend.allocate(y.capacity) ?? return false
+    if (!backend.launch("matmul_q8_0_i8", kernelArgs().pointer(dw).pointer(dqx).pointer(dsx).pointer(dy).u32(rows)
+        .u32(cols).u32(tokens), [rows, (tokens + 63) / 64]) ||
+        !backend.download(dy, 0, nativePointerAddress(y.address), y.capacity)) return false
+    prefillCheck("matmul_q8_0_i8 ${rows}x${cols}x$tokens", nativePointerAddress(y.address), 0, w.values, x.values,
+        rows, cols, tokens, 0, cols)
+}
+
+// matmul_q8_0_x5 (int8 false) or matmul_q8_0_i8_x5 over five Q8_0 projections of the given rows, the first three
+// with their own activations and the last two sharing the first's (the q, k, v, rel and gate projections).
+trusted fun testPrefillX5(backend: Backend, int8: bool, rows: array<int>, cols: int, tokens: int): bool {
+    val map = [0, 1, 2, 0, 0]
+    val inputs: array<array<f32>> = []
+    val xs: array<DeviceBuffer> = []
+    val qxs: array<DeviceBuffer> = []
+    val sxs: array<DeviceBuffer> = []
+    for (i in 0 until 3) {
+        if (int8) {
+            val x = prefillInt8(tokens, cols, tokens + i)
+            inputs.append(x.values)
+            qxs.append(prefillUpload(backend, x.qx) ?? return false)
+            sxs.append(prefillUpload(backend, x.sx) ?? return false)
+        } else {
+            val x = prefillActivations(tokens, cols, tokens + i)
+            inputs.append(x.values)
+            xs.append(prefillUpload(backend, x.bytes) ?? return false)
+        }
+    }
+    val weights: array<array<f32>> = []
+    val ws: array<DeviceBuffer> = []
+    val ys: array<DeviceBuffer> = []
+    val args = kernelArgs()
+    var tiles = 0
+    for (i in 0 until 5) {
+        val w = prefillMatrix("q8_0", rows[i], cols, i + rows[i])
+        weights.append(w.values)
+        val dw = prefillUpload(backend, w.bytes) ?? return false
+        val dy = backend.allocate(tokens * rows[i] * 4) ?? return false
+        args.pointer(dw)
+        ws.append(move(dw))
+        if (int8) {
+            args.pointer(qxs[map[i]])
+            args.pointer(sxs[map[i]])
+        } else {
+            args.pointer(xs[map[i]])
+        }
+        args.pointer(dy)
+        ys.append(move(dy))
+        args.u32(rows[i])
+        tiles += (rows[i] + 127) / 128
+    }
+    args.u32(cols)
+    args.u32(tokens)
+    val name = if (int8) "matmul_q8_0_i8_x5" else "matmul_q8_0_x5"
+    if (!backend.launch(name, args, [tiles * 128, (tokens + 63) / 64])) return false
+    for (i in 0 until 5) {
+        val y = nativeByteBuffer(tokens * rows[i] * 4)
+        if (!backend.download(ys[i], 0, nativePointerAddress(y.address), y.capacity)) return false
+        if (!prefillCheck("$name projection $i ${rows[i]}x${cols}x$tokens", nativePointerAddress(y.address), 0,
+            weights[i], inputs[map[i]], rows[i], cols, tokens, 0, cols)) return false
+    }
+    true
+}
+
+fun verifyPrefillMatmul(backend: Backend): bool =
+    testPrefillDense(backend, "q8_0", 150, 96, 70, 0) &&
+    testPrefillDense(backend, "nvfp4", 150, 192, 70, 0) &&
+    testPrefillDense(backend, "q8_0", 128, 288, 64, 0) &&
+    testPrefillDense(backend, "nvfp4", 258, 128, 5, 0) &&
+    testPrefillDense(backend, "q8_0", 2, 32, 1, 0) &&
+    testPrefillDense(backend, "q8_0", 384, 1024, 200, 0) &&
+    testPrefillDense(backend, "f32", 150, 96, 70, 0) &&
+    testPrefillDense(backend, "f32", 6, 32, 3, 0) &&
+    testPrefillDense(backend, "bf16", 150, 96, 70, 0) &&
+    testPrefillDense(backend, "bf16", 10, 64, 130, 0) &&
+    testPrefillDense(backend, "f32", 10, 1024, 70, 8) &&
+    testPrefillDense(backend, "f32", 6, 256, 3, 2) &&
+    testPrefillDense(backend, "bf16", 24, 1024, 64, 4) &&
+    testPrefillDense(backend, "bf16", 2, 64, 1, 1) &&
+    testPrefillQ8I8(backend, 150, 128, 70) &&
+    testPrefillQ8I8(backend, 130, 64, 64) &&
+    testPrefillQ8I8(backend, 4, 192, 5) &&
+    testPrefillX5(backend, false, [130, 64, 2, 258, 6], 96, 70) &&
+    testPrefillX5(backend, false, [16, 16, 16, 16, 16], 32, 1) &&
+    testPrefillX5(backend, true, [130, 64, 64, 2, 128], 128, 70) &&
+    testPrefillX5(backend, true, [2, 2, 2, 2, 2], 64, 64)

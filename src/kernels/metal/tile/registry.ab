@@ -9,8 +9,35 @@ import "../registry.ab"
 import "matmul.ab"
 
 // matmul_<t>(w, x, y, rows, cols, tokens) of the CUDA registry, problem [rows, ceil(tokens / 64)].
-private val metalArgsTileMatmul = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
-    KERNEL_ARG_U32, KERNEL_ARG_U32]
+private val metalArgsTileMatmul = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
+// matmul_<t>_split: matmul_<t> and the number of k slices, problem [rows, ceil(tokens / 64) * split].
+private val metalArgsTileMatmulSplit = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
+// matmul_q8_0_i8(w, qx, sx, y, rows, cols, tokens), problem [rows, ceil(tokens / 64)].
+private val metalArgsTileMatmulI8 = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
+
+// Five projections of the given argument kinds each, then cols and tokens.
+private fun metalTileArgsX5(projection: array<int>): array<int> {
+    val kinds: array<int> = []
+    for (i in 0 until 5) for (kind in projection) kinds.append(kind)
+    kinds.append(KERNEL_ARG_U32)
+    kinds.append(KERNEL_ARG_U32)
+    kinds
+}
+
+// matmul_q8_0_x5 (five (w, x, y, rows)) and matmul_q8_0_i8_x5 (five (w, qx, sx, y, rows)), then cols and
+// tokens: problem [128 * the projections' 128-row tiles, ceil(tokens / 64)].
+private val metalArgsTileMatmulX5 = metalTileArgsX5([KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_U32])
+private val metalArgsTileMatmulI8X5 = metalTileArgsX5([KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32])
+// The weights are bytes (KernelU8Buffer), and so are the int8 activations qx; the other pointers are f32.
+private val metalTileBytesFirst = [1]
+private val metalTileBytesFirstTwo = [1, 1]
+private val metalTileBytesX5 = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]
+private val metalTileBytesI8X5 = [1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1]
 
 // The CUDA registry's invariants for a dense prefill matmul of rows in whole blocks of `elements` columns
 // (cudaPrefillMatmulShape): even rows, a token tile of 64, and the byte alignments its loads need.
@@ -19,15 +46,88 @@ private fun metalTileMatmulShape(args: KernelArgs, problem: array<int>, elements
     val cols = args.words[4]
     val tokens = args.words[5]
     rows == problem[0] && rows % 2 == 0 && cols > 0 && cols % elements == 0 && tokens > 0 &&
-        problem[1] == (tokens + 63) / 64 && args.words[0] % 4 == 0 && args.words[1] % 16 == 0 && args.words[2] % 8 == 0
+        problem[1] == (tokens + 63) / 64 && args.words[0] % 4 == 0 && args.words[1] % 16 == 0 &&
+        args.words[2] % 8 == 0
 }
+
+private fun metalTileMatmulQ8Shape(args: KernelArgs, problem: array<int>): bool =
+    metalTileMatmulShape(args, problem, 32)
+
+private fun metalTileMatmulNvfp4Shape(args: KernelArgs, problem: array<int>): bool =
+    metalTileMatmulShape(args, problem, 64)
 
 private fun metalTileMatmulF32Shape(args: KernelArgs, problem: array<int>): bool =
     metalTileMatmulShape(args, problem, 32) && args.words[0] % 16 == 0
 
-// One SIMD group of 8 output rows, the problem's 64-token tiles along y.
-fun metalTileRowsGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 8, 32)
+private fun metalTileMatmulBf16Shape(args: KernelArgs, problem: array<int>): bool =
+    metalTileMatmulShape(args, problem, 32) && args.words[0] % 2 == 0
+
+// cudaPrefillSplitShape: whole k steps of 32 in every slice, a token tile of 64 per slice.
+private fun metalTileMatmulSplitShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[3] == problem[0] && args.words[3] % 2 == 0 && args.words[6] > 0 &&
+        args.words[4] % (32 * args.words[6]) == 0 && args.words[5] > 0 &&
+        problem[1] == (args.words[5] + 63) / 64 * args.words[6] && args.words[0] % 16 == 0 &&
+        args.words[1] % 16 == 0 && args.words[2] % 8 == 0
+
+// cudaPrefillDenseQ8I8Shape: columns in whole 64s (quantize_rows_i8's rows).
+private fun metalTileMatmulI8Shape(args: KernelArgs, problem: array<int>): bool =
+    args.words[4] == problem[0] && args.words[5] > 0 && args.words[5] % 64 == 0 &&
+        args.words[6] > 0 && problem[1] == (args.words[6] + 63) / 64 && args.words[0] % 2 == 0 &&
+        args.words[1] % 16 == 0 && args.words[2] % 4 == 0
+
+// cudaPrefillX5Shape: even rows (none allowed) in each projection, problem[0] 128 for each 128-row tile of them.
+private fun metalTileMatmulX5Shape(args: KernelArgs, problem: array<int>): bool {
+    var tiles = 0
+    for (i in 0 until 5) {
+        val rows = args.words[4 * i + 3]
+        if (rows < 0 || rows % 2 != 0) return false
+        if (rows > 0 && (args.words[4 * i] % 4 != 0 || args.words[4 * i + 1] % 16 != 0 ||
+            args.words[4 * i + 2] % 8 != 0)) return false
+        tiles += (rows + 127) / 128
+    }
+    val cols = args.words[20]
+    val tokens = args.words[21]
+    tiles > 0 && tiles * 128 == problem[0] && cols > 0 && cols % 32 == 0 && tokens > 0 &&
+        problem[1] == (tokens + 63) / 64
+}
+
+// cudaPrefillDenseQ8I8X5Shape: rows in every projection, columns in whole 64s.
+private fun metalTileMatmulI8X5Shape(args: KernelArgs, problem: array<int>): bool {
+    val cols = args.words[25]
+    val tokens = args.words[26]
+    if (cols <= 0 || cols % 64 != 0 || tokens <= 0 || problem[1] != (tokens + 63) / 64) return false
+    var tiles = 0
+    for (i in 0 until 5) {
+        val base = i * 5
+        val rows = args.words[base + 4]
+        if (rows <= 0 || args.words[base] % 2 != 0 || args.words[base + 1] % 16 != 0 ||
+            args.words[base + 2] % 4 != 0) return false
+        tiles += (rows + 127) / 128
+    }
+    problem[0] == tiles * 128
+}
+
+// A threadgroup of 8 SIMD groups for 64 output rows (problem[0]) by the problem's 64-token tiles along y (for a split,
+// each slice's tiles; for five projections, each 128-row tile is two threadgroups).
+fun metalTileGemmGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 64, 256)
 
 val metalTileKernelSpecs = [
-    metalKernel(metalTileMatmulF32Kernel, metalArgsTileMatmul, metalTileMatmulF32Shape, metalTileRowsGeometry, 2)
+    metalKernel(metalTileMatmulQ8Kernel, metalArgsTileMatmul, metalTileMatmulQ8Shape,
+        metalTileGemmGeometry, 2, elementBytes = metalTileBytesFirst),
+    metalKernel(metalTileMatmulNvfp4Kernel, metalArgsTileMatmul, metalTileMatmulNvfp4Shape,
+        metalTileGemmGeometry, 2, elementBytes = metalTileBytesFirst),
+    metalKernel(metalTileMatmulF32Kernel, metalArgsTileMatmul, metalTileMatmulF32Shape,
+        metalTileGemmGeometry, 2, elementBytes = metalTileBytesFirst),
+    metalKernel(metalTileMatmulBf16Kernel, metalArgsTileMatmul, metalTileMatmulBf16Shape,
+        metalTileGemmGeometry, 2, elementBytes = metalTileBytesFirst),
+    metalKernel(metalTileMatmulF32SplitKernel, metalArgsTileMatmulSplit, metalTileMatmulSplitShape,
+        metalTileGemmGeometry, 2, elementBytes = metalTileBytesFirst),
+    metalKernel(metalTileMatmulBf16SplitKernel, metalArgsTileMatmulSplit, metalTileMatmulSplitShape,
+        metalTileGemmGeometry, 2, elementBytes = metalTileBytesFirst),
+    metalKernel(metalTileMatmulQ8X5Kernel, metalArgsTileMatmulX5, metalTileMatmulX5Shape,
+        metalTileGemmGeometry, 2, elementBytes = metalTileBytesX5),
+    metalKernel(metalTileMatmulQ8I8Kernel, metalArgsTileMatmulI8, metalTileMatmulI8Shape,
+        metalTileGemmGeometry, 2, elementBytes = metalTileBytesFirstTwo),
+    metalKernel(metalTileMatmulQ8I8X5Kernel, metalArgsTileMatmulI8X5, metalTileMatmulI8X5Shape,
+        metalTileGemmGeometry, 2, elementBytes = metalTileBytesI8X5)
 ]

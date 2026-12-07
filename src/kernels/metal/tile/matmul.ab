@@ -1,70 +1,395 @@
-// The tile-intrinsic matmul of the metal kernel set, under the CUDA registry's `matmul_f32` launch name
-// (src/backend/cuda.ab): w (rows x cols f32), x (tokens x cols), y (tokens x rows). One SIMD group holds an 8 x 8
-// output tile of 8 tokens by 8 rows, the k loop walking 8 columns a step; a block of tokens or rows shorter than 8 at
-// the end takes the scalar path, since a partial tile load reads zeros and a partial store writes nothing.
-// The whole group runs every tile call: every condition around one is the same for all 32 lanes (group ids and
-// launch arguments only).
+// The dense prefill matmuls of the metal kernel set on the SIMD-group tile intrinsics, under the CUDA registry's launch
+// names (src/backend/cuda.ab; the CUDA set's src/kernels/prefill_matmul.ab and prefill_nvfp4_i8.ab): y[token][row] =
+// row `row` of the weights w (GGUF rows of Q8_0, NVFP4, f32 or bf16) dot token `token` of x (f32 [tokens][cols]),
+// y f32 [tokens][rows]. A threadgroup of 256 threads (8 SIMD groups) takes 64 weight rows by the 64 tokens of its
+// problem tile, k in steps of 32: each thread stages 8 weights of one row and 8 values of one token, dequantized to f32,
+// into threadgroup memory (rows and tokens past the problem as zeros, so every tile load is a whole one), then each SIMD
+// group multiplies its 32 rows by 16 tokens as 4 x 2 f32 tiles of 8 x 8. Weights and activations stay exact in f32
+// (the CUDA set rounds both to f16), so the products carry only f32 rounding. A tile that lies across the edge of the
+// problem is stored through the SIMD group's 8 x 8 scratch and copied out a lane an element.
+// The int8 launches (matmul_q8_0_i8*) take quantize_rows_i8's activations: the signed bytes qx (two halves of each 16
+// values interleaved) and a scale for each 32 values, dequantized as scale * q on the way into threadgroup memory.
+// Every condition around a tile call is the same for all 32 lanes of a SIMD group (group ids, its SIMD group index and
+// launch arguments only), and every thread reaches each threadgroup barrier.
+import "abla/float"
 import "abla/kernel"
+import "abla/simd"
+import "../matvec_nvfp4.ab"
+import "../quant.ab"
 
-// The launch name of the kernel below (its entry is metal_<name>).
+// The launch names of the kernels below (their entries are metal_<name>).
+val metalTileMatmulQ8Kernel = "matmul_q8_0"
+val metalTileMatmulNvfp4Kernel = "matmul_nvfp4"
 val metalTileMatmulF32Kernel = "matmul_f32"
+val metalTileMatmulBf16Kernel = "matmul_bf16"
+val metalTileMatmulF32SplitKernel = "matmul_f32_split"
+val metalTileMatmulBf16SplitKernel = "matmul_bf16_split"
+val metalTileMatmulQ8X5Kernel = "matmul_q8_0_x5"
+val metalTileMatmulQ8I8Kernel = "matmul_q8_0_i8"
+val metalTileMatmulQ8I8X5Kernel = "matmul_q8_0_i8_x5"
 
-// y[(tokenBase + t) * rows + rowBase + r] = row rowBase + r of w dot token tokenBase + t of x, for the whole 8 x 8
-// tile (its 8 tokens and 8 rows inside the problem).
-private trusted fun metalTileMatmulTile(w: KernelF32Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
-    rowBase: int, tokenBase: int, rows: int, cols: int) {
-    var acc = kernelTileFillF32(f32(0.0))
-    var k = 0
-    while (k < cols) {
-        val a = x.loadTile(tokenBase * cols + k, cols, false)
-        val b = w.loadTile(rowBase * cols + k, cols, true)
-        acc = kernelTileMmaF32(a, b, acc)
-        k += 8
-    }
-    y.storeTile(tokenBase * rows + rowBase, rows, acc)
+// Weight formats of metalTileGemm: 0 Q8_0 (34-byte blocks of 32), 1 NVFP4 (36-byte blocks of 64), 2 f32, 3 bf16.
+
+// The bytes of one weight row of `cols` columns in `format`.
+private fun metalTileRowBytes(format: int, cols: int): int {
+    if (format == 0) return cols / 32 * 34
+    if (format == 1) return cols / 64 * 36
+    if (format == 2) cols * 4 else cols * 2
 }
 
-// The same block when fewer than 8 tokens or 8 rows of it are inside the problem: a lane a column of one dot product,
-// the group's sums met by kernelSubgroupSum.
-private trusted fun metalTileMatmulEdge(w: KernelF32Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
-    rowBase: int, tokenBase: int, rows: int, cols: int, tokens: int) {
-    val tokenEnd = if (tokenBase + 8 < tokens) tokenBase + 8 else tokens
-    val rowEnd = if (rowBase + 8 < rows) rowBase + 8 else rows
-    var token = tokenBase
-    while (token < tokenEnd) {
-        var row = rowBase
-        while (row < rowEnd) {
-            var sum = f32(0.0)
-            var col = kernelSubgroupLane()
-            while (col < cols) {
-                sum = kernelFma(w.load(row * cols + col), x.load(token * cols + col), sum)
-                col += 32
-            }
-            val total = kernelSubgroupSum(sum)
-            if (kernelSubgroupLane() == 0) y.store(token * rows + row, total)
-            row += 1
+// Stores weights k to k + 7 of row `row` (zeros past `rows`) as f32 at ws[at] to ws[at + 7]. k is a multiple of 8, so
+// the eight lie in one Q8_0 block, in one half of an NVFP4 group of 16, and in one 16-byte piece of an f32 or bf16 row;
+// `fast` says the weight bytes are inside w and aligned for the format's loads.
+private trusted fun metalTileStageWeights(format: int, w: KernelU8Buffer, ws: KernelF32Buffer,
+    row: int, rows: int, cols: int, k: int, at: int, fast: bool) {
+    if (row >= rows) {
+        for (i in 0 until 8) ws.store(at + i, f32(0.0))
+        return
+    }
+    val start = row * metalTileRowBytes(format, cols)
+    if (format == 0) {
+        val base = start + k / 32 * 34
+        val scale = kernelF16ToF32(metalU16(w, base, fast))
+        val q = base + 2 + (k & 31)
+        val a = metalU16(w, q, fast)
+        val b = metalU16(w, q + 2, fast)
+        val c = metalU16(w, q + 4, fast)
+        val d = metalU16(w, q + 6, fast)
+        ws.store(at, scale * metalS8F32(a))
+        ws.store(at + 1, scale * metalS8F32(a >> 8))
+        ws.store(at + 2, scale * metalS8F32(b))
+        ws.store(at + 3, scale * metalS8F32(b >> 8))
+        ws.store(at + 4, scale * metalS8F32(c))
+        ws.store(at + 5, scale * metalS8F32(c >> 8))
+        ws.store(at + 6, scale * metalS8F32(d))
+        ws.store(at + 7, scale * metalS8F32(d >> 8))
+    } else if (format == 1) {
+        // Weights 16 g + j of a block are the low nibbles of its group g's bytes j (j < 8), 16 g + 8 + j the high ones.
+        val base = start + k / 64 * 36
+        val group = (k & 63) >> 4
+        val shift = (k >> 1) & 4
+        val scale = metalNvfp4HalfScale(w.load(base + group))
+        val lo = metalU32(w, base + 4 + group * 8, fast)
+        val hi = metalU32(w, base + 8 + group * 8, fast)
+        ws.store(at, scale * metalE2m1Twice(lo >> shift))
+        ws.store(at + 1, scale * metalE2m1Twice(lo >> (8 + shift)))
+        ws.store(at + 2, scale * metalE2m1Twice(lo >> (16 + shift)))
+        ws.store(at + 3, scale * metalE2m1Twice(lo >> (24 + shift)))
+        ws.store(at + 4, scale * metalE2m1Twice(hi >> shift))
+        ws.store(at + 5, scale * metalE2m1Twice(hi >> (8 + shift)))
+        ws.store(at + 6, scale * metalE2m1Twice(hi >> (16 + shift)))
+        ws.store(at + 7, scale * metalE2m1Twice(hi >> (24 + shift)))
+    } else if (format == 2) {
+        val index = start + k * 4
+        val first = if (fast) w.loadU32x4Aligned(index) else w.loadU32x4(index)
+        val second = if (fast) w.loadU32x4Aligned(index + 16) else w.loadU32x4(index + 16)
+        for (i in 0 until 4) {
+            ws.store(at + i, f32FromBits(first.get(i)))
+            ws.store(at + 4 + i, f32FromBits(second.get(i)))
         }
-        token += 1
+    } else {
+        val words = if (fast) w.loadU32x4Aligned(start + k * 2) else w.loadU32x4(start + k * 2)
+        for (i in 0 until 4) {
+            val word = int(words.get(i))
+            ws.store(at + 2 * i, metalBf16Low(word))
+            ws.store(at + 2 * i + 1, metalBf16High(word))
+        }
     }
 }
 
-/** y[token][row] = row `row` of the f32 matrix `w` (rows x cols) dot token `token` of x (tokens x cols), a SIMD group
- *  8 rows of the 64 tokens of its problem tile. */
-@kernel
-trusted fun metal_matmul_f32(w: KernelF32Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
-    rows: int, cols: int, tokens: int) {
-    val rowBase = kernelGroupId() * 8
-    if (rowBase >= rows) return
-    val first = kernelGroupIdY() * 64
-    var sub = 0
-    while (sub < 64) {
-        val tokenBase = first + sub
-        if (tokenBase >= tokens) return
-        if (tokenBase + 8 <= tokens && rowBase + 8 <= rows) {
-            metalTileMatmulTile(w, x, y, rowBase, tokenBase, rows, cols)
+// Stores values k to k + 7 of token `token` of x (zeros past `tokens`) at xs[at] to xs[at + 7].
+private trusted fun metalTileStageX(x: KernelF32Buffer, xs: KernelF32Buffer, token: int,
+    tokens: int, cols: int, k: int, at: int, fast: bool) {
+    if (token >= tokens) {
+        for (i in 0 until 8) xs.store(at + i, f32(0.0))
+        return
+    }
+    val index = token * cols + k
+    val first = metalX4(x, index, fast)
+    val second = metalX4(x, index + 4, fast)
+    for (i in 0 until 4) {
+        xs.store(at + i, first.get(i))
+        xs.store(at + 4 + i, second.get(i))
+    }
+}
+
+// metalTileStageX from quantize_rows_i8's activations: values k to k + 7 of token `token` are scale * q, q bytes 0 and 2
+// (k a multiple of 16) or 1 and 3 of the four words of their 16 values in qx, the scale sx's for their 32.
+private trusted fun metalTileStageInt8(qx: KernelU8Buffer, sx: KernelF32Buffer, xs: KernelF32Buffer,
+    token: int, tokens: int, cols: int, k: int, at: int, fast: bool) {
+    if (token >= tokens) {
+        for (i in 0 until 8) xs.store(at + i, f32(0.0))
+        return
+    }
+    val index = token * cols + k
+    val scale = sx.load(index / 32)
+    val words = if (fast) qx.loadU32x4Aligned(index & -16) else qx.loadU32x4(index & -16)
+    val shift = ((k >> 3) & 1) * 8
+    for (j in 0 until 4) {
+        val word = int(words.get(j))
+        xs.store(at + 2 * j, scale * metalS8F32(word >> shift))
+        xs.store(at + 2 * j + 1, scale * metalS8F32(word >> (16 + shift)))
+    }
+}
+
+// Stores the 8 x 8 tile of tokens tokenStart + r and rows rowStart + c at y[yBase + token * rows + row], the elements
+// inside the problem only: a whole tile at once, else through the SIMD group's scratch (64 floats at scratchAt).
+private trusted fun metalTileStore(y: KernelF32Buffer, yBase: int, rows: int, tokens: int,
+    tokenStart: int, rowStart: int, tile: KernelTileF32, scratch: KernelF32Buffer, scratchAt: int) {
+    if (tokenStart >= tokens || rowStart >= rows) return
+    if (tokenStart + 8 <= tokens && rowStart + 8 <= rows) {
+        y.storeTile(yBase + tokenStart * rows + rowStart, rows, tile)
+        return
+    }
+    scratch.storeTile(scratchAt, 8, tile)
+    kernelSubgroupBarrier()
+    var e = kernelSubgroupLane()
+    while (e < 64) {
+        val token = tokenStart + (e >> 3)
+        val row = rowStart + (e & 7)
+        if (token < tokens && row < rows) {
+            y.store(yBase + token * rows + row, scratch.load(scratchAt + e))
+        }
+        e += 32
+    }
+    kernelSubgroupBarrier()
+}
+
+// The 64 rows from rowBase by the 64 tokens from tokenBase of y[yBase + token * rows + row] = the sum over k steps
+// firstStep to firstStep + steps - 1 (32 columns each) of w's row dot x's token. With `int8`, x is the scale buffer sx
+// and qx the bytes of quantize_rows_i8 (else qx is unused). xs and ws are threadgroup memory of 64 x 36 floats each
+// (rows 36 apart: 32 values and a pad), scratch 8 x 64 floats.
+private trusted fun metalTileGemm(format: int, int8: bool, w: KernelU8Buffer, x: KernelF32Buffer,
+    qx: KernelU8Buffer, y: KernelF32Buffer, yBase: int, rows: int, cols: int, tokens: int,
+    rowBase: int, tokenBase: int, firstStep: int, steps: int, xs: KernelF32Buffer,
+    ws: KernelF32Buffer, scratch: KernelF32Buffer) {
+    val local = kernelLocalId()
+    val slot = local >> 2
+    val part = (local & 3) * 8
+    val at = slot * 36 + part
+    val wAlign = if (format == 0) 2 else if (format == 1) 4 else 16
+    val wFast = metalBytesFast(w, 0, rows * metalTileRowBytes(format, cols), wAlign)
+    val xFast = if (int8) metalBytesFast(qx, 0, tokens * cols, 16)
+        else metalInputFast(x, tokens * cols)
+    val simd = local >> 5
+    val rowOff = (simd & 1) * 32
+    val tokenOff = (simd >> 1) * 16
+    val active = tokenBase + tokenOff < tokens && rowBase + rowOff < rows
+    var c00 = kernelTileFillF32(f32(0.0))
+    var c01 = kernelTileFillF32(f32(0.0))
+    var c02 = kernelTileFillF32(f32(0.0))
+    var c03 = kernelTileFillF32(f32(0.0))
+    var c10 = kernelTileFillF32(f32(0.0))
+    var c11 = kernelTileFillF32(f32(0.0))
+    var c12 = kernelTileFillF32(f32(0.0))
+    var c13 = kernelTileFillF32(f32(0.0))
+    var step = firstStep
+    val end = firstStep + steps
+    while (step < end) {
+        val k = step * 32 + part
+        metalTileStageWeights(format, w, ws, rowBase + slot, rows, cols, k, at, wFast)
+        if (int8) {
+            metalTileStageInt8(qx, x, xs, tokenBase + slot, tokens, cols, k, at, xFast)
         } else {
-            metalTileMatmulEdge(w, x, y, rowBase, tokenBase, rows, cols, tokens)
+            metalTileStageX(x, xs, tokenBase + slot, tokens, cols, k, at, xFast)
         }
-        sub += 8
+        kernelBarrier()
+        if (active) {
+            var kk = 0
+            while (kk < 32) {
+                val a0 = xs.loadTile(tokenOff * 36 + kk, 36, false)
+                val a1 = xs.loadTile((tokenOff + 8) * 36 + kk, 36, false)
+                val b0 = ws.loadTile(rowOff * 36 + kk, 36, true)
+                val b1 = ws.loadTile((rowOff + 8) * 36 + kk, 36, true)
+                val b2 = ws.loadTile((rowOff + 16) * 36 + kk, 36, true)
+                val b3 = ws.loadTile((rowOff + 24) * 36 + kk, 36, true)
+                c00 = kernelTileMmaF32(a0, b0, c00)
+                c01 = kernelTileMmaF32(a0, b1, c01)
+                c02 = kernelTileMmaF32(a0, b2, c02)
+                c03 = kernelTileMmaF32(a0, b3, c03)
+                c10 = kernelTileMmaF32(a1, b0, c10)
+                c11 = kernelTileMmaF32(a1, b1, c11)
+                c12 = kernelTileMmaF32(a1, b2, c12)
+                c13 = kernelTileMmaF32(a1, b3, c13)
+                kk += 8
+            }
+        }
+        kernelBarrier()
+        step += 1
     }
+    if (!active) return
+    val t0 = tokenBase + tokenOff
+    val r0 = rowBase + rowOff
+    val at0 = simd * 64
+    metalTileStore(y, yBase, rows, tokens, t0, r0, c00, scratch, at0)
+    metalTileStore(y, yBase, rows, tokens, t0, r0 + 8, c01, scratch, at0)
+    metalTileStore(y, yBase, rows, tokens, t0, r0 + 16, c02, scratch, at0)
+    metalTileStore(y, yBase, rows, tokens, t0, r0 + 24, c03, scratch, at0)
+    metalTileStore(y, yBase, rows, tokens, t0 + 8, r0, c10, scratch, at0)
+    metalTileStore(y, yBase, rows, tokens, t0 + 8, r0 + 8, c11, scratch, at0)
+    metalTileStore(y, yBase, rows, tokens, t0 + 8, r0 + 16, c12, scratch, at0)
+    metalTileStore(y, yBase, rows, tokens, t0 + 8, r0 + 24, c13, scratch, at0)
+}
+
+// A dense matmul's threadgroup: rows from group x * 64, the 64 tokens of tile group y, every k step.
+private trusted fun metalTileDense(format: int, w: KernelU8Buffer, x: KernelF32Buffer,
+    y: KernelF32Buffer, rows: int, cols: int, tokens: int, xs: KernelF32Buffer, ws: KernelF32Buffer,
+    scratch: KernelF32Buffer) {
+    metalTileGemm(format, false, w, x, w, y, 0, rows, cols, tokens, kernelGroupId() * 64,
+        kernelGroupIdY() * 64, 0, cols / 32, xs, ws, scratch)
+}
+
+// A split-K matmul's threadgroup: group y is token tile y % tiles of k slice y / tiles (cols / 32 / split steps each),
+// its sums at y + slice * tokens * rows.
+private trusted fun metalTileSplit(format: int, w: KernelU8Buffer, x: KernelF32Buffer,
+    y: KernelF32Buffer, rows: int, cols: int, tokens: int, split: int, xs: KernelF32Buffer,
+    ws: KernelF32Buffer, scratch: KernelF32Buffer) {
+    val tiles = (tokens + 63) / 64
+    val slice = kernelGroupIdY() / tiles
+    val per = cols / 32 / split
+    metalTileGemm(format, false, w, x, w, y, slice * tokens * rows, rows, cols, tokens,
+        kernelGroupId() * 64, kernelGroupIdY() % tiles * 64, slice * per, per, xs, ws, scratch)
+}
+
+// Threadgroup `block` of one projection of a five-projection launch (rows of 64 from block * 64; none past rows).
+private trusted fun metalTileX5Part(int8: bool, w: KernelU8Buffer, x: KernelF32Buffer,
+    qx: KernelU8Buffer, y: KernelF32Buffer, rows: int, cols: int, tokens: int, block: int,
+    xs: KernelF32Buffer, ws: KernelF32Buffer, scratch: KernelF32Buffer) {
+    if (block * 64 >= rows) return
+    metalTileGemm(0, int8, w, x, qx, y, 0, rows, cols, tokens, block * 64, kernelGroupIdY() * 64, 0,
+        cols / 32, xs, ws, scratch)
+}
+
+// The threadgroups of a projection of `rows` rows in a five-projection launch: two for each 128 rows (the CUDA
+// registry's row tile), rounded up.
+private fun metalTileX5Blocks(rows: int): int = (rows + 127) / 128 * 2
+
+/** y[token][row] = row `row` of the Q8_0 matrix `w` (rows x cols) dot token `token` of x (tokens x cols). */
+@kernel
+trusted fun metal_matmul_q8_0(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int, tokens: int) {
+    metalTileDense(0, w, x, y, rows, cols, tokens, kernelSharedF32(2304), kernelSharedF32(2304),
+        kernelSharedF32(512))
+}
+
+/** matmul_q8_0 of an NVFP4 matrix. */
+@kernel
+trusted fun metal_matmul_nvfp4(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int, tokens: int) {
+    metalTileDense(1, w, x, y, rows, cols, tokens, kernelSharedF32(2304), kernelSharedF32(2304),
+        kernelSharedF32(512))
+}
+
+/** matmul_q8_0 of an f32 matrix (w its bytes). */
+@kernel
+trusted fun metal_matmul_f32(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int, tokens: int) {
+    metalTileDense(2, w, x, y, rows, cols, tokens, kernelSharedF32(2304), kernelSharedF32(2304),
+        kernelSharedF32(512))
+}
+
+/** matmul_q8_0 of a bf16 matrix (w its bytes). */
+@kernel
+trusted fun metal_matmul_bf16(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int, tokens: int) {
+    metalTileDense(3, w, x, y, rows, cols, tokens, kernelSharedF32(2304), kernelSharedF32(2304),
+        kernelSharedF32(512))
+}
+
+/** matmul_f32 with k split in `split` slices: slice s's sums at y[s * tokens * rows + token * rows + row]
+ *  (sum_slices adds them). */
+@kernel
+trusted fun metal_matmul_f32_split(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int, tokens: int, split: int) {
+    metalTileSplit(2, w, x, y, rows, cols, tokens, split, kernelSharedF32(2304),
+        kernelSharedF32(2304), kernelSharedF32(512))
+}
+
+/** matmul_f32_split of a bf16 matrix. */
+@kernel
+trusted fun metal_matmul_bf16_split(w: KernelU8Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int, tokens: int, split: int) {
+    metalTileSplit(3, w, x, y, rows, cols, tokens, split, kernelSharedF32(2304),
+        kernelSharedF32(2304), kernelSharedF32(512))
+}
+
+/** matmul_q8_0 of the int8 activations (qx, sx) quantize_rows_i8 made of x. */
+@kernel
+trusted fun metal_matmul_q8_0_i8(w: KernelU8Buffer, qx: KernelU8Buffer, sx: KernelF32Buffer,
+    y: KernelF32Buffer, rows: int, cols: int, tokens: int) {
+    metalTileGemm(0, true, w, sx, qx, y, 0, rows, cols, tokens, kernelGroupId() * 64,
+        kernelGroupIdY() * 64, 0, cols / 32, kernelSharedF32(2304), kernelSharedF32(2304),
+        kernelSharedF32(512))
+}
+
+/**
+ * Five Q8_0 matmuls over the same tokens and columns in one launch (a layer's q, k, v, rel and gate projections), each
+ * (w, x, y, rows): threadgroup x walks the projections' row blocks in order.
+ */
+@kernel
+trusted fun metal_matmul_q8_0_x5(w0: KernelU8Buffer, x0: KernelF32Buffer, y0: KernelF32Buffer,
+    rows0: int, w1: KernelU8Buffer, x1: KernelF32Buffer, y1: KernelF32Buffer, rows1: int,
+    w2: KernelU8Buffer, x2: KernelF32Buffer, y2: KernelF32Buffer, rows2: int, w3: KernelU8Buffer,
+    x3: KernelF32Buffer, y3: KernelF32Buffer, rows3: int, w4: KernelU8Buffer, x4: KernelF32Buffer,
+    y4: KernelF32Buffer, rows4: int, cols: int, tokens: int) {
+    val xs = kernelSharedF32(2304)
+    val ws = kernelSharedF32(2304)
+    val scratch = kernelSharedF32(512)
+    var block = kernelGroupId()
+    if (block < metalTileX5Blocks(rows0)) {
+        metalTileX5Part(false, w0, x0, w0, y0, rows0, cols, tokens, block, xs, ws, scratch)
+        return
+    }
+    block -= metalTileX5Blocks(rows0)
+    if (block < metalTileX5Blocks(rows1)) {
+        metalTileX5Part(false, w1, x1, w1, y1, rows1, cols, tokens, block, xs, ws, scratch)
+        return
+    }
+    block -= metalTileX5Blocks(rows1)
+    if (block < metalTileX5Blocks(rows2)) {
+        metalTileX5Part(false, w2, x2, w2, y2, rows2, cols, tokens, block, xs, ws, scratch)
+        return
+    }
+    block -= metalTileX5Blocks(rows2)
+    if (block < metalTileX5Blocks(rows3)) {
+        metalTileX5Part(false, w3, x3, w3, y3, rows3, cols, tokens, block, xs, ws, scratch)
+        return
+    }
+    block -= metalTileX5Blocks(rows3)
+    metalTileX5Part(false, w4, x4, w4, y4, rows4, cols, tokens, block, xs, ws, scratch)
+}
+
+/** matmul_q8_0_x5 of int8 activations: each projection (w, qx, sx, y, rows). */
+@kernel
+trusted fun metal_matmul_q8_0_i8_x5(w0: KernelU8Buffer, qx0: KernelU8Buffer, sx0: KernelF32Buffer,
+    y0: KernelF32Buffer, rows0: int, w1: KernelU8Buffer, qx1: KernelU8Buffer, sx1: KernelF32Buffer,
+    y1: KernelF32Buffer, rows1: int, w2: KernelU8Buffer, qx2: KernelU8Buffer, sx2: KernelF32Buffer,
+    y2: KernelF32Buffer, rows2: int, w3: KernelU8Buffer, qx3: KernelU8Buffer, sx3: KernelF32Buffer,
+    y3: KernelF32Buffer, rows3: int, w4: KernelU8Buffer, qx4: KernelU8Buffer, sx4: KernelF32Buffer,
+    y4: KernelF32Buffer, rows4: int, cols: int, tokens: int) {
+    val xs = kernelSharedF32(2304)
+    val ws = kernelSharedF32(2304)
+    val scratch = kernelSharedF32(512)
+    var block = kernelGroupId()
+    if (block < metalTileX5Blocks(rows0)) {
+        metalTileX5Part(true, w0, sx0, qx0, y0, rows0, cols, tokens, block, xs, ws, scratch)
+        return
+    }
+    block -= metalTileX5Blocks(rows0)
+    if (block < metalTileX5Blocks(rows1)) {
+        metalTileX5Part(true, w1, sx1, qx1, y1, rows1, cols, tokens, block, xs, ws, scratch)
+        return
+    }
+    block -= metalTileX5Blocks(rows1)
+    if (block < metalTileX5Blocks(rows2)) {
+        metalTileX5Part(true, w2, sx2, qx2, y2, rows2, cols, tokens, block, xs, ws, scratch)
+        return
+    }
+    block -= metalTileX5Blocks(rows2)
+    if (block < metalTileX5Blocks(rows3)) {
+        metalTileX5Part(true, w3, sx3, qx3, y3, rows3, cols, tokens, block, xs, ws, scratch)
+        return
+    }
+    block -= metalTileX5Blocks(rows3)
+    metalTileX5Part(true, w4, sx4, qx4, y4, rows4, cols, tokens, block, xs, ws, scratch)
 }
