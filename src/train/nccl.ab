@@ -17,7 +17,8 @@ private val NCCL_UNIQUE_ID_BYTES = 128
 private val NCCL_FLOAT32 = 7
 private val NCCL_SUM = 0
 
-class Nccl(val rank: int, val world: int, val comm: int, val allReduceAt: int, val destroyAt: int, val errorAt: int)
+class Nccl(val rank: int, val world: int, val comm: int, val allReduceAt: int, val destroyAt: int, val errorAt: int, val allGatherAt: int,
+    val reduceScatterAt: int)
 
 private var ncclError = ""
 fun ncclLastError(): string = ncclError
@@ -47,7 +48,9 @@ trusted fun ncclJoin(rank: int, world: int, idPath: string): Nccl? {
     val allReduce = symbol(handle, "ncclAllReduce")
     val destroy = symbol(handle, "ncclCommDestroy")
     val errorString = symbol(handle, "ncclGetErrorString")
-    if (getUniqueId == 0 || initScalable == 0 || allReduce == 0 || destroy == 0 || errorString == 0) return null
+    val allGather = symbol(handle, "ncclAllGather")
+    val reduceScatter = symbol(handle, "ncclReduceScatter")
+    if (getUniqueId == 0 || initScalable == 0 || allReduce == 0 || destroy == 0 || errorString == 0 || allGather == 0 || reduceScatter == 0) return null
     val id = nativeByteBuffer(NCCL_UNIQUE_ID_BYTES)
     val idAddress = nativePointerAddress(id.address)
     if (rank == 0) {
@@ -88,7 +91,7 @@ trusted fun ncclJoin(rank: int, world: int, idPath: string): Nccl? {
         ncclError = "ncclCommInitRankScalable failed: ${nativeCString(nativePointerFromAddress(ablaUnsafeCallI64I32(errorString, result)))}"
         return null
     }
-    Nccl(rank, world, nativePointerAddress(comm.load()), allReduce, destroy, errorString)
+    Nccl(rank, world, nativePointerAddress(comm.load()), allReduce, destroy, errorString, allGather, reduceScatter)
 }
 
 // Sums `count` floats at (buffer, offset) across the ranks, in place, on `backend`'s stream.
@@ -99,6 +102,28 @@ trusted fun Nccl.sum(var backend: Backend, buffer: DeviceBuffer, offset: int, co
     val result = ablaUnsafeCallI32PointerI64I64I32PointerPointerPointer(this.allReduceAt, at, buffer.handle + offset, count, NCCL_FLOAT32,
         nativePointerFromAddress(NCCL_SUM), nativePointerFromAddress(this.comm), nativePointerFromAddress(backend.nativeStream()))
     if (result != 0) ncclError = "ncclAllReduce failed: ${nativeCString(nativePointerFromAddress(ablaUnsafeCallI64I32(this.errorAt, result)))}"
+    result == 0
+}
+
+// Every rank's `count` floats at (src, srcOffset), concatenated in rank order at (dst, dstOffset).
+trusted fun Nccl.gather(var backend: Backend, src: DeviceBuffer, srcOffset: int, dst: DeviceBuffer, dstOffset: int, count: int): bool {
+    if (count == 0) return true
+    // ncclAllGather(send, recv, sendcount, ncclFloat32, comm, stream)
+    val result = ablaUnsafeCallI32PointerI64I64I64I64Pointer(this.allGatherAt, nativePointerFromAddress(src.handle + srcOffset),
+        dst.handle + dstOffset, count, NCCL_FLOAT32, this.comm, nativePointerFromAddress(backend.nativeStream()))
+    if (result != 0) ncclError = "ncclAllGather failed: ${nativeCString(nativePointerFromAddress(ablaUnsafeCallI64I32(this.errorAt, result)))}"
+    result == 0
+}
+
+// The sum across the ranks of world * `count` floats at (src, srcOffset); rank r gets its part (floats r * count ..)
+// at (dst, dstOffset).
+trusted fun Nccl.sumScatter(var backend: Backend, src: DeviceBuffer, srcOffset: int, dst: DeviceBuffer, dstOffset: int, count: int): bool {
+    if (count == 0) return true
+    // ncclReduceScatter(send, recv, recvcount, ncclFloat32, ncclSum, comm, stream)
+    val result = ablaUnsafeCallI32PointerI64I64I32PointerPointerPointer(this.reduceScatterAt, nativePointerFromAddress(src.handle + srcOffset),
+        dst.handle + dstOffset, count, NCCL_FLOAT32, nativePointerFromAddress(NCCL_SUM), nativePointerFromAddress(this.comm),
+        nativePointerFromAddress(backend.nativeStream()))
+    if (result != 0) ncclError = "ncclReduceScatter failed: ${nativeCString(nativePointerFromAddress(ablaUnsafeCallI64I32(this.errorAt, result)))}"
     result == 0
 }
 

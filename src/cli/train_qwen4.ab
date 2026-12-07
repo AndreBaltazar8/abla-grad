@@ -15,7 +15,7 @@ import "../train/nccl.ab"
 private trusted fun q4TokenAt(base: int, index: int): int = ablaUnsafeLoadU32(nativePointerFromAddress(base + index * 4))
 
 trusted fun trainQwen4(platform: Platform, initPath: string, tokensPath: string, steps: int, batch: int, seq: int, lr: f64, wd: f64,
-    tensorCores: bool, savePath: string, bf16Moments: bool, rank: int, world: int, ncclId: string): int {
+    tensorCores: bool, savePath: string, bf16Moments: bool, rank: int, world: int, ncclId: string, shard: bool): int {
     val configured = q4TrainConfig(initPath, batch, seq)
     if (configured == null) {
         println("train: ${q4TrainLastError()}")
@@ -29,10 +29,14 @@ trusted fun trainQwen4(platform: Platform, initPath: string, tokensPath: string,
         return 1
     }
     var backend = platform.createBackend(rank) ?? return 1
-    val created = q4TrainModelCreate(backend, config, tensorCores, bf16Moments)
+    if (shard && config.tied) {
+        println("train: --shard 1 needs an untied output projection")
+        return 1
+    }
+    val created = q4TrainModelCreate(backend, config, tensorCores, bf16Moments, if (shard) world else 0)
     if (created == null) println("train: ${q4TrainLastError()} ${platform.lastDiagnostic()}")
     var model = move(created) ?? return 1
-    if (!model.load(backend, initPath, mapper)) {
+    if (!model.load(backend, initPath, mapper, rank)) {
         println("train: ${q4TrainLastError()} ${platform.lastDiagnostic()}")
         return 1
     }
@@ -69,12 +73,12 @@ trusted fun trainQwen4(platform: Platform, initPath: string, tokensPath: string,
         if (rank == 0) println("step $step loss $loss (${f64FromInt(nanos) / 1000000.0} ms)")
     }
     if (steps > 1) eprintln("train: ${f64FromInt(total) / 1000000.0 / f64FromInt(steps - 1)} ms a step after the first")
-    if (savePath != "" && rank == 0) {
-        if (!model.save(backend, initPath, savePath, mapper)) {
+    if (savePath != "" && (rank == 0 || shard)) {
+        if (!model.save(backend, initPath, savePath, mapper, rank == 0)) {
             println("train: ${q4TrainLastError()}")
             return 1
         }
-        eprintln("train: saved $savePath")
+        if (rank == 0) eprintln("train: saved $savePath")
     }
     mapper.unmap(data.address, data.size)
     0

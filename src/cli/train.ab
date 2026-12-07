@@ -22,7 +22,7 @@ import "train_qwen4.ab"
 import "abla/fs"
 
 private fun trainUsage(): int {
-    println("usage: abla-grad train --init WEIGHTS.bin --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X] [--save OUT] [--sample N] [--precision f32|bf16]\n       [--moments f32|bf16] [--recompute 1] [--tokens U32FILE] [--eval 1] [--export-gguf OUT.gguf]\n       [--world N --rank R --nccl-id FILE]   (data parallel: one process a GPU, tools/train-ranks.sh)")
+    println("usage: abla-grad train --init WEIGHTS.bin --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X] [--save OUT] [--sample N] [--precision f32|bf16]\n       [--moments f32|bf16] [--recompute 1] [--tokens U32FILE] [--eval 1] [--export-gguf OUT.gguf]\n       [--world N --rank R --nccl-id FILE]   (data parallel: one process a GPU, tools/train-ranks.sh)\n       [--shard 1]   (Qwen4: weights and optimizer state split across the ranks)")
     2
 }
 
@@ -51,6 +51,7 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
     var rank = 0
     var world = 1
     var ncclId = ""
+    var shard = false
     var i = 0
     while (i + 1 < args.size) {
         val flag = args[i]
@@ -74,6 +75,7 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
             "--rank" -> rank = value.parseInt() ?? -1
             "--world" -> world = value.parseInt() ?? 0
             "--nccl-id" -> ncclId = value
+            "--shard" -> shard = value == "1"
             else -> return trainUsage()
         }
         i += 2
@@ -99,7 +101,7 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
             return 1
         }
         return trainQwen4(platform, initPath, tokensPath, steps, batch, seq, lr, wd, precision == "bf16", savePath, moments == "bf16",
-            rank, world, ncclId)
+            rank, world, ncclId, shard)
     }
     var init = FileMapping(0, 0)
     var configured: TrainConfig? = null

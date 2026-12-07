@@ -282,6 +282,9 @@ resource class Q4TrainModel(
     val v: DeviceBuffer,
     val act: DeviceBuffer,
     val scr: DeviceBuffer,
+    val work: DeviceBuffer,
+    val master: DeviceBuffer,
+    val gradChunk: DeviceBuffer,
     val host: NativeByteBuffer,
     val expertCounts: array<int>,
     var step: int = 0,
@@ -292,7 +295,17 @@ resource class Q4TrainModel(
     // AdamW's moments as bf16 (half the memory)
     val bf16Moments: bool = false,
     // data parallelism: gradients summed across the ranks before each AdamW
-    var nccl: Nccl? = null
+    var nccl: Nccl? = null,
+    // sharded (ZeRO-3): the parameters are regions (the embedding, each layer, the tail) split into one chunk a rank;
+    // a rank keeps its chunks' master weights and moments (master), gathers a region into `work` before using it and
+    // after its backward gets its chunk's summed gradients (gradChunk) for AdamW. regionStart: byte offsets in the
+    // unsharded layout; chunk: floats a rank; masterAt: byte offsets in master.
+    val sharded: bool = false,
+    val regionStart: array<int> = [],
+    val regionFloats: array<int> = [],
+    val chunk: array<int> = [],
+    val masterAt: array<int> = [],
+    var current: int = 0
 )
 
 private fun q4Fail(message: string): Q4TrainModel? {
@@ -300,7 +313,7 @@ private fun q4Fail(message: string): Q4TrainModel? {
     null
 }
 
-fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool, bf16Moments: bool = false): Q4TrainModel? {
+fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool, bf16Moments: bool = false, shardWorld: int = 0): Q4TrainModel? {
     val D = c.dim
     val HD = c.hcDim()
     val H = c.heads
@@ -369,6 +382,32 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool, bf1
     val finalMix = addMixer(r, "final", "model.hyper_connection_mixer", c, false)
     val head = if (c.tied) embed else r.add("head", c.vocab * D, "lm_head.weight")
     val bytes = r.at
+    // regions and their chunks (sharded with shardWorld ranks)
+    val sharded = shardWorld > 0
+    val W = if (sharded) shardWorld else 1
+    val regionStart: array<int> = [embed]
+    for (lp in layers) regionStart.append(lp.start)
+    regionStart.append(tailStart)
+    val regionFloats: array<int> = []
+    val chunk: array<int> = []
+    val masterAt: array<int> = []
+    var masterBytes = 0
+    var largestPadded = 0
+    var largestChunk = 0
+    for (i in 0 until regionStart.size) {
+        val end = if (i + 1 < regionStart.size) regionStart[i + 1] else bytes
+        val floats = (end - regionStart[i]) / 4
+        // chunks of whole 64-float groups keep every rank's slice aligned
+        val per = (floats + W * 64 - 1) / (W * 64) * 64
+        regionFloats.append(floats)
+        chunk.append(per)
+        masterAt.append(masterBytes)
+        masterBytes = masterBytes + per * 4
+        if (per * W > largestPadded) largestPadded = per * W
+        if (per > largestChunk) largestChunk = per
+    }
+    val paramBytes = if (sharded) 256 else bytes
+    val stateBytes = if (sharded) masterBytes else bytes
 
     val N = c.rows()
     val NK = N * c.topK
@@ -409,12 +448,15 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool, bf1
         k.take(N * c.convDim()), k.take(c.batch * c.linValueHeads * Q4_GDN_CHUNK * c.linKeyDim * c.linValueDim),
         k.take(N * P), k.take(N * HD), k.take(N * HD), k.take(N * HD), k.take(N * D), k.take(N * HD), k.take(N * HD), k.take(N * HD), k.take(N * c.pleDim))
 
-    val params = allocateBuffer(backend, bytes, "parameters", { message -> q4Error = message }) ?? return null
+    val params = allocateBuffer(backend, paramBytes, "parameters", { message -> q4Error = message }) ?? return null
+    val work = allocateBuffer(backend, if (sharded) largestPadded * 4 else 256, "gathered region", { message -> q4Error = message }) ?? return null
+    val master = allocateBuffer(backend, if (sharded) masterBytes else 256, "master shard", { message -> q4Error = message }) ?? return null
+    val gradChunk = allocateBuffer(backend, if (sharded) largestChunk * 4 else 256, "gradient chunk", { message -> q4Error = message }) ?? return null
     val frozen = allocateBuffer(backend, if (fr.at > 0) fr.at else 256, "indexer weights", { message -> q4Error = message }) ?? return null
-    val gradEmbed = allocateBuffer(backend, c.vocab * D * 4, "embedding gradients", { message -> q4Error = message }) ?? return null
-    val gradTail = allocateBuffer(backend, bytes - tailStart, "output gradients", { message -> q4Error = message }) ?? return null
-    val gradLayer = allocateBuffer(backend, largestLayer, "layer gradients", { message -> q4Error = message }) ?? return null
-    val momentBytes = if (bf16Moments) bytes / 2 else bytes
+    val gradEmbed = allocateBuffer(backend, if (sharded) chunk[0] * W * 4 else c.vocab * D * 4, "embedding gradients", { message -> q4Error = message }) ?? return null
+    val gradTail = allocateBuffer(backend, if (sharded) chunk[chunk.size - 1] * W * 4 else bytes - tailStart, "output gradients", { message -> q4Error = message }) ?? return null
+    val gradLayer = allocateBuffer(backend, if (sharded) largestPadded * 4 else largestLayer, "layer gradients", { message -> q4Error = message }) ?? return null
+    val momentBytes = if (bf16Moments) stateBytes / 2 else stateBytes
     val m = allocateBuffer(backend, momentBytes, "first moments", { message -> q4Error = message }) ?? return null
     val v = allocateBuffer(backend, momentBytes, "second moments", { message -> q4Error = message }) ?? return null
     val act = allocateBuffer(backend, a.at, "activations", { message -> q4Error = message }) ?? return null
@@ -425,7 +467,8 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool, bf1
     if (hostBytes < E * 4) hostBytes = E * 4
     var model = Q4TrainModel(c, TrainOps(tensorCores), bytes / 4, embed, layers, tailStart, finalMix, head, r.slots, rin, rfinal, la, fmix,
         logits, s, move(params), move(frozen), fr.slots, move(gradEmbed), move(gradTail), move(gradLayer), move(m), move(v), move(act), move(scr),
-        nativeByteBuffer(hostBytes), [], 0, 0.0, 0.0, 0.0, 1.0, bf16Moments)
+        move(work), move(master), move(gradChunk), nativeByteBuffer(hostBytes), [], 0, 0.0, 0.0, 0.0, 1.0, bf16Moments, null, sharded, regionStart,
+        regionFloats, chunk, masterAt)
     if (!trainFill(backend, model.m, 0, momentBytes / 4) || !trainFill(backend, model.v, 0, momentBytes / 4)) {
         return q4Fail("clearing the moments failed")
     }
@@ -433,9 +476,27 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool, bf1
 }
 
 // Fills the parameters from the checkpoint in `dir`.
-fun Q4TrainModel.load(var backend: Backend, dir: string, mapper: FileMapper): bool {
-    if (!hfLoadSlots(backend, dir, mapper, this.params, this.slots) ||
-        (this.frozenSlots.size > 0 && !hfLoadSlots(backend, dir, mapper, this.frozen, this.frozenSlots))) {
+fun Q4TrainModel.load(var backend: Backend, dir: string, mapper: FileMapper, rank: int = 0): bool {
+    if (this.sharded) {
+        // region by region into work, keeping this rank's chunk
+        for (r in 0 until this.regionStart.size) {
+            val start = this.regionStart[r]
+            val end = start + this.regionFloats[r] * 4
+            val slots: array<HfSlot> = []
+            for (slot in this.slots) if (slot.offset >= start && slot.offset < end) slots.append(HfSlot(slot.name, slot.offset - start, slot.count))
+            val n = this.chunk[r]
+            if (!trainFill(backend, this.work, 0, this.work.bytes / 4) || !hfLoadSlots(backend, dir, mapper, this.work, slots) ||
+                !trainCopy(backend, this.work, rank * n * 4, this.master, this.masterAt[r], n)) {
+                q4Error = "loading region $r: ${hfLastError()}"
+                return false
+            }
+        }
+    } else if (!hfLoadSlots(backend, dir, mapper, this.params, this.slots)) {
+        q4Error = hfLastError()
+        return false
+    }
+    if (
+this.frozenSlots.size > 0 && !hfLoadSlots(backend, dir, mapper, this.frozen, this.frozenSlots)) {
         q4Error = hfLastError()
         return false
     }
@@ -454,6 +515,24 @@ fun Q4TrainModel.load(var backend: Backend, dir: string, mapper: FileMapper): bo
 // ---- helpers
 
 private fun Q4TrainModel.n1(var backend: Backend, kernel: string, args: KernelArgs, count: int): bool = backend.launch(kernel, args, [count])
+
+// the buffer holding the weights in use, and a weight's offset in it: the parameters, or (sharded) the gathered region
+private fun Q4TrainModel.pbuf(): borrow(this) DeviceBuffer = if (this.sharded) this.work else this.params
+private fun Q4TrainModel.po(offset: int): int = if (this.sharded) offset - this.current else offset
+
+private fun Q4TrainModel.regionOf(start: int): int {
+    for (i in 0 until this.regionStart.size) if (this.regionStart[i] == start) return i
+    -1
+}
+
+// (sharded) region r's weights, every rank's chunk, into work
+private fun Q4TrainModel.gather(var backend: Backend, r: int): bool {
+    if (!this.sharded) return true
+    this.current = this.regionStart[r]
+    val group = this.nccl
+    if (group != null) return group.gather(backend, this.master, this.masterAt[r], this.work, 0, this.chunk[r])
+    trainCopy(backend, this.master, this.masterAt[r], this.work, 0, this.chunk[r])
+}
 
 private fun Q4TrainModel.rope(var backend: Backend, src: DeviceBuffer, srcOffset: int, dst: DeviceBuffer, dstOffset: int, heads: int,
     rotate: int, toHeads: bool): bool {
@@ -483,6 +562,7 @@ private trusted fun Q4TrainModel.dumpGrads(var backend: Backend, offset: int, gr
 }
 
 private fun Q4TrainModel.adamw(var backend: Backend, offset: int, grads: DeviceBuffer, gradOffset: int, count: int): bool {
+    if (this.sharded) return this.adamwShard(backend, offset, grads)
     val group = this.nccl
     var world = 1
     if (group != null) {
@@ -506,14 +586,14 @@ private fun Q4TrainModel.mixFwd(var backend: Backend, res: int, w: Q4Mixer, x: Q
     val HD = c.hcDim()
     val R = c.lowRank
     val inv = f64ToF32(1.0 / f64FromInt(c.hc))
-    var ok = trainNormFwd(backend, this.act, res, this.params, w.norm, this.act, x.xn, this.act, x.rstd, N * c.hc, c.dim, c.eps, c.hc, 1.0)
-    ok = ok && this.ops.linear(backend, this.act, x.xn, this.params, w.down, this.act, x.lo, N, HD, R, false, inv)
+    var ok = trainNormFwd(backend, this.act, res, this.pbuf(), this.po(w.norm), this.act, x.xn, this.act, x.rstd, N * c.hc, c.dim, c.eps, c.hc, 1.0)
+    ok = ok && this.ops.linear(backend, this.act, x.xn, this.pbuf(), this.po(w.down), this.act, x.lo, N, HD, R, false, inv)
     ok = ok && this.n1(backend, "q4t_silu_fwd", kernelArgs().pointer(this.act, x.lo).pointer(this.act, x.s).u64(N * R), N * R)
-    ok = ok && this.ops.linear(backend, this.act, x.s, this.params, w.up, this.act, x.g, N, R, HD, false)
+    ok = ok && this.ops.linear(backend, this.act, x.s, this.pbuf(), this.po(w.up), this.act, x.g, N, R, HD, false)
     ok = ok && this.n1(backend, "q4t_hc_mix_fwd",
         kernelArgs().pointer(this.act, x.g).pointer(this.act, x.xn).pointer(this.act, x.mixed).u32(N).u32(c.hc).u32(c.dim), N * c.dim)
     if (w.inject >= 0) {
-        ok = ok && this.ops.linear(backend, this.act, x.xn, this.params, w.inject, this.act, x.inj, N, HD, c.hc, false, inv)
+        ok = ok && this.ops.linear(backend, this.act, x.xn, this.pbuf(), this.po(w.inject), this.act, x.inj, N, HD, c.hc, false, inv)
         ok = ok && this.n1(backend, "q4t_inject_fwd", kernelArgs().pointer(this.act, x.inj).u64(N * c.hc), N * c.hc)
     }
     ok
@@ -530,17 +610,17 @@ private fun Q4TrainModel.mixBwd(var backend: Backend, res: int, w: Q4Mixer, x: Q
     val inv = f64ToF32(1.0 / f64FromInt(c.hc))
     var ok = this.n1(backend, "q4t_hc_mix_bwd", kernelArgs().pointer(this.scr, s.dmixed).pointer(this.act, x.g).pointer(this.act, x.xn)
         .pointer(this.scr, s.dxn).pointer(this.scr, s.du).u32(N).u32(c.hc).u32(c.dim), N * HD)
-    ok = ok && this.ops.linearBack(backend, this.scr, s.du, this.act, x.s, this.params, w.up, grads, w.up - gradBase, this.scr, s.ds, N, R, HD, false)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.du, this.act, x.s, this.pbuf(), this.po(w.up), grads, w.up - gradBase, this.scr, s.ds, N, R, HD, false)
     ok = ok && this.n1(backend, "q4t_silu_bwd", kernelArgs().pointer(this.scr, s.ds).pointer(this.act, x.lo).pointer(this.scr, s.dlo)
         .u64(N * R).f32(inv), N * R)
-    ok = ok && this.ops.linearBack(backend, this.scr, s.dlo, this.act, x.xn, this.params, w.down, grads, w.down - gradBase, this.scr, s.dxn, N, HD, R, true)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dlo, this.act, x.xn, this.pbuf(), this.po(w.down), grads, w.down - gradBase, this.scr, s.dxn, N, HD, R, true)
     if (w.inject >= 0) {
         ok = ok && this.n1(backend, "q4t_inject_bwd", kernelArgs().pointer(this.scr, s.dinj).pointer(this.act, x.inj).pointer(this.scr, s.dv)
             .u64(N * c.hc).f32(inv), N * c.hc)
-        ok = ok && this.ops.linearBack(backend, this.scr, s.dv, this.act, x.xn, this.params, w.inject, grads, w.inject - gradBase, this.scr, s.dxn,
+        ok = ok && this.ops.linearBack(backend, this.scr, s.dv, this.act, x.xn, this.pbuf(), this.po(w.inject), grads, w.inject - gradBase, this.scr, s.dxn,
             N, HD, c.hc, true)
     }
-    ok && trainNormBwd(backend, this.scr, s.dxn, this.act, res, this.params, w.norm, this.act, x.rstd, this.scr, s.dR, grads, w.norm - gradBase,
+    ok && trainNormBwd(backend, this.scr, s.dxn, this.act, res, this.pbuf(), this.po(w.norm), this.act, x.rstd, this.scr, s.dR, grads, w.norm - gradBase,
         N * c.hc, c.dim, c.hc, 1.0)
 }
 
@@ -576,15 +656,15 @@ private fun Q4TrainModel.attnFwd(var backend: Backend, l: int): bool {
     val a = this.la
     val s = this.s
     val x = a.a.mixed
-    var ok = this.ops.linear(backend, this.act, x, this.params, p.q, this.act, a.qg, N, D, 2 * QD, false)
+    var ok = this.ops.linear(backend, this.act, x, this.pbuf(), this.po(p.q), this.act, a.qg, N, D, 2 * QD, false)
     ok = ok && this.n1(backend, "q4t_split_qgate", kernelArgs().pointer(this.act, a.qg).pointer(this.act, a.qraw).pointer(this.act, a.gate)
         .u32(N).u32(H).u32(hd).u32(0), N * QD)
-    ok = ok && trainNormFwd(backend, this.act, a.qraw, this.params, p.qNorm, this.scr, s.dq, this.act, a.rq, N * H, hd, c.eps, 1, 1.0)
-    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.k, this.act, a.kraw, N, D, KD, false)
-    ok = ok && trainNormFwd(backend, this.act, a.kraw, this.params, p.kNorm, this.scr, s.dk, this.act, a.rk, N * KV, hd, c.eps, 1, 1.0)
+    ok = ok && trainNormFwd(backend, this.act, a.qraw, this.pbuf(), this.po(p.qNorm), this.scr, s.dq, this.act, a.rq, N * H, hd, c.eps, 1, 1.0)
+    ok = ok && this.ops.linear(backend, this.act, x, this.pbuf(), this.po(p.k), this.act, a.kraw, N, D, KD, false)
+    ok = ok && trainNormFwd(backend, this.act, a.kraw, this.pbuf(), this.po(p.kNorm), this.scr, s.dk, this.act, a.rk, N * KV, hd, c.eps, 1, 1.0)
     ok = ok && this.rope(backend, this.scr, s.dq, this.act, a.qh, H, 1, true)
     ok = ok && this.rope(backend, this.scr, s.dk, this.act, a.kh, KV, 1, true)
-    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.v, this.scr, s.dvr, N, D, KD, false)
+    ok = ok && this.ops.linear(backend, this.act, x, this.pbuf(), this.po(p.v), this.scr, s.dvr, N, D, KD, false)
     ok = ok && this.rope(backend, this.scr, s.dvr, this.act, a.vh, KV, 0, true)
     ok = ok && this.ops.gemm(backend, this.act, a.qh, this.act, a.kh, this.act, a.p, T, T, hd, hd, hd, T, false, true,
         f64ToF32(1.0 / sqrt(f64FromInt(hd))), 0.0, bh, T * hd, T * hd, T * T, 1, H / KV)
@@ -599,7 +679,7 @@ private fun Q4TrainModel.attnFwd(var backend: Backend, l: int): bool {
     ok = ok && this.rope(backend, this.scr, s.doh, this.act, a.o, H, 0, false)
     ok = ok && this.n1(backend, "q4t_out_gate_fwd", kernelArgs().pointer(this.act, a.o).pointer(this.act, a.gate).pointer(this.act, a.ga)
         .u64(N * QD), N * QD)
-    ok && this.ops.linear(backend, this.act, a.ga, this.params, p.o, this.act, a.outA, N, QD, D, false)
+    ok && this.ops.linear(backend, this.act, a.ga, this.pbuf(), this.po(p.o), this.act, a.outA, N, QD, D, false)
 }
 
 // from s.dout to s.dmixed
@@ -622,7 +702,7 @@ private fun Q4TrainModel.attnBwd(var backend: Backend, l: int): bool {
     val s = this.s
     val x = a.a.mixed
     val scale = f64ToF32(1.0 / sqrt(f64FromInt(hd)))
-    var ok = this.ops.linearBack(backend, this.scr, s.dout, this.act, a.ga, this.params, p.o, this.gradLayer, p.o - o, this.scr, s.da, N, QD, D, false)
+    var ok = this.ops.linearBack(backend, this.scr, s.dout, this.act, a.ga, this.pbuf(), this.po(p.o), this.gradLayer, p.o - o, this.scr, s.da, N, QD, D, false)
     ok = ok && this.n1(backend, "q4t_out_gate_bwd", kernelArgs().pointer(this.scr, s.da).pointer(this.act, a.o).pointer(this.act, a.gate)
         .pointer(this.scr, s.dO).pointer(this.scr, s.dgate).u64(N * QD), N * QD)
     ok = ok && this.rope(backend, this.scr, s.dO, this.scr, s.doh, H, 0, true)
@@ -645,15 +725,15 @@ private fun Q4TrainModel.attnBwd(var backend: Backend, l: int): bool {
     ok = ok && this.rope(backend, this.scr, s.dkh, this.scr, s.dk, KV, -1, false)
     ok = ok && this.rope(backend, this.scr, s.dvh, this.scr, s.dvr, KV, 0, false)
     ok = ok && trainFill(backend, this.scr, s.dqr, N * QD) && trainFill(backend, this.scr, s.dkr, N * KD)
-    ok = ok && trainNormBwd(backend, this.scr, s.dq, this.act, a.qraw, this.params, p.qNorm, this.act, a.rq, this.scr, s.dqr, this.gradLayer, p.qNorm - o,
+    ok = ok && trainNormBwd(backend, this.scr, s.dq, this.act, a.qraw, this.pbuf(), this.po(p.qNorm), this.act, a.rq, this.scr, s.dqr, this.gradLayer, p.qNorm - o,
         N * H, hd, 1, 1.0)
-    ok = ok && trainNormBwd(backend, this.scr, s.dk, this.act, a.kraw, this.params, p.kNorm, this.act, a.rk, this.scr, s.dkr, this.gradLayer, p.kNorm - o,
+    ok = ok && trainNormBwd(backend, this.scr, s.dk, this.act, a.kraw, this.pbuf(), this.po(p.kNorm), this.act, a.rk, this.scr, s.dkr, this.gradLayer, p.kNorm - o,
         N * KV, hd, 1, 1.0)
     ok = ok && this.n1(backend, "q4t_split_qgate", kernelArgs().pointer(this.scr, s.dqg).pointer(this.scr, s.dqr).pointer(this.scr, s.dgate)
         .u32(N).u32(H).u32(hd).u32(1), N * QD)
-    ok = ok && this.ops.linearBack(backend, this.scr, s.dqg, this.act, x, this.params, p.q, this.gradLayer, p.q - o, this.scr, s.dmixed, N, D, 2 * QD, false)
-    ok = ok && this.ops.linearBack(backend, this.scr, s.dkr, this.act, x, this.params, p.k, this.gradLayer, p.k - o, this.scr, s.dmixed, N, D, KD, true)
-    ok && this.ops.linearBack(backend, this.scr, s.dvr, this.act, x, this.params, p.v, this.gradLayer, p.v - o, this.scr, s.dmixed, N, D, KD, true)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dqg, this.act, x, this.pbuf(), this.po(p.q), this.gradLayer, p.q - o, this.scr, s.dmixed, N, D, 2 * QD, false)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dkr, this.act, x, this.pbuf(), this.po(p.k), this.gradLayer, p.k - o, this.scr, s.dmixed, N, D, KD, true)
+    ok && this.ops.linearBack(backend, this.scr, s.dvr, this.act, x, this.pbuf(), this.po(p.v), this.gradLayer, p.v - o, this.scr, s.dmixed, N, D, KD, true)
 }
 
 // ---- MoE with a sigmoid-gated shared expert, on the MLP mixer's output
@@ -669,7 +749,7 @@ private trusted fun Q4TrainModel.moeFwd(var backend: Backend, l: int): bool {
     val p = this.layers[l].moe
     val a = this.la
     val x = a.b.mixed
-    var ok = this.ops.linear(backend, this.act, x, this.params, p.router, this.act, a.rp, N, D, E, false)
+    var ok = this.ops.linear(backend, this.act, x, this.pbuf(), this.po(p.router), this.act, a.rp, N, D, E, false)
     ok = ok && this.n1(backend, "train_moe_route", kernelArgs().pointer(this.act, a.rp).pointer(this.act, a.topIdx).pointer(this.act, a.topW)
         .u32(N).u32(E).u32(K), N)
     ok = ok && this.n1(backend, "train_moe_assign", kernelArgs().pointer(this.act, a.topIdx).pointer(this.act, a.cnt).pointer(this.act, a.offs)
@@ -684,8 +764,8 @@ private trusted fun Q4TrainModel.moeFwd(var backend: Backend, l: int): bool {
     var row = 0
     for (e in 0 until E) {
         val n = this.expertCounts[e]
-        ok = ok && this.ops.linear(backend, this.act, a.xg + row * D * 4, this.params, p.w1 + e * F * D * 4, this.act, a.h1 + row * F * 4, n, D, F, false)
-        ok = ok && this.ops.linear(backend, this.act, a.xg + row * D * 4, this.params, p.w3 + e * F * D * 4, this.act, a.h3 + row * F * 4, n, D, F, false)
+        ok = ok && this.ops.linear(backend, this.act, a.xg + row * D * 4, this.pbuf(), this.po(p.w1 + e * F * D * 4), this.act, a.h1 + row * F * 4, n, D, F, false)
+        ok = ok && this.ops.linear(backend, this.act, a.xg + row * D * 4, this.pbuf(), this.po(p.w3 + e * F * D * 4), this.act, a.h3 + row * F * 4, n, D, F, false)
         row = row + n
     }
     ok = ok && this.n1(backend, "train_swiglu_fwd", kernelArgs().pointer(this.act, a.h1).pointer(this.act, a.h3).pointer(this.act, a.hg)
@@ -693,19 +773,19 @@ private trusted fun Q4TrainModel.moeFwd(var backend: Backend, l: int): bool {
     row = 0
     for (e in 0 until E) {
         val n = this.expertCounts[e]
-        ok = ok && this.ops.linear(backend, this.act, a.hg + row * F * 4, this.params, p.w2 + e * D * F * 4, this.act, a.yg + row * D * 4, n, F, D, false)
+        ok = ok && this.ops.linear(backend, this.act, a.hg + row * F * 4, this.pbuf(), this.po(p.w2 + e * D * F * 4), this.act, a.yg + row * D * 4, n, F, D, false)
         row = row + n
     }
     ok = ok && trainFill(backend, this.act, a.outB, N * D)
     ok = ok && this.n1(backend, "train_moe_combine", kernelArgs().pointer(this.act, a.yg).pointer(this.act, a.topW).pointer(this.act, a.pos)
         .pointer(this.act, a.outB).u32(N).u32(K).u32(D), N * D)
     // the shared expert, gated by sigmoid(x . s_gate)
-    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.s1, this.act, a.sh1, N, D, Fs, false)
-    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.s3, this.act, a.sh3, N, D, Fs, false)
+    ok = ok && this.ops.linear(backend, this.act, x, this.pbuf(), this.po(p.s1), this.act, a.sh1, N, D, Fs, false)
+    ok = ok && this.ops.linear(backend, this.act, x, this.pbuf(), this.po(p.s3), this.act, a.sh3, N, D, Fs, false)
     ok = ok && this.n1(backend, "train_swiglu_fwd", kernelArgs().pointer(this.act, a.sh1).pointer(this.act, a.sh3).pointer(this.act, a.shg)
         .u64(N * Fs), N * Fs)
-    ok = ok && this.ops.linear(backend, this.act, a.shg, this.params, p.s2, this.act, a.shOut, N, Fs, D, false)
-    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.sGate, this.act, a.sGate, N, D, 1, false)
+    ok = ok && this.ops.linear(backend, this.act, a.shg, this.pbuf(), this.po(p.s2), this.act, a.shOut, N, Fs, D, false)
+    ok = ok && this.ops.linear(backend, this.act, x, this.pbuf(), this.po(p.sGate), this.act, a.sGate, N, D, 1, false)
     ok && this.n1(backend, "q4t_shared_add", kernelArgs().pointer(this.act, a.sGate).pointer(this.act, a.shOut).pointer(this.act, a.outB)
         .u32(N).u32(D), N * D)
 }
@@ -731,7 +811,7 @@ private fun Q4TrainModel.moeBwd(var backend: Backend, l: int): bool {
     for (e in 0 until E) {
         val n = this.expertCounts[e]
         val w2 = p.w2 + e * D * F * 4
-        ok = ok && this.ops.linearBack(backend, this.scr, s.dyg + row * D * 4, this.act, a.hg + row * F * 4, this.params, w2, this.gradLayer, w2 - o,
+        ok = ok && this.ops.linearBack(backend, this.scr, s.dyg + row * D * 4, this.act, a.hg + row * F * 4, this.pbuf(), this.po(w2), this.gradLayer, w2 - o,
             this.scr, s.dhg + row * F * 4, n, F, D, false)
         row = row + n
     }
@@ -742,9 +822,9 @@ private fun Q4TrainModel.moeBwd(var backend: Backend, l: int): bool {
         val n = this.expertCounts[e]
         val w1 = p.w1 + e * F * D * 4
         val w3 = p.w3 + e * F * D * 4
-        ok = ok && this.ops.linearBack(backend, this.scr, s.dh1 + row * F * 4, this.act, a.xg + row * D * 4, this.params, w1, this.gradLayer, w1 - o,
+        ok = ok && this.ops.linearBack(backend, this.scr, s.dh1 + row * F * 4, this.act, a.xg + row * D * 4, this.pbuf(), this.po(w1), this.gradLayer, w1 - o,
             this.scr, s.dxg + row * D * 4, n, D, F, false)
-        ok = ok && this.ops.linearBack(backend, this.scr, s.dh3 + row * F * 4, this.act, a.xg + row * D * 4, this.params, w3, this.gradLayer, w3 - o,
+        ok = ok && this.ops.linearBack(backend, this.scr, s.dh3 + row * F * 4, this.act, a.xg + row * D * 4, this.pbuf(), this.po(w3), this.gradLayer, w3 - o,
             this.scr, s.dxg + row * D * 4, n, D, F, true)
         row = row + n
     }
@@ -752,16 +832,16 @@ private fun Q4TrainModel.moeBwd(var backend: Backend, l: int): bool {
         .u32(N).u32(K).u32(D), N * D)
     ok = ok && this.n1(backend, "train_moe_route_bwd", kernelArgs().pointer(this.act, a.rp).pointer(this.act, a.topIdx).pointer(this.act, a.topW)
         .pointer(this.scr, s.dtopW).pointer(this.scr, s.dlog).u32(N).u32(E).u32(K), N)
-    ok = ok && this.ops.linearBack(backend, this.scr, s.dlog, this.act, x, this.params, p.router, this.gradLayer, p.router - o, this.scr, s.dmixed, N, D, E, true)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dlog, this.act, x, this.pbuf(), this.po(p.router), this.gradLayer, p.router - o, this.scr, s.dmixed, N, D, E, true)
     // the shared expert and its gate
     ok = ok && backend.launch("q4t_shared_bwd", kernelArgs().pointer(this.scr, s.dout).pointer(this.act, a.sGate).pointer(this.act, a.shOut)
         .pointer(this.scr, s.dshOut).pointer(this.scr, s.dsg).u32(D), [N])
-    ok = ok && this.ops.linearBack(backend, this.scr, s.dshOut, this.act, a.shg, this.params, p.s2, this.gradLayer, p.s2 - o, this.scr, s.dshg, N, Fs, D, false)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dshOut, this.act, a.shg, this.pbuf(), this.po(p.s2), this.gradLayer, p.s2 - o, this.scr, s.dshg, N, Fs, D, false)
     ok = ok && this.n1(backend, "train_swiglu_bwd", kernelArgs().pointer(this.scr, s.dshg).pointer(this.act, a.sh1).pointer(this.act, a.sh3)
         .pointer(this.scr, s.dsh1).pointer(this.scr, s.dsh3).u64(N * Fs), N * Fs)
-    ok = ok && this.ops.linearBack(backend, this.scr, s.dsh1, this.act, x, this.params, p.s1, this.gradLayer, p.s1 - o, this.scr, s.dmixed, N, D, Fs, true)
-    ok = ok && this.ops.linearBack(backend, this.scr, s.dsh3, this.act, x, this.params, p.s3, this.gradLayer, p.s3 - o, this.scr, s.dmixed, N, D, Fs, true)
-    ok && this.ops.linearBack(backend, this.scr, s.dsg, this.act, x, this.params, p.sGate, this.gradLayer, p.sGate - o, this.scr, s.dmixed, N, D, 1, true)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dsh1, this.act, x, this.pbuf(), this.po(p.s1), this.gradLayer, p.s1 - o, this.scr, s.dmixed, N, D, Fs, true)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dsh3, this.act, x, this.pbuf(), this.po(p.s3), this.gradLayer, p.s3 - o, this.scr, s.dmixed, N, D, Fs, true)
+    ok && this.ops.linearBack(backend, this.scr, s.dsg, this.act, x, this.pbuf(), this.po(p.sGate), this.gradLayer, p.sGate - o, this.scr, s.dmixed, N, D, 1, true)
 }
 
 // ---- layers and the step
@@ -787,7 +867,7 @@ private fun Q4TrainModel.layerFwd(var backend: Backend, l: int): bool {
 private fun Q4TrainModel.layerBwd(var backend: Backend, l: int): bool {
     val lp = this.layers[l]
     val a = this.la
-    var ok = trainFill(backend, this.gradLayer, 0, lp.bytes / 4)
+    var ok = trainFill(backend, this.gradLayer, 0, if (this.sharded) this.gradLayer.bytes / 4 else lp.bytes / 4)
     ok = ok && this.combineBwd(backend, a.b.inj, a.outB)
     ok = ok && this.moeBwd(backend, l)
     ok = ok && this.mixBwd(backend, a.rb, lp.mlpMix, a.b, this.gradLayer, lp.start)
@@ -803,16 +883,18 @@ private fun Q4TrainModel.forward(var backend: Backend): bool {
     val N = c.rows()
     val D = c.dim
     val s = this.s
-    var ok = backend.launch("train_embed_fwd", kernelArgs().pointer(this.scr, s.tokens).pointer(this.params, this.embed).pointer(this.scr, s.x)
+    var ok = this.gather(backend, 0)
+    ok = ok && backend.launch("train_embed_fwd", kernelArgs().pointer(this.scr, s.tokens).pointer(this.pbuf(), this.po(this.embed)).pointer(this.scr, s.x)
         .u32(N).u32(D), [N * D])
     ok = ok && this.n1(backend, "q4t_stream_repeat", kernelArgs().pointer(this.scr, s.x).pointer(this.act, this.rin[0]).u32(N).u32(c.hc).u32(D),
         N * c.hcDim())
     for (l in 0 until c.layers) {
-        ok = ok && this.layerFwd(backend, l)
+        ok = ok && this.gather(backend, l + 1) && this.layerFwd(backend, l)
         if (!ok) return false
     }
+    ok = ok && this.gather(backend, c.layers + 1)
     ok = ok && this.mixFwd(backend, this.rfinal, this.finalMix, this.fmix)
-    ok = ok && this.ops.linear(backend, this.act, this.fmix.mixed, this.params, this.head, this.act, this.logits, N, D, c.vocab, false)
+    ok = ok && this.ops.linear(backend, this.act, this.fmix.mixed, this.pbuf(), this.po(this.head), this.act, this.logits, N, D, c.vocab, false)
     ok && backend.launch("train_xent", kernelArgs().pointer(this.act, this.logits).pointer(this.scr, s.targets).pointer(this.scr, s.dlogits)
         .pointer(this.scr, s.loss).u32(c.vocab).u32(N), [N])
 }
@@ -823,13 +905,13 @@ private fun Q4TrainModel.backward(var backend: Backend): bool {
     val D = c.dim
     val s = this.s
     val tailFloats = (this.paramCount * 4 - this.tailStart) / 4
-    var ok = trainFill(backend, this.gradEmbed, 0, c.vocab * D) && trainFill(backend, this.gradTail, 0, tailFloats)
+    var ok = trainFill(backend, this.gradEmbed, 0, this.gradEmbed.bytes / 4) && trainFill(backend, this.gradTail, 0, this.gradTail.bytes / 4)
     // the head, then the final mixer into dR
     if (c.tied) {
-        ok = ok && this.ops.linearBack(backend, this.scr, s.dlogits, this.act, this.fmix.mixed, this.params, this.head, this.gradEmbed, 0,
+        ok = ok && this.ops.linearBack(backend, this.scr, s.dlogits, this.act, this.fmix.mixed, this.pbuf(), this.po(this.head), this.gradEmbed, 0,
             this.scr, s.dmixed, N, D, c.vocab, false)
     } else {
-        ok = ok && this.ops.linearBack(backend, this.scr, s.dlogits, this.act, this.fmix.mixed, this.params, this.head, this.gradTail,
+        ok = ok && this.ops.linearBack(backend, this.scr, s.dlogits, this.act, this.fmix.mixed, this.pbuf(), this.po(this.head), this.gradTail,
             this.head - this.tailStart, this.scr, s.dmixed, N, D, c.vocab, false)
     }
     ok = ok && trainFill(backend, this.scr, s.dR, N * c.hcDim())
@@ -837,10 +919,11 @@ private fun Q4TrainModel.backward(var backend: Backend): bool {
     ok = ok && this.adamw(backend, this.tailStart, this.gradTail, 0, tailFloats)
     var l = c.layers - 1
     while (ok && l >= 0) {
-        ok = this.layerFwd(backend, l) && this.layerBwd(backend, l)
+        ok = this.gather(backend, l + 1) && this.layerFwd(backend, l) && this.layerBwd(backend, l)
         l = l - 1
     }
     // the embedding fed every stream
+    ok = ok && this.gather(backend, 0)
     ok = ok && this.n1(backend, "q4t_stream_sum", kernelArgs().pointer(this.scr, s.dR).pointer(this.scr, s.x).u32(N).u32(c.hc).u32(D), N * D)
     ok = ok && backend.launch("train_embed_bwd", kernelArgs().pointer(this.scr, s.tokens).pointer(this.scr, s.x).pointer(this.gradEmbed, 0)
         .u32(N).u32(D), [N * D])
@@ -914,24 +997,24 @@ private fun Q4TrainModel.linFwd(var backend: Backend, l: int): bool {
     val p = this.layers[l].lin
     val a = this.la
     val x = a.a.mixed
-    var ok = this.ops.linear(backend, this.act, x, this.params, p.qkv, this.act, a.qkv, N, D, C, false)
-    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.z, this.act, a.z, N, D, c.linValue(), false)
-    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.b, this.act, a.bb, N, D, Hv, false)
-    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.a, this.act, a.aa, N, D, Hv, false)
-    ok = ok && this.n1(backend, "q4t_conv_fwd", kernelArgs().pointer(this.act, a.qkv).pointer(this.params, p.conv).pointer(this.act, a.pre)
+    var ok = this.ops.linear(backend, this.act, x, this.pbuf(), this.po(p.qkv), this.act, a.qkv, N, D, C, false)
+    ok = ok && this.ops.linear(backend, this.act, x, this.pbuf(), this.po(p.z), this.act, a.z, N, D, c.linValue(), false)
+    ok = ok && this.ops.linear(backend, this.act, x, this.pbuf(), this.po(p.b), this.act, a.bb, N, D, Hv, false)
+    ok = ok && this.ops.linear(backend, this.act, x, this.pbuf(), this.po(p.a), this.act, a.aa, N, D, Hv, false)
+    ok = ok && this.n1(backend, "q4t_conv_fwd", kernelArgs().pointer(this.act, a.qkv).pointer(this.pbuf(), this.po(p.conv)).pointer(this.act, a.pre)
         .pointer(this.act, a.yc).u32(N).u32(c.seq).u32(C).u32(c.convK).u32(1), N * C)
     ok = ok && backend.launch("q4t_l2norm_fwd", kernelArgs().pointer(this.act, a.yc).pointer(this.act, a.qn).pointer(this.act, a.rqn)
         .u32(Hk).u32(dk).u32(C).f32(f64ToF32(1.0 / sqrt(f64FromInt(dk)))), [N * Hk])
     ok = ok && backend.launch("q4t_l2norm_fwd", kernelArgs().pointer(this.act, a.yc + Kd * 4).pointer(this.act, a.kn).pointer(this.act, a.rkn)
         .u32(Hk).u32(dk).u32(C).f32(1.0), [N * Hk])
-    ok = ok && this.n1(backend, "q4t_gdn_gates_fwd", kernelArgs().pointer(this.act, a.bb).pointer(this.act, a.aa).pointer(this.params, p.aLog)
-        .pointer(this.params, p.dt).pointer(this.act, a.beta).pointer(this.act, a.gg).u32(N).u32(Hv), N * Hv)
+    ok = ok && this.n1(backend, "q4t_gdn_gates_fwd", kernelArgs().pointer(this.act, a.bb).pointer(this.act, a.aa).pointer(this.pbuf(), this.po(p.aLog))
+        .pointer(this.pbuf(), this.po(p.dt)).pointer(this.act, a.beta).pointer(this.act, a.gg).u32(N).u32(Hv), N * Hv)
     ok = ok && backend.launch("q4t_gdn_fwd", kernelArgs().pointer(this.act, a.qn).pointer(this.act, a.kn).pointer(this.act, a.yc + 2 * Kd * 4)
         .pointer(this.act, a.beta).pointer(this.act, a.gg).pointer(this.act, a.lo).pointer(this.act, a.states).u32(c.seq).u32(Hk).u32(Hv)
         .u32(dk).u32(dv).u32(C).u32(Q4_GDN_CHUNK), [c.batch * Hv])
-    ok = ok && backend.launch("q4t_gnorm_fwd", kernelArgs().pointer(this.act, a.lo).pointer(this.act, a.z).pointer(this.params, p.norm)
+    ok = ok && backend.launch("q4t_gnorm_fwd", kernelArgs().pointer(this.act, a.lo).pointer(this.act, a.z).pointer(this.pbuf(), this.po(p.norm))
         .pointer(this.act, a.yo).pointer(this.act, a.rg).u32(dv).f32(c.eps), [N * Hv])
-    ok && this.ops.linear(backend, this.act, a.yo, this.params, p.out, this.act, a.outA, N, c.linValue(), D, false)
+    ok && this.ops.linear(backend, this.act, a.yo, this.pbuf(), this.po(p.out), this.act, a.outA, N, c.linValue(), D, false)
 }
 
 // from s.dout to s.dmixed
@@ -952,9 +1035,9 @@ private fun Q4TrainModel.linBwd(var backend: Backend, l: int): bool {
     val a = this.la
     val s = this.s
     val x = a.a.mixed
-    var ok = this.ops.linearBack(backend, this.scr, s.dout, this.act, a.yo, this.params, p.out, this.gradLayer, p.out - o, this.scr, s.dyo, N, Vd, D, false)
+    var ok = this.ops.linearBack(backend, this.scr, s.dout, this.act, a.yo, this.pbuf(), this.po(p.out), this.gradLayer, p.out - o, this.scr, s.dyo, N, Vd, D, false)
     ok = ok && backend.launch("q4t_gnorm_bwd", kernelArgs().pointer(this.scr, s.dyo).pointer(this.act, a.lo).pointer(this.act, a.z)
-        .pointer(this.params, p.norm).pointer(this.act, a.rg).pointer(this.scr, s.dlo).pointer(this.scr, s.dz).pointer(this.gradLayer, p.norm - o)
+        .pointer(this.pbuf(), this.po(p.norm)).pointer(this.act, a.rg).pointer(this.scr, s.dlo).pointer(this.scr, s.dz).pointer(this.gradLayer, p.norm - o)
         .u32(dv), [N * Hv])
     ok = ok && backend.launch("q4t_gdn_bwd", kernelArgs().pointer(this.act, a.qn).pointer(this.act, a.kn).pointer(this.act, a.yc + 2 * Kd * 4)
         .pointer(this.act, a.beta).pointer(this.act, a.gg).pointer(this.scr, s.dlo).pointer(this.act, a.states).pointer(this.scr, s.work)
@@ -969,20 +1052,20 @@ private fun Q4TrainModel.linBwd(var backend: Backend, l: int): bool {
     ok = ok && backend.launch("q4t_l2norm_bwd", kernelArgs().pointer(this.scr, s.dkn).pointer(this.act, a.kn).pointer(this.act, a.rkn)
         .pointer(this.scr, s.dyc + Kd * 4).u32(Hk).u32(dk).u32(C).f32(1.0), [N * Hk])
     ok = ok && this.n1(backend, "q4t_gdn_gates_bwd", kernelArgs().pointer(this.scr, s.dbeta).pointer(this.scr, s.dgg).pointer(this.act, a.beta)
-        .pointer(this.act, a.aa).pointer(this.params, p.aLog).pointer(this.params, p.dt).pointer(this.scr, s.db).pointer(this.scr, s.dla).u32(N).u32(Hv),
+        .pointer(this.act, a.aa).pointer(this.pbuf(), this.po(p.aLog)).pointer(this.pbuf(), this.po(p.dt)).pointer(this.scr, s.db).pointer(this.scr, s.dla).u32(N).u32(Hv),
         N * Hv)
     ok = ok && backend.launch("q4t_gdn_gates_param_bwd", kernelArgs().pointer(this.scr, s.dgg).pointer(this.act, a.gg).pointer(this.scr, s.dla)
         .pointer(this.gradLayer, p.aLog - o).pointer(this.gradLayer, p.dt - o).u32(N).u32(Hv), [Hv])
     ok = ok && this.n1(backend, "q4t_silu_bwd", kernelArgs().pointer(this.scr, s.dyc).pointer(this.act, a.pre).pointer(this.scr, s.dpre)
         .u64(N * C).f32(1.0), N * C)
-    ok = ok && this.n1(backend, "q4t_conv_bwd_x", kernelArgs().pointer(this.scr, s.dpre).pointer(this.params, p.conv).pointer(this.scr, s.dqkv)
+    ok = ok && this.n1(backend, "q4t_conv_bwd_x", kernelArgs().pointer(this.scr, s.dpre).pointer(this.pbuf(), this.po(p.conv)).pointer(this.scr, s.dqkv)
         .u32(N).u32(c.seq).u32(C).u32(c.convK).u32(1), N * C)
     ok = ok && backend.launch("q4t_conv_bwd_w", kernelArgs().pointer(this.scr, s.dpre).pointer(this.act, a.qkv).pointer(this.gradLayer, p.conv - o)
         .u32(N).u32(c.seq).u32(C).u32(c.convK).u32(1), [C])
-    ok = ok && this.ops.linearBack(backend, this.scr, s.dqkv, this.act, x, this.params, p.qkv, this.gradLayer, p.qkv - o, this.scr, s.dmixed, N, D, C, false)
-    ok = ok && this.ops.linearBack(backend, this.scr, s.dz, this.act, x, this.params, p.z, this.gradLayer, p.z - o, this.scr, s.dmixed, N, D, Vd, true)
-    ok = ok && this.ops.linearBack(backend, this.scr, s.db, this.act, x, this.params, p.b, this.gradLayer, p.b - o, this.scr, s.dmixed, N, D, Hv, true)
-    ok && this.ops.linearBack(backend, this.scr, s.dla, this.act, x, this.params, p.a, this.gradLayer, p.a - o, this.scr, s.dmixed, N, D, Hv, true)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dqkv, this.act, x, this.pbuf(), this.po(p.qkv), this.gradLayer, p.qkv - o, this.scr, s.dmixed, N, D, C, false)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dz, this.act, x, this.pbuf(), this.po(p.z), this.gradLayer, p.z - o, this.scr, s.dmixed, N, D, Vd, true)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.db, this.act, x, this.pbuf(), this.po(p.b), this.gradLayer, p.b - o, this.scr, s.dmixed, N, D, Hv, true)
+    ok && this.ops.linearBack(backend, this.scr, s.dla, this.act, x, this.pbuf(), this.po(p.a), this.gradLayer, p.a - o, this.scr, s.dmixed, N, D, Hv, true)
 }
 
 // ---- PLE: rin[l] plus the gated n-gram values and their short conv, into ra
@@ -995,16 +1078,16 @@ private fun Q4TrainModel.pleFwd(var backend: Backend, l: int): bool {
     val p = this.layers[l].ple
     val a = this.la
     val s = this.s
-    var ok = this.n1(backend, "q4t_gather_rows", kernelArgs().pointer(this.params, p.table).pointer(this.scr, s.pleRowIds).pointer(this.act, a.e)
+    var ok = this.n1(backend, "q4t_gather_rows", kernelArgs().pointer(this.pbuf(), this.po(p.table)).pointer(this.scr, s.pleRowIds).pointer(this.act, a.e)
         .u32(N).u32(c.pleHeads).u32(c.pleHeadDim), N * c.pleDim)
-    ok = ok && this.ops.linear(backend, this.act, a.e, this.params, p.key, this.act, a.pkey, N, c.pleDim, HD, false)
-    ok = ok && trainNormFwd(backend, this.act, a.pkey, this.params, p.normKey, this.act, a.pkeyN, this.act, a.rpk, N * c.hc, D, c.eps, c.hc, 1.0)
-    ok = ok && this.ops.linear(backend, this.act, a.e, this.params, p.value, this.act, a.pvalue, N, c.pleDim, D, false)
-    ok = ok && trainNormFwd(backend, this.act, this.rin[l], this.params, p.normQuery, this.act, a.pqN, this.act, a.rpq, N * c.hc, D, c.eps, c.hc, 1.0)
+    ok = ok && this.ops.linear(backend, this.act, a.e, this.pbuf(), this.po(p.key), this.act, a.pkey, N, c.pleDim, HD, false)
+    ok = ok && trainNormFwd(backend, this.act, a.pkey, this.pbuf(), this.po(p.normKey), this.act, a.pkeyN, this.act, a.rpk, N * c.hc, D, c.eps, c.hc, 1.0)
+    ok = ok && this.ops.linear(backend, this.act, a.e, this.pbuf(), this.po(p.value), this.act, a.pvalue, N, c.pleDim, D, false)
+    ok = ok && trainNormFwd(backend, this.act, this.rin[l], this.pbuf(), this.po(p.normQuery), this.act, a.pqN, this.act, a.rpq, N * c.hc, D, c.eps, c.hc, 1.0)
     ok = ok && backend.launch("q4t_ple_gate_fwd", kernelArgs().pointer(this.act, a.pkeyN).pointer(this.act, a.pqN).pointer(this.act, a.pvalue)
         .pointer(this.act, a.graw).pointer(this.act, a.gv).u32(c.hc).u32(D), [N])
-    ok = ok && trainNormFwd(backend, this.act, a.gv, this.params, p.normConv, this.act, a.gvn, this.act, a.rpc, N * c.hc, D, c.eps, c.hc, 1.0)
-    ok = ok && this.n1(backend, "q4t_conv_fwd", kernelArgs().pointer(this.act, a.gvn).pointer(this.params, p.conv).pointer(this.act, a.cpre)
+    ok = ok && trainNormFwd(backend, this.act, a.gv, this.pbuf(), this.po(p.normConv), this.act, a.gvn, this.act, a.rpc, N * c.hc, D, c.eps, c.hc, 1.0)
+    ok = ok && this.n1(backend, "q4t_conv_fwd", kernelArgs().pointer(this.act, a.gvn).pointer(this.pbuf(), this.po(p.conv)).pointer(this.act, a.cpre)
         .pointer(this.act, a.cy).u32(N).u32(c.seq).u32(HD).u32(c.pleConvK).u32(c.ngram), N * HD)
     ok && this.n1(backend, "q4t_add3", kernelArgs().pointer(this.act, this.rin[l]).pointer(this.act, a.gv).pointer(this.act, a.cy)
         .pointer(this.act, a.ra).u64(N * HD), N * HD)
@@ -1023,31 +1106,44 @@ private fun Q4TrainModel.pleBwd(var backend: Backend, l: int): bool {
     val s = this.s
     var ok = this.n1(backend, "q4t_silu_bwd", kernelArgs().pointer(this.scr, s.dR).pointer(this.act, a.cpre).pointer(this.scr, s.dcpre)
         .u64(N * HD).f32(1.0), N * HD)
-    ok = ok && this.n1(backend, "q4t_conv_bwd_x", kernelArgs().pointer(this.scr, s.dcpre).pointer(this.params, p.conv).pointer(this.scr, s.dgvn)
+    ok = ok && this.n1(backend, "q4t_conv_bwd_x", kernelArgs().pointer(this.scr, s.dcpre).pointer(this.pbuf(), this.po(p.conv)).pointer(this.scr, s.dgvn)
         .u32(N).u32(c.seq).u32(HD).u32(c.pleConvK).u32(c.ngram), N * HD)
     ok = ok && backend.launch("q4t_conv_bwd_w", kernelArgs().pointer(this.scr, s.dcpre).pointer(this.act, a.gvn).pointer(this.gradLayer, p.conv - o)
         .u32(N).u32(c.seq).u32(HD).u32(c.pleConvK).u32(c.ngram), [HD])
     ok = ok && trainCopy(backend, this.scr, s.dR, this.scr, s.dgv, N * HD)
-    ok = ok && trainNormBwd(backend, this.scr, s.dgvn, this.act, a.gv, this.params, p.normConv, this.act, a.rpc, this.scr, s.dgv, this.gradLayer,
+    ok = ok && trainNormBwd(backend, this.scr, s.dgvn, this.act, a.gv, this.pbuf(), this.po(p.normConv), this.act, a.rpc, this.scr, s.dgv, this.gradLayer,
         p.normConv - o, N * c.hc, D, c.hc, 1.0)
     ok = ok && backend.launch("q4t_ple_gate_bwd", kernelArgs().pointer(this.scr, s.dgv).pointer(this.act, a.pkeyN).pointer(this.act, a.pqN)
         .pointer(this.act, a.pvalue).pointer(this.act, a.graw).pointer(this.scr, s.dpvalue).pointer(this.scr, s.dpkeyN).pointer(this.scr, s.dpqN)
         .u32(c.hc).u32(D), [N])
-    ok = ok && trainNormBwd(backend, this.scr, s.dpqN, this.act, this.rin[l], this.params, p.normQuery, this.act, a.rpq, this.scr, s.dR, this.gradLayer,
+    ok = ok && trainNormBwd(backend, this.scr, s.dpqN, this.act, this.rin[l], this.pbuf(), this.po(p.normQuery), this.act, a.rpq, this.scr, s.dR, this.gradLayer,
         p.normQuery - o, N * c.hc, D, c.hc, 1.0)
     ok = ok && trainFill(backend, this.scr, s.dpkey, N * HD)
-    ok = ok && trainNormBwd(backend, this.scr, s.dpkeyN, this.act, a.pkey, this.params, p.normKey, this.act, a.rpk, this.scr, s.dpkey, this.gradLayer,
+    ok = ok && trainNormBwd(backend, this.scr, s.dpkeyN, this.act, a.pkey, this.pbuf(), this.po(p.normKey), this.act, a.rpk, this.scr, s.dpkey, this.gradLayer,
         p.normKey - o, N * c.hc, D, c.hc, 1.0)
-    ok = ok && this.ops.linearBack(backend, this.scr, s.dpkey, this.act, a.e, this.params, p.key, this.gradLayer, p.key - o, this.scr, s.de, N,
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dpkey, this.act, a.e, this.pbuf(), this.po(p.key), this.gradLayer, p.key - o, this.scr, s.de, N,
         c.pleDim, HD, false)
-    ok = ok && this.ops.linearBack(backend, this.scr, s.dpvalue, this.act, a.e, this.params, p.value, this.gradLayer, p.value - o, this.scr, s.de, N,
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dpvalue, this.act, a.e, this.pbuf(), this.po(p.value), this.gradLayer, p.value - o, this.scr, s.de, N,
         c.pleDim, D, true)
     ok && this.n1(backend, "q4t_scatter_rows", kernelArgs().pointer(this.scr, s.de).pointer(this.scr, s.pleRowIds).pointer(this.gradLayer, p.table - o)
         .u32(N).u32(c.pleHeads).u32(c.pleHeadDim), N * c.pleDim)
 }
 
 // Writes the trained model as a checkpoint like `src` (the one it was loaded from) into `out`.
-fun Q4TrainModel.save(var backend: Backend, src: string, out: string, mapper: FileMapper): bool {
+trusted fun Q4TrainModel.save(var backend: Backend, src: string, out: string, mapper: FileMapper, writer: bool = true): bool {
+    if (this.sharded) {
+        // every rank gathers each region; the writer assembles them in host memory and writes from there
+        val image = nativeByteBuffer(if (writer) this.paramCount * 4 else 8)
+        val base = nativePointerAddress(image.address)
+        for (r in 0 until this.regionStart.size) {
+            if (!this.gather(backend, r)) return false
+            if (writer && !backend.download(this.work, 0, base + this.regionStart[r], this.regionFloats[r] * 4)) return false
+        }
+        if (!writer) return true
+        if (hfSaveLike(backend, src, out, mapper, this.params, this.slots, base)) return true
+        q4Error = hfLastError()
+        return false
+    }
     if (hfSaveLike(backend, src, out, mapper, this.params, this.slots)) return true
     q4Error = hfLastError()
     false
@@ -1086,4 +1182,27 @@ private trusted fun Q4TrainModel.dumpMask(var backend: Backend, l: int): bool {
     val ok = file.write(at, bytes)
     file.close()
     ok
+}
+
+// (sharded) AdamW on this rank's chunk of the region starting at `offset`, its gradients summed across the ranks from
+// the region's full gradient buffer `grads` (padded with zeros to a whole number of chunks)
+private fun Q4TrainModel.adamwShard(var backend: Backend, offset: int, grads: DeviceBuffer): bool {
+    val r = this.regionOf(offset)
+    if (r < 0) return false
+    val n = this.chunk[r]
+    val group = this.nccl
+    var world = 1
+    var ok = true
+    if (group != null) {
+        world = group.world
+        ok = group.sumScatter(backend, grads, 0, this.gradChunk, 0, n)
+    } else {
+        ok = trainCopy(backend, grads, 0, this.gradChunk, 0, n)
+    }
+    val at = this.masterAt[r]
+    val momentAt = if (this.bf16Moments) at / 2 else at
+    ok && backend.launch(if (this.bf16Moments) "train_adamw_bf16m" else "train_adamw",
+        kernelArgs().pointer(this.master, at).pointer(this.gradChunk, 0).pointer(this.m, momentAt).pointer(this.v, momentAt)
+            .u64(n).f32(f64ToF32(1.0 - this.lr * this.weightDecay)).f32(f64ToF32(0.9)).f32(f64ToF32(0.95))
+            .f32(f64ToF32(0.00000001)).f32(f64ToF32(this.stepSize)).f32(f64ToF32(this.bc2sqrt)).f32(f64ToF32(1.0 / f64FromInt(world))), [n])
 }

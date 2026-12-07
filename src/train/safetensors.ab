@@ -255,7 +255,9 @@ fun hfReadI64(dir: string, mapper: FileMapper, name: string): array<int>? {
 // Writes the checkpoint in `src` to `out` with the parameters' current values: every safetensors shard keeps its header
 // (names, dtypes, shapes, offsets); a tensor a slot covers gets the slot's values (rounded to bf16 for a BF16 tensor),
 // any other tensor its original bytes; the directory's other files are copied. False (see hfLastError) on failure.
-trusted fun hfSaveLike(var backend: Backend, src: string, out: string, mapper: FileMapper, params: DeviceBuffer, slots: array<HfSlot>): bool {
+// With hostImage (a host address), the values come from that copy of the parameters instead of `params`.
+trusted fun hfSaveLike(var backend: Backend, src: string, out: string, mapper: FileMapper, params: DeviceBuffer, slots: array<HfSlot>,
+    hostImage: int = 0): bool {
     hfError = ""
     if (!Path(out).createDirectories()) {
         hfError = "cannot create $out"
@@ -270,8 +272,8 @@ trusted fun hfSaveLike(var backend: Backend, src: string, out: string, mapper: F
     for (i in 0 until slots.size) byName.set(slots[i].name, i)
     var largest = 0
     for (slot in slots) if (slot.count > largest) largest = slot.count
-    val staging = backend.allocate(largest * 2)
-    if (staging == null) hfError = "cannot allocate a ${largest * 2}-byte staging buffer"
+    val staging = backend.allocate(largest * 4)
+    if (staging == null) hfError = "cannot allocate a ${largest * 4}-byte staging buffer"
     val stage = move(staging) ?? return false
     val host = nativeByteBuffer(largest * 4)
     val at = nativePointerAddress(host.address)
@@ -317,7 +319,14 @@ trusted fun hfSaveLike(var backend: Backend, src: string, out: string, mapper: F
                 ok = ok && f.write(t.address, t.count * width)
             } else {
                 val slot = slots[index]
-                if (t.dtype == "BF16") {
+                if (hostImage != 0 && t.dtype == "F32") {
+                    ok = ok && f.write(hostImage + slot.offset, slot.count * 4)
+                } else if (hostImage != 0 && t.dtype == "BF16") {
+                    // through the device: f32 in the staging buffer's upper half, bf16 at its start
+                    ok = ok && backend.upload(stage, slot.count * 2, hostImage + slot.offset, slot.count * 4) &&
+                        backend.launch("train_f32_to_bf16_copy", kernelArgs().pointer(stage, slot.count * 2).pointer(stage).u64(slot.count), [slot.count]) &&
+                        backend.download(stage, 0, at, slot.count * 2) && f.write(at, slot.count * 2)
+                } else if (t.dtype == "BF16") {
                     ok = ok && backend.launch("train_f32_to_bf16_copy", kernelArgs().pointer(params, slot.offset).pointer(stage).u64(slot.count),
                         [slot.count]) && backend.download(stage, 0, at, slot.count * 2) && f.write(at, slot.count * 2)
                 } else if (t.dtype == "F32") {
