@@ -1,0 +1,54 @@
+// Kernel launches shared by the trainers (src/kernels/train.ab): matrix products on f32 or tensor cores, linear layers
+// and their backward, fills and copies, all on explicit buffers.
+import "../backend/backend.ab"
+
+class TrainOps(val tensorCores: bool)
+
+// C = alpha * op(A) op(B) + beta * C over `batches` matrices (element strides sA, sB, sC); batch i reads A matrix
+// i / aDiv and B matrix i / bDiv.
+fun TrainOps.gemm(var backend: Backend, a: DeviceBuffer, aOffset: int, b: DeviceBuffer, bOffset: int, c: DeviceBuffer, cOffset: int,
+    M: int, N: int, K: int, lda: int, ldb: int, ldc: int, transA: bool, transB: bool, alpha: f32, beta: f32,
+    batches: int = 1, sA: int = 0, sB: int = 0, sC: int = 0, aDiv: int = 1, bDiv: int = 1): bool {
+    if (M == 0 || N == 0) return true
+    val tile = if (this.tensorCores) 128 else 64
+    val mTiles = (M + tile - 1) / tile
+    backend.launch(if (this.tensorCores) "train_hgemm" else "train_sgemm",
+        kernelArgs().pointer(a, aOffset).pointer(b, bOffset).pointer(c, cOffset).u32(M).u32(N).u32(K).u32(lda).u32(ldb).u32(ldc)
+            .u32(if (transA) 1 else 0).u32(if (transB) 1 else 0).u64(sA).u64(sB).u64(sC).f32(alpha).f32(beta).u32(mTiles).u32(aDiv).u32(bDiv),
+        [N, mTiles * batches])
+}
+
+// y[rows, out] (+)= alpha * x[rows, in] . W[out, in]^T
+fun TrainOps.linear(var backend: Backend, x: DeviceBuffer, xOffset: int, w: DeviceBuffer, wOffset: int, y: DeviceBuffer, yOffset: int,
+    rows: int, inputs: int, outputs: int, accumulate: bool, alpha: f32 = 1.0): bool =
+    this.gemm(backend, x, xOffset, w, wOffset, y, yOffset, rows, outputs, inputs, inputs, inputs, outputs, false, true, alpha,
+        if (accumulate) 1.0 else 0.0)
+
+// The backward of linear: dx[rows, in] (+)= alpha * dy[rows, out] . W[out, in]; dW[out, in] += alpha * dy^T . x
+fun TrainOps.linearBack(var backend: Backend, dy: DeviceBuffer, dyOffset: int, x: DeviceBuffer, xOffset: int, w: DeviceBuffer, wOffset: int,
+    gw: DeviceBuffer, gwOffset: int, dx: DeviceBuffer, dxOffset: int, rows: int, inputs: int, outputs: int, accumulate: bool,
+    alpha: f32 = 1.0): bool =
+    this.gemm(backend, dy, dyOffset, w, wOffset, dx, dxOffset, rows, inputs, outputs, outputs, inputs, inputs, false, false, alpha,
+        if (accumulate) 1.0 else 0.0) &&
+    this.gemm(backend, dy, dyOffset, x, xOffset, gw, gwOffset, outputs, inputs, rows, outputs, inputs, inputs, true, false, alpha, 1.0)
+
+fun trainFill(var backend: Backend, buffer: DeviceBuffer, offset: int, count: int, value: f32 = 0.0): bool =
+    count == 0 || backend.launch("train_fill", kernelArgs().pointer(buffer, offset).f32(value).u64(count), [count])
+
+fun trainCopy(var backend: Backend, src: DeviceBuffer, srcOffset: int, dst: DeviceBuffer, dstOffset: int, count: int): bool =
+    count == 0 || backend.launch("train_copy", kernelArgs().pointer(src, srcOffset).pointer(dst, dstOffset).u64(count), [count])
+
+// RMSNorm over `rows` rows of `dim` into out (and 1/rms into rstd): weight row r % wGroups, scaled by (wPlus + w)
+fun trainNormFwd(var backend: Backend, x: DeviceBuffer, xOffset: int, w: DeviceBuffer, wOffset: int, out: DeviceBuffer, outOffset: int,
+    rstd: DeviceBuffer, rstdOffset: int, rows: int, dim: int, eps: f32, wGroups: int = 1, wPlus: f32 = 0.0): bool =
+    backend.launch("train_rmsnorm_fwd",
+        kernelArgs().pointer(x, xOffset).pointer(w, wOffset).pointer(out, outOffset).pointer(rstd, rstdOffset).u32(dim).f32(eps)
+            .u32(wGroups).f32(wPlus), [rows])
+
+// its backward: dx += the input gradient, gw (the weight's gradient) accumulates
+fun trainNormBwd(var backend: Backend, dout: DeviceBuffer, doutOffset: int, x: DeviceBuffer, xOffset: int, w: DeviceBuffer, wOffset: int,
+    rstd: DeviceBuffer, rstdOffset: int, dx: DeviceBuffer, dxOffset: int, gw: DeviceBuffer, gwOffset: int, rows: int, dim: int,
+    wGroups: int = 1, wPlus: f32 = 0.0): bool =
+    backend.launch("train_rmsnorm_bwd",
+        kernelArgs().pointer(dout, doutOffset).pointer(x, xOffset).pointer(w, wOffset).pointer(rstd, rstdOffset).pointer(dx, dxOffset)
+            .pointer(gw, gwOffset).u32(dim).u32(wGroups).f32(wPlus), [rows])

@@ -1,0 +1,670 @@
+// Training Qwen4 (transformers' Qwen4ExpForCausalLM, GGUF arch qwen4exp) from a Hugging Face checkpoint. The residual is
+// hc streams of the hidden size; every block reads a mix of the streams (a hyper-connection: grouped RMSNorm, a
+// low-rank sigmoid gate, the mean over streams) and adds its output back to each stream scaled by 2 sigmoid(inject).
+// Blocks: QSA attention (a gated query, (1+w) q/k norms, partial rotary; at most indexer_budget tokens a sequence it
+// attends to every earlier token, so the indexer is not needed) or Gated DeltaNet, then a MoE with a sigmoid-gated
+// shared expert. No final norm: the last mixer feeds the output projection. f32 master weights and activations; the
+// forward keeps each layer's input and the backward reruns the layer, then applies AdamW (as torch.optim.AdamW) to it.
+// tools/qwen4_ref.py is the PyTorch twin.
+import "abla/fs"
+import "abla/json"
+import "abla/text"
+import "abla/float"
+import "abla/float/text"
+import "abla/math"
+import "abla/array"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "../backend/backend.ab"
+import "../gguf/mapping.ab"
+import "ops.ab"
+import "safetensors.ab"
+
+class Q4Config(val vocab: int, val dim: int, val layers: int, val heads: int, val kvHeads: int, val headDim: int, val rotary: int,
+    val base: f32, val eps: f32, val attention: array<bool>, val experts: int, val topK: int, val ffn: int, val sharedFfn: int,
+    val hc: int, val lowRank: int, val tied: bool, val batch: int, val seq: int)
+
+fun Q4Config.rows(): int = this.batch * this.seq
+fun Q4Config.hcDim(): int = this.hc * this.dim
+
+private var q4Error = ""
+fun q4TrainLastError(): string = q4Error
+
+private fun q4Number(value: Json): f64 = f64Parse(value.asNumber().text)
+
+// The configuration of the checkpoint directory `dir` (its config.json), training `batch` sequences of `seq` tokens.
+fun q4TrainConfig(dir: string, batch: int, seq: int): Q4Config? {
+    val read = Path(dir + "/config.json").readTextResult()
+    if (!read.succeeded) {
+        q4Error = "cannot read $dir/config.json"
+        return null
+    }
+    val parsed = jsonParse(read.text)
+    if (!parsed.succeeded) {
+        q4Error = "$dir/config.json is not JSON"
+        return null
+    }
+    var c = parsed.value
+    if (c.has("text_config")) c = c.get("text_config")
+    if (c.getString("model_type") != "qwen4_exp_text") {
+        q4Error = "not a Qwen4 (qwen4_exp_text) checkpoint"
+        return null
+    }
+    val layers = c.getInt("num_hidden_layers")
+    val types = c.get("layer_types")
+    val attention: array<bool> = []
+    for (l in 0 until layers) attention.append(types.at(l).asString() != "linear_attention")
+    for (l in 0 until layers) {
+        if (!attention[l]) {
+            q4Error = "Gated DeltaNet layers are not trained yet"
+            return null
+        }
+    }
+    if (c.get("ple_layer_ids").size() > 0) {
+        q4Error = "PLE layers are not trained yet"
+        return null
+    }
+    val rope = c.get("rope_parameters")
+    val headDim = c.getInt("head_dim")
+    val partial = if (rope.has("partial_rotary_factor")) q4Number(rope.get("partial_rotary_factor")) else 1.0
+    val budget = c.getInt("indexer_budget")
+    if (seq > budget) {
+        q4Error = "sequences of more than indexer_budget ($budget) tokens need the sparse attention, not trained yet"
+        return null
+    }
+    Q4Config(c.getInt("vocab_size"), c.getInt("hidden_size"), layers, c.getInt("num_attention_heads"), c.getInt("num_key_value_heads"),
+        headDim, f64ToInt(f64FromInt(headDim) * partial), f64ToF32(q4Number(rope.get("rope_theta"))), f64ToF32(q4Number(c.get("rms_norm_eps"))),
+        attention, c.getInt("num_experts"), c.getInt("num_experts_per_tok"), c.getInt("moe_intermediate_size"),
+        c.getInt("shared_expert_intermediate_size"), c.getInt("hc_count"), c.getInt("hc_lowrank"), c.get("tie_word_embeddings").asBoolean(),
+        batch, seq)
+}
+
+// ---- parameters: named tensors at byte offsets in one buffer; each layer's tensors contiguous
+
+private class Q4Registry(var at: int, val offsets: Map<string, int>, val slots: array<HfSlot>)
+
+private fun Q4Registry.add(name: string, count: int, hfName: string): int {
+    val start = this.at
+    this.offsets.set(name, start)
+    this.slots.append(HfSlot(hfName, start, count))
+    this.at = this.at + count * 4
+    start
+}
+
+// stacked experts: tensor e of the checkpoint at e * per
+private fun Q4Registry.addExperts(name: string, experts: int, per: int, hfPrefix: string, hfSuffix: string): int {
+    val start = this.at
+    this.offsets.set(name, start)
+    for (e in 0 until experts) this.slots.append(HfSlot("$hfPrefix$e$hfSuffix", start + e * per * 4, per))
+    this.at = this.at + experts * per * 4
+    start
+}
+
+// A hyper-connection mixer's weights: the grouped norm, the low-rank gate's down and up, the stream injection.
+class Q4Mixer(val norm: int, val down: int, val up: int, val inject: int)
+
+class Q4AttnParams(val q: int, val k: int, val v: int, val o: int, val qNorm: int, val kNorm: int)
+
+class Q4MoeParams(val router: int, val w1: int, val w3: int, val w2: int, val s1: int, val s3: int, val s2: int, val sGate: int)
+
+class Q4LayerParams(val start: int, val bytes: int, val attnMix: Q4Mixer, val attn: Q4AttnParams, val mlpMix: Q4Mixer, val moe: Q4MoeParams)
+
+private fun addMixer(var r: Q4Registry, name: string, hf: string, c: Q4Config, inject: bool): Q4Mixer {
+    val HD = c.hcDim()
+    val norm = r.add("$name.norm", HD, "$hf.hc_norm.weight")
+    val down = r.add("$name.down", c.lowRank * HD, "$hf.input_mix_weight_down.weight")
+    val up = r.add("$name.up", HD * c.lowRank, "$hf.input_mix_weight_up.weight")
+    val inj = if (inject) r.add("$name.inject", c.hc * HD, "$hf.block_inject_weight.weight") else -1
+    Q4Mixer(norm, down, up, inj)
+}
+
+// ---- activations (one layer's, recomputed in the backward) and backward scratch, byte offsets
+
+class Q4MixActs(val xn: int, val rstd: int, val lo: int, val s: int, val g: int, val mixed: int, val inj: int)
+
+class Q4LayerActs(val ra: int, val rb: int, val a: Q4MixActs, val b: Q4MixActs,
+    // attention
+    val qg: int, val qraw: int, val gate: int, val rq: int, val kraw: int, val rk: int, val qh: int, val kh: int, val vh: int, val p: int,
+    val o: int, val ga: int, val outA: int,
+    // MoE
+    val rp: int, val topIdx: int, val topW: int, val pos: int, val cnt: int, val offs: int, val xg: int, val h1: int, val h3: int,
+    val hg: int, val yg: int, val sh1: int, val sh3: int, val shg: int, val shOut: int, val sGate: int, val outB: int)
+
+class Q4Scratch(val dR: int, val dxn: int, val du: int, val ds: int, val dlo: int, val dinj: int, val dv: int, val dmixed: int, val dout: int,
+    val da: int, val dO: int, val dgate: int, val doh: int, val dp: int, val dqh: int, val dkFull: int, val dvFull: int, val dkh: int,
+    val dvh: int, val dq: int, val dk: int, val dvr: int, val dqr: int, val dkr: int, val dqg: int,
+    val dyg: int, val dxg: int, val dtopW: int, val dlog: int, val dhg: int, val dh1: int, val dh3: int, val dshOut: int, val dshg: int,
+    val dsh1: int, val dsh3: int, val dsg: int, val x: int, val dlogits: int, val loss: int, val tokens: int, val targets: int)
+
+private class Q4Cursor(var at: int = 0) {
+    fun take(floats: int): int {
+        val start = this.at
+        this.at = this.at + (floats * 4 + 255) / 256 * 256
+        start
+    }
+}
+
+private fun mixActs(var a: Q4Cursor, c: Q4Config): Q4MixActs {
+    val N = c.rows()
+    Q4MixActs(a.take(N * c.hcDim()), a.take(N * c.hc), a.take(N * c.lowRank), a.take(N * c.lowRank), a.take(N * c.hcDim()), a.take(N * c.dim),
+        a.take(N * c.hc))
+}
+
+resource class Q4TrainModel(
+    val config: Q4Config,
+    val ops: TrainOps,
+    val paramCount: int,
+    val embed: int,
+    val layers: array<Q4LayerParams>,
+    val tailStart: int,
+    val finalMix: Q4Mixer,
+    val head: int,
+    val slots: array<HfSlot>,
+    // each layer's input residual, the last layer's output
+    val rin: array<int>,
+    val rfinal: int,
+    val la: Q4LayerActs,
+    val fmix: Q4MixActs,
+    val logits: int,
+    val s: Q4Scratch,
+    val params: DeviceBuffer,
+    val gradEmbed: DeviceBuffer,
+    val gradTail: DeviceBuffer,
+    val gradLayer: DeviceBuffer,
+    val m: DeviceBuffer,
+    val v: DeviceBuffer,
+    val act: DeviceBuffer,
+    val scr: DeviceBuffer,
+    val host: NativeByteBuffer,
+    val expertCounts: array<int>,
+    var step: int = 0,
+    var lr: f64 = 0.0,
+    var weightDecay: f64 = 0.0,
+    var stepSize: f64 = 0.0,
+    var bc2sqrt: f64 = 1.0
+)
+
+private fun q4Fail(message: string): Q4TrainModel? {
+    q4Error = message
+    null
+}
+
+fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4TrainModel? {
+    val D = c.dim
+    val HD = c.hcDim()
+    val H = c.heads
+    val KV = c.kvHeads
+    val hd = c.headDim
+    val E = c.experts
+    val F = c.ffn
+    val Fs = c.sharedFfn
+    var r = Q4Registry(0, Map(), [])
+    val embed = r.add("embed", c.vocab * D, "model.embed_tokens.weight")
+    val layers: array<Q4LayerParams> = []
+    var largestLayer = 0
+    for (l in 0 until c.layers) {
+        val start = r.at
+        val at = "model.layers.$l."
+        val attnMix = addMixer(r, "$l.attn_hc", at + "attn_hyper_connection", c, true)
+        val attn = Q4AttnParams(r.add("$l.q", 2 * H * hd * D, at + "self_attn.q_proj.weight"), r.add("$l.k", KV * hd * D, at + "self_attn.k_proj.weight"),
+            r.add("$l.v", KV * hd * D, at + "self_attn.v_proj.weight"), r.add("$l.o", D * H * hd, at + "self_attn.o_proj.weight"),
+            r.add("$l.q_norm", hd, at + "self_attn.q_norm.weight"), r.add("$l.k_norm", hd, at + "self_attn.k_norm.weight"))
+        val mlpMix = addMixer(r, "$l.mlp_hc", at + "mlp_hyper_connection", c, true)
+        val mp = at + "mlp."
+        val moe = Q4MoeParams(r.add("$l.router", E * D, mp + "gate.weight"), r.addExperts("$l.w1", E, F * D, mp + "experts.", ".gate_proj.weight"),
+            r.addExperts("$l.w3", E, F * D, mp + "experts.", ".up_proj.weight"), r.addExperts("$l.w2", E, D * F, mp + "experts.", ".down_proj.weight"),
+            r.add("$l.s1", Fs * D, mp + "shared_expert.gate_proj.weight"), r.add("$l.s3", Fs * D, mp + "shared_expert.up_proj.weight"),
+            r.add("$l.s2", D * Fs, mp + "shared_expert.down_proj.weight"), r.add("$l.s_gate", D, mp + "shared_expert_gate.weight"))
+        val bytes = r.at - start
+        if (bytes > largestLayer) largestLayer = bytes
+        layers.append(Q4LayerParams(start, bytes, attnMix, attn, mlpMix, moe))
+    }
+    val tailStart = r.at
+    val finalMix = addMixer(r, "final", "model.hyper_connection_mixer", c, false)
+    val head = if (c.tied) embed else r.add("head", c.vocab * D, "lm_head.weight")
+    val bytes = r.at
+
+    val N = c.rows()
+    val NK = N * c.topK
+    val att = c.batch * H * c.seq * c.seq
+    var a = Q4Cursor()
+    val rin: array<int> = []
+    for (l in 0 until c.layers) rin.append(a.take(N * HD))
+    val rfinal = a.take(N * HD)
+    val la = Q4LayerActs(a.take(N * HD), a.take(N * HD), mixActs(a, c), mixActs(a, c),
+        a.take(N * 2 * H * hd), a.take(N * H * hd), a.take(N * H * hd), a.take(N * H), a.take(N * KV * hd), a.take(N * KV), a.take(N * H * hd),
+        a.take(N * KV * hd), a.take(N * KV * hd), a.take(att), a.take(N * H * hd), a.take(N * H * hd), a.take(N * D),
+        a.take(N * E), a.take(NK), a.take(NK), a.take(NK), a.take(E), a.take(E), a.take(NK * D), a.take(NK * F), a.take(NK * F), a.take(NK * F),
+        a.take(NK * D), a.take(N * Fs), a.take(N * Fs), a.take(N * Fs), a.take(N * D), a.take(N), a.take(N * D))
+    val fmix = mixActs(a, c)
+    val logits = a.take(N * c.vocab)
+    var k = Q4Cursor()
+    val QD = H * hd
+    val KD = KV * hd
+    val s = Q4Scratch(k.take(N * HD), k.take(N * HD), k.take(N * HD), k.take(N * c.lowRank), k.take(N * c.lowRank), k.take(N * c.hc),
+        k.take(N * c.hc), k.take(N * D), k.take(N * D),
+        k.take(N * QD), k.take(N * QD), k.take(N * QD), k.take(N * QD), k.take(att), k.take(N * QD), k.take(N * QD), k.take(N * QD), k.take(N * KD),
+        k.take(N * KD), k.take(N * QD), k.take(N * KD), k.take(N * KD), k.take(N * QD), k.take(N * KD), k.take(N * 2 * QD),
+        k.take(NK * D), k.take(NK * D), k.take(NK), k.take(N * E), k.take(NK * F), k.take(NK * F), k.take(NK * F), k.take(N * D), k.take(N * Fs),
+        k.take(N * Fs), k.take(N * Fs), k.take(N), k.take(N * D), k.take(N * c.vocab), k.take(N), k.take(N), k.take(N))
+
+    val params = allocateBuffer(backend, bytes, "parameters", { message -> q4Error = message }) ?? return null
+    val gradEmbed = allocateBuffer(backend, c.vocab * D * 4, "embedding gradients", { message -> q4Error = message }) ?? return null
+    val gradTail = allocateBuffer(backend, bytes - tailStart, "output gradients", { message -> q4Error = message }) ?? return null
+    val gradLayer = allocateBuffer(backend, largestLayer, "layer gradients", { message -> q4Error = message }) ?? return null
+    val m = allocateBuffer(backend, bytes, "first moments", { message -> q4Error = message }) ?? return null
+    val v = allocateBuffer(backend, bytes, "second moments", { message -> q4Error = message }) ?? return null
+    val act = allocateBuffer(backend, a.at, "activations", { message -> q4Error = message }) ?? return null
+    val scr = allocateBuffer(backend, k.at, "backward scratch", { message -> q4Error = message }) ?? return null
+    var hostBytes = N * 8 + 16
+    if (hostBytes < c.vocab * 4) hostBytes = c.vocab * 4
+    if (hostBytes < E * 4) hostBytes = E * 4
+    var model = Q4TrainModel(c, TrainOps(tensorCores), bytes / 4, embed, layers, tailStart, finalMix, head, r.slots, rin, rfinal, la, fmix,
+        logits, s, move(params), move(gradEmbed), move(gradTail), move(gradLayer), move(m), move(v), move(act), move(scr),
+        nativeByteBuffer(hostBytes), [])
+    if (!trainFill(backend, model.m, 0, bytes / 4) || !trainFill(backend, model.v, 0, bytes / 4)) return q4Fail("clearing the moments failed")
+    model
+}
+
+// Fills the parameters from the checkpoint in `dir`.
+fun Q4TrainModel.load(var backend: Backend, dir: string, mapper: FileMapper): bool {
+    if (hfLoadSlots(backend, dir, mapper, this.params, this.slots)) return true
+    q4Error = hfLastError()
+    false
+}
+
+// ---- helpers
+
+private fun Q4TrainModel.n1(var backend: Backend, kernel: string, args: KernelArgs, count: int): bool = backend.launch(kernel, args, [count])
+
+private fun Q4TrainModel.rope(var backend: Backend, src: DeviceBuffer, srcOffset: int, dst: DeviceBuffer, dstOffset: int, heads: int,
+    rotate: int, toHeads: bool): bool {
+    val c = this.config
+    backend.launch("train_rope_move",
+        kernelArgs().pointer(src, srcOffset).pointer(dst, dstOffset).u32(c.batch).u32(c.seq).u32(heads).u32(c.headDim).f32(c.base)
+            .i32(rotate).u32(if (toHeads) 1 else 0).u32(c.rotary), [c.rows() * heads * c.headDim / 2])
+}
+
+private fun Q4TrainModel.adamw(var backend: Backend, offset: int, grads: DeviceBuffer, gradOffset: int, count: int): bool =
+    backend.launch("train_adamw",
+        kernelArgs().pointer(this.params, offset).pointer(grads, gradOffset).pointer(this.m, offset).pointer(this.v, offset)
+            .u64(count).f32(f64ToF32(1.0 - this.lr * this.weightDecay)).f32(f64ToF32(0.9)).f32(f64ToF32(0.95))
+            .f32(f64ToF32(0.00000001)).f32(f64ToF32(this.stepSize)).f32(f64ToF32(this.bc2sqrt)).f32(1.0), [count])
+
+// ---- the hyper-connection mixer
+
+// mixed (and inj when the mixer injects) from the residual at act offset `res`.
+private fun Q4TrainModel.mixFwd(var backend: Backend, res: int, w: Q4Mixer, x: Q4MixActs): bool {
+    val c = this.config
+    val N = c.rows()
+    val HD = c.hcDim()
+    val R = c.lowRank
+    val inv = f64ToF32(1.0 / f64FromInt(c.hc))
+    var ok = trainNormFwd(backend, this.act, res, this.params, w.norm, this.act, x.xn, this.act, x.rstd, N * c.hc, c.dim, c.eps, c.hc, 1.0)
+    ok = ok && this.ops.linear(backend, this.act, x.xn, this.params, w.down, this.act, x.lo, N, HD, R, false, inv)
+    ok = ok && this.n1(backend, "q4t_silu_fwd", kernelArgs().pointer(this.act, x.lo).pointer(this.act, x.s).u64(N * R), N * R)
+    ok = ok && this.ops.linear(backend, this.act, x.s, this.params, w.up, this.act, x.g, N, R, HD, false)
+    ok = ok && this.n1(backend, "q4t_hc_mix_fwd",
+        kernelArgs().pointer(this.act, x.g).pointer(this.act, x.xn).pointer(this.act, x.mixed).u32(N).u32(c.hc).u32(c.dim), N * c.dim)
+    if (w.inject >= 0) {
+        ok = ok && this.ops.linear(backend, this.act, x.xn, this.params, w.inject, this.act, x.inj, N, HD, c.hc, false, inv)
+        ok = ok && this.n1(backend, "q4t_inject_fwd", kernelArgs().pointer(this.act, x.inj).u64(N * c.hc), N * c.hc)
+    }
+    ok
+}
+
+// Its backward from s.dmixed (and s.dinj when it injects): the residual's gradient s.dR accumulates, the weights'
+// gradients go to (grads, the weight offset - gradBase).
+private fun Q4TrainModel.mixBwd(var backend: Backend, res: int, w: Q4Mixer, x: Q4MixActs, grads: DeviceBuffer, gradBase: int): bool {
+    val c = this.config
+    val N = c.rows()
+    val HD = c.hcDim()
+    val R = c.lowRank
+    val s = this.s
+    val inv = f64ToF32(1.0 / f64FromInt(c.hc))
+    var ok = this.n1(backend, "q4t_hc_mix_bwd", kernelArgs().pointer(this.scr, s.dmixed).pointer(this.act, x.g).pointer(this.act, x.xn)
+        .pointer(this.scr, s.dxn).pointer(this.scr, s.du).u32(N).u32(c.hc).u32(c.dim), N * HD)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.du, this.act, x.s, this.params, w.up, grads, w.up - gradBase, this.scr, s.ds, N, R, HD, false)
+    ok = ok && this.n1(backend, "q4t_silu_bwd", kernelArgs().pointer(this.scr, s.ds).pointer(this.act, x.lo).pointer(this.scr, s.dlo)
+        .u64(N * R).f32(inv), N * R)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dlo, this.act, x.xn, this.params, w.down, grads, w.down - gradBase, this.scr, s.dxn, N, HD, R, true)
+    if (w.inject >= 0) {
+        ok = ok && this.n1(backend, "q4t_inject_bwd", kernelArgs().pointer(this.scr, s.dinj).pointer(this.act, x.inj).pointer(this.scr, s.dv)
+            .u64(N * c.hc).f32(inv), N * c.hc)
+        ok = ok && this.ops.linearBack(backend, this.scr, s.dv, this.act, x.xn, this.params, w.inject, grads, w.inject - gradBase, this.scr, s.dxn,
+            N, HD, c.hc, true)
+    }
+    ok && trainNormBwd(backend, this.scr, s.dxn, this.act, res, this.params, w.norm, this.act, x.rstd, this.scr, s.dR, grads, w.norm - gradBase,
+        N * c.hc, c.dim, c.hc, 1.0)
+}
+
+// next = res + inj (x) out
+private fun Q4TrainModel.combine(var backend: Backend, res: int, inj: int, out: int, next: int): bool {
+    val c = this.config
+    this.n1(backend, "q4t_hc_combine_fwd", kernelArgs().pointer(this.act, res).pointer(this.act, inj).pointer(this.act, out)
+        .pointer(this.act, next).u32(c.rows()).u32(c.hc).u32(c.dim), c.rows() * c.hcDim())
+}
+
+// from s.dR (the gradient after the combine, which is also the one before it): s.dout and s.dinj
+private fun Q4TrainModel.combineBwd(var backend: Backend, inj: int, out: int): bool {
+    val c = this.config
+    val s = this.s
+    backend.launch("q4t_hc_combine_bwd", kernelArgs().pointer(this.scr, s.dR).pointer(this.act, inj).pointer(this.act, out)
+        .pointer(this.scr, s.dout).pointer(this.scr, s.dinj).u32(c.hc).u32(c.dim), [c.rows()])
+}
+
+// ---- attention
+
+private fun Q4TrainModel.attnFwd(var backend: Backend, l: int): bool {
+    val c = this.config
+    val N = c.rows()
+    val D = c.dim
+    val T = c.seq
+    val H = c.heads
+    val KV = c.kvHeads
+    val hd = c.headDim
+    val QD = H * hd
+    val KD = KV * hd
+    val bh = c.batch * H
+    val p = this.layers[l].attn
+    val a = this.la
+    val s = this.s
+    val x = a.a.mixed
+    var ok = this.ops.linear(backend, this.act, x, this.params, p.q, this.act, a.qg, N, D, 2 * QD, false)
+    ok = ok && this.n1(backend, "q4t_split_qgate", kernelArgs().pointer(this.act, a.qg).pointer(this.act, a.qraw).pointer(this.act, a.gate)
+        .u32(N).u32(H).u32(hd).u32(0), N * QD)
+    ok = ok && trainNormFwd(backend, this.act, a.qraw, this.params, p.qNorm, this.scr, s.dq, this.act, a.rq, N * H, hd, c.eps, 1, 1.0)
+    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.k, this.act, a.kraw, N, D, KD, false)
+    ok = ok && trainNormFwd(backend, this.act, a.kraw, this.params, p.kNorm, this.scr, s.dk, this.act, a.rk, N * KV, hd, c.eps, 1, 1.0)
+    ok = ok && this.rope(backend, this.scr, s.dq, this.act, a.qh, H, 1, true)
+    ok = ok && this.rope(backend, this.scr, s.dk, this.act, a.kh, KV, 1, true)
+    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.v, this.scr, s.dvr, N, D, KD, false)
+    ok = ok && this.rope(backend, this.scr, s.dvr, this.act, a.vh, KV, 0, true)
+    ok = ok && this.ops.gemm(backend, this.act, a.qh, this.act, a.kh, this.act, a.p, T, T, hd, hd, hd, T, false, true,
+        f64ToF32(1.0 / sqrt(f64FromInt(hd))), 0.0, bh, T * hd, T * hd, T * T, 1, H / KV)
+    ok = ok && backend.launch("train_softmax_causal", kernelArgs().pointer(this.act, a.p).u32(T), [bh * T])
+    ok = ok && this.ops.gemm(backend, this.act, a.p, this.act, a.vh, this.scr, s.doh, T, hd, T, T, hd, hd, false, false, 1.0, 0.0, bh,
+        T * T, T * hd, T * hd, 1, H / KV)
+    ok = ok && this.rope(backend, this.scr, s.doh, this.act, a.o, H, 0, false)
+    ok = ok && this.n1(backend, "q4t_out_gate_fwd", kernelArgs().pointer(this.act, a.o).pointer(this.act, a.gate).pointer(this.act, a.ga)
+        .u64(N * QD), N * QD)
+    ok && this.ops.linear(backend, this.act, a.ga, this.params, p.o, this.act, a.outA, N, QD, D, false)
+}
+
+// from s.dout to s.dmixed
+private fun Q4TrainModel.attnBwd(var backend: Backend, l: int): bool {
+    val c = this.config
+    val N = c.rows()
+    val D = c.dim
+    val T = c.seq
+    val H = c.heads
+    val KV = c.kvHeads
+    val hd = c.headDim
+    val QD = H * hd
+    val KD = KV * hd
+    val g = H / KV
+    val bh = c.batch * H
+    val lp = this.layers[l]
+    val p = lp.attn
+    val o = lp.start
+    val a = this.la
+    val s = this.s
+    val x = a.a.mixed
+    val scale = f64ToF32(1.0 / sqrt(f64FromInt(hd)))
+    var ok = this.ops.linearBack(backend, this.scr, s.dout, this.act, a.ga, this.params, p.o, this.gradLayer, p.o - o, this.scr, s.da, N, QD, D, false)
+    ok = ok && this.n1(backend, "q4t_out_gate_bwd", kernelArgs().pointer(this.scr, s.da).pointer(this.act, a.o).pointer(this.act, a.gate)
+        .pointer(this.scr, s.dO).pointer(this.scr, s.dgate).u64(N * QD), N * QD)
+    ok = ok && this.rope(backend, this.scr, s.dO, this.scr, s.doh, H, 0, true)
+    ok = ok && this.ops.gemm(backend, this.scr, s.doh, this.act, a.vh, this.scr, s.dp, T, T, hd, hd, hd, T, false, true, 1.0, 0.0, bh,
+        T * hd, T * hd, T * T, 1, g)
+    ok = ok && this.ops.gemm(backend, this.act, a.p, this.scr, s.doh, this.scr, if (g == 1) s.dvh else s.dvFull, T, hd, T, T, hd, hd, true, false,
+        1.0, 0.0, bh, T * T, T * hd, T * hd)
+    ok = ok && backend.launch("train_softmax_bwd", kernelArgs().pointer(this.act, a.p).pointer(this.scr, s.dp).u32(T), [bh * T])
+    ok = ok && this.ops.gemm(backend, this.scr, s.dp, this.act, a.kh, this.scr, s.dqh, T, hd, T, T, hd, hd, false, false, scale, 0.0, bh,
+        T * T, T * hd, T * hd, 1, g)
+    ok = ok && this.ops.gemm(backend, this.scr, s.dp, this.act, a.qh, this.scr, if (g == 1) s.dkh else s.dkFull, T, hd, T, T, hd, hd, true, false,
+        scale, 0.0, bh, T * T, T * hd, T * hd)
+    if (g > 1) {
+        ok = ok && this.n1(backend, "train_group_sum", kernelArgs().pointer(this.scr, s.dvFull).pointer(this.scr, s.dvh).u64(T * hd).u32(g)
+            .u64(N * KD), N * KD)
+        ok = ok && this.n1(backend, "train_group_sum", kernelArgs().pointer(this.scr, s.dkFull).pointer(this.scr, s.dkh).u64(T * hd).u32(g)
+            .u64(N * KD), N * KD)
+    }
+    ok = ok && this.rope(backend, this.scr, s.dqh, this.scr, s.dq, H, -1, false)
+    ok = ok && this.rope(backend, this.scr, s.dkh, this.scr, s.dk, KV, -1, false)
+    ok = ok && this.rope(backend, this.scr, s.dvh, this.scr, s.dvr, KV, 0, false)
+    ok = ok && trainFill(backend, this.scr, s.dqr, N * QD) && trainFill(backend, this.scr, s.dkr, N * KD)
+    ok = ok && trainNormBwd(backend, this.scr, s.dq, this.act, a.qraw, this.params, p.qNorm, this.act, a.rq, this.scr, s.dqr, this.gradLayer, p.qNorm - o,
+        N * H, hd, 1, 1.0)
+    ok = ok && trainNormBwd(backend, this.scr, s.dk, this.act, a.kraw, this.params, p.kNorm, this.act, a.rk, this.scr, s.dkr, this.gradLayer, p.kNorm - o,
+        N * KV, hd, 1, 1.0)
+    ok = ok && this.n1(backend, "q4t_split_qgate", kernelArgs().pointer(this.scr, s.dqg).pointer(this.scr, s.dqr).pointer(this.scr, s.dgate)
+        .u32(N).u32(H).u32(hd).u32(1), N * QD)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dqg, this.act, x, this.params, p.q, this.gradLayer, p.q - o, this.scr, s.dmixed, N, D, 2 * QD, false)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dkr, this.act, x, this.params, p.k, this.gradLayer, p.k - o, this.scr, s.dmixed, N, D, KD, true)
+    ok && this.ops.linearBack(backend, this.scr, s.dvr, this.act, x, this.params, p.v, this.gradLayer, p.v - o, this.scr, s.dmixed, N, D, KD, true)
+}
+
+// ---- MoE with a sigmoid-gated shared expert, on the MLP mixer's output
+
+private trusted fun Q4TrainModel.moeFwd(var backend: Backend, l: int): bool {
+    val c = this.config
+    val N = c.rows()
+    val D = c.dim
+    val F = c.ffn
+    val Fs = c.sharedFfn
+    val E = c.experts
+    val K = c.topK
+    val p = this.layers[l].moe
+    val a = this.la
+    val x = a.b.mixed
+    var ok = this.ops.linear(backend, this.act, x, this.params, p.router, this.act, a.rp, N, D, E, false)
+    ok = ok && this.n1(backend, "train_moe_route", kernelArgs().pointer(this.act, a.rp).pointer(this.act, a.topIdx).pointer(this.act, a.topW)
+        .u32(N).u32(E).u32(K), N)
+    ok = ok && this.n1(backend, "train_moe_assign", kernelArgs().pointer(this.act, a.topIdx).pointer(this.act, a.cnt).pointer(this.act, a.offs)
+        .pointer(this.act, a.pos).u32(N).u32(E).u32(K), 1)
+    ok = ok && this.n1(backend, "train_moe_gather", kernelArgs().pointer(this.act, x).pointer(this.act, a.pos).pointer(this.act, a.xg)
+        .u32(N).u32(K).u32(D), N * K * D)
+    val base = nativePointerAddress(this.host.address)
+    ok = ok && backend.download(this.act, a.cnt, base, E * 4)
+    if (!ok) return false
+    this.expertCounts.clear()
+    for (e in 0 until E) this.expertCounts.append(ablaUnsafeLoadU32(nativePointerFromAddress(base + e * 4)))
+    var row = 0
+    for (e in 0 until E) {
+        val n = this.expertCounts[e]
+        ok = ok && this.ops.linear(backend, this.act, a.xg + row * D * 4, this.params, p.w1 + e * F * D * 4, this.act, a.h1 + row * F * 4, n, D, F, false)
+        ok = ok && this.ops.linear(backend, this.act, a.xg + row * D * 4, this.params, p.w3 + e * F * D * 4, this.act, a.h3 + row * F * 4, n, D, F, false)
+        row = row + n
+    }
+    ok = ok && this.n1(backend, "train_swiglu_fwd", kernelArgs().pointer(this.act, a.h1).pointer(this.act, a.h3).pointer(this.act, a.hg)
+        .u64(N * K * F), N * K * F)
+    row = 0
+    for (e in 0 until E) {
+        val n = this.expertCounts[e]
+        ok = ok && this.ops.linear(backend, this.act, a.hg + row * F * 4, this.params, p.w2 + e * D * F * 4, this.act, a.yg + row * D * 4, n, F, D, false)
+        row = row + n
+    }
+    ok = ok && trainFill(backend, this.act, a.outB, N * D)
+    ok = ok && this.n1(backend, "train_moe_combine", kernelArgs().pointer(this.act, a.yg).pointer(this.act, a.topW).pointer(this.act, a.pos)
+        .pointer(this.act, a.outB).u32(N).u32(K).u32(D), N * D)
+    // the shared expert, gated by sigmoid(x . s_gate)
+    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.s1, this.act, a.sh1, N, D, Fs, false)
+    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.s3, this.act, a.sh3, N, D, Fs, false)
+    ok = ok && this.n1(backend, "train_swiglu_fwd", kernelArgs().pointer(this.act, a.sh1).pointer(this.act, a.sh3).pointer(this.act, a.shg)
+        .u64(N * Fs), N * Fs)
+    ok = ok && this.ops.linear(backend, this.act, a.shg, this.params, p.s2, this.act, a.shOut, N, Fs, D, false)
+    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.sGate, this.act, a.sGate, N, D, 1, false)
+    ok && this.n1(backend, "q4t_shared_add", kernelArgs().pointer(this.act, a.sGate).pointer(this.act, a.shOut).pointer(this.act, a.outB)
+        .u32(N).u32(D), N * D)
+}
+
+// from s.dout to s.dmixed
+private fun Q4TrainModel.moeBwd(var backend: Backend, l: int): bool {
+    val c = this.config
+    val N = c.rows()
+    val D = c.dim
+    val F = c.ffn
+    val Fs = c.sharedFfn
+    val E = c.experts
+    val K = c.topK
+    val lp = this.layers[l]
+    val p = lp.moe
+    val o = lp.start
+    val a = this.la
+    val s = this.s
+    val x = a.b.mixed
+    var ok = backend.launch("train_moe_combine_bwd", kernelArgs().pointer(this.scr, s.dout).pointer(this.act, a.yg).pointer(this.act, a.topW)
+        .pointer(this.act, a.pos).pointer(this.scr, s.dyg).pointer(this.scr, s.dtopW).u32(K).u32(D), [N])
+    var row = 0
+    for (e in 0 until E) {
+        val n = this.expertCounts[e]
+        val w2 = p.w2 + e * D * F * 4
+        ok = ok && this.ops.linearBack(backend, this.scr, s.dyg + row * D * 4, this.act, a.hg + row * F * 4, this.params, w2, this.gradLayer, w2 - o,
+            this.scr, s.dhg + row * F * 4, n, F, D, false)
+        row = row + n
+    }
+    ok = ok && this.n1(backend, "train_swiglu_bwd", kernelArgs().pointer(this.scr, s.dhg).pointer(this.act, a.h1).pointer(this.act, a.h3)
+        .pointer(this.scr, s.dh1).pointer(this.scr, s.dh3).u64(N * K * F), N * K * F)
+    row = 0
+    for (e in 0 until E) {
+        val n = this.expertCounts[e]
+        val w1 = p.w1 + e * F * D * 4
+        val w3 = p.w3 + e * F * D * 4
+        ok = ok && this.ops.linearBack(backend, this.scr, s.dh1 + row * F * 4, this.act, a.xg + row * D * 4, this.params, w1, this.gradLayer, w1 - o,
+            this.scr, s.dxg + row * D * 4, n, D, F, false)
+        ok = ok && this.ops.linearBack(backend, this.scr, s.dh3 + row * F * 4, this.act, a.xg + row * D * 4, this.params, w3, this.gradLayer, w3 - o,
+            this.scr, s.dxg + row * D * 4, n, D, F, true)
+        row = row + n
+    }
+    ok = ok && this.n1(backend, "train_moe_scatter", kernelArgs().pointer(this.scr, s.dxg).pointer(this.act, a.pos).pointer(this.scr, s.dmixed)
+        .u32(N).u32(K).u32(D), N * D)
+    ok = ok && this.n1(backend, "train_moe_route_bwd", kernelArgs().pointer(this.act, a.rp).pointer(this.act, a.topIdx).pointer(this.act, a.topW)
+        .pointer(this.scr, s.dtopW).pointer(this.scr, s.dlog).u32(N).u32(E).u32(K), N)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dlog, this.act, x, this.params, p.router, this.gradLayer, p.router - o, this.scr, s.dmixed, N, D, E, true)
+    // the shared expert and its gate
+    ok = ok && backend.launch("q4t_shared_bwd", kernelArgs().pointer(this.scr, s.dout).pointer(this.act, a.sGate).pointer(this.act, a.shOut)
+        .pointer(this.scr, s.dshOut).pointer(this.scr, s.dsg).u32(D), [N])
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dshOut, this.act, a.shg, this.params, p.s2, this.gradLayer, p.s2 - o, this.scr, s.dshg, N, Fs, D, false)
+    ok = ok && this.n1(backend, "train_swiglu_bwd", kernelArgs().pointer(this.scr, s.dshg).pointer(this.act, a.sh1).pointer(this.act, a.sh3)
+        .pointer(this.scr, s.dsh1).pointer(this.scr, s.dsh3).u64(N * Fs), N * Fs)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dsh1, this.act, x, this.params, p.s1, this.gradLayer, p.s1 - o, this.scr, s.dmixed, N, D, Fs, true)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dsh3, this.act, x, this.params, p.s3, this.gradLayer, p.s3 - o, this.scr, s.dmixed, N, D, Fs, true)
+    ok && this.ops.linearBack(backend, this.scr, s.dsg, this.act, x, this.params, p.sGate, this.gradLayer, p.sGate - o, this.scr, s.dmixed, N, D, 1, true)
+}
+
+// ---- layers and the step
+
+// Layer l from rin[l] to the next layer's input (or rfinal).
+private fun Q4TrainModel.layerFwd(var backend: Backend, l: int): bool {
+    val c = this.config
+    val lp = this.layers[l]
+    val a = this.la
+    val res = this.rin[l]
+    val next = if (l + 1 < c.layers) this.rin[l + 1] else this.rfinal
+    var ok = this.mixFwd(backend, res, lp.attnMix, a.a)
+    ok = ok && this.attnFwd(backend, l)
+    ok = ok && this.combine(backend, res, a.a.inj, a.outA, a.rb)
+    ok = ok && this.mixFwd(backend, a.rb, lp.mlpMix, a.b)
+    ok = ok && this.moeFwd(backend, l)
+    ok && this.combine(backend, a.rb, a.b.inj, a.outB, next)
+}
+
+// Layer l's backward from s.dR (the gradient at its output) to s.dR at its input, then its AdamW.
+private fun Q4TrainModel.layerBwd(var backend: Backend, l: int): bool {
+    val lp = this.layers[l]
+    val a = this.la
+    var ok = trainFill(backend, this.gradLayer, 0, lp.bytes / 4)
+    ok = ok && this.combineBwd(backend, a.b.inj, a.outB)
+    ok = ok && this.moeBwd(backend, l)
+    ok = ok && this.mixBwd(backend, a.rb, lp.mlpMix, a.b, this.gradLayer, lp.start)
+    ok = ok && this.combineBwd(backend, a.a.inj, a.outA)
+    ok = ok && this.attnBwd(backend, l)
+    ok = ok && this.mixBwd(backend, this.rin[l], lp.attnMix, a.a, this.gradLayer, lp.start)
+    ok && this.adamw(backend, lp.start, this.gradLayer, 0, lp.bytes / 4)
+}
+
+private fun Q4TrainModel.forward(var backend: Backend): bool {
+    val c = this.config
+    val N = c.rows()
+    val D = c.dim
+    val s = this.s
+    var ok = backend.launch("train_embed_fwd", kernelArgs().pointer(this.scr, s.tokens).pointer(this.params, this.embed).pointer(this.scr, s.x)
+        .u32(N).u32(D), [N * D])
+    ok = ok && this.n1(backend, "q4t_stream_repeat", kernelArgs().pointer(this.scr, s.x).pointer(this.act, this.rin[0]).u32(N).u32(c.hc).u32(D),
+        N * c.hcDim())
+    for (l in 0 until c.layers) {
+        ok = ok && this.layerFwd(backend, l)
+        if (!ok) return false
+    }
+    ok = ok && this.mixFwd(backend, this.rfinal, this.finalMix, this.fmix)
+    ok = ok && this.ops.linear(backend, this.act, this.fmix.mixed, this.params, this.head, this.act, this.logits, N, D, c.vocab, false)
+    ok && backend.launch("train_xent", kernelArgs().pointer(this.act, this.logits).pointer(this.scr, s.targets).pointer(this.scr, s.dlogits)
+        .pointer(this.scr, s.loss).u32(c.vocab).u32(N), [N])
+}
+
+private fun Q4TrainModel.backward(var backend: Backend): bool {
+    val c = this.config
+    val N = c.rows()
+    val D = c.dim
+    val s = this.s
+    val tailFloats = (this.paramCount * 4 - this.tailStart) / 4
+    var ok = trainFill(backend, this.gradEmbed, 0, c.vocab * D) && trainFill(backend, this.gradTail, 0, tailFloats)
+    // the head, then the final mixer into dR
+    if (c.tied) {
+        ok = ok && this.ops.linearBack(backend, this.scr, s.dlogits, this.act, this.fmix.mixed, this.params, this.head, this.gradEmbed, 0,
+            this.scr, s.dmixed, N, D, c.vocab, false)
+    } else {
+        ok = ok && this.ops.linearBack(backend, this.scr, s.dlogits, this.act, this.fmix.mixed, this.params, this.head, this.gradTail,
+            this.head - this.tailStart, this.scr, s.dmixed, N, D, c.vocab, false)
+    }
+    ok = ok && trainFill(backend, this.scr, s.dR, N * c.hcDim())
+    ok = ok && this.mixBwd(backend, this.rfinal, this.finalMix, this.fmix, this.gradTail, this.tailStart)
+    ok = ok && this.adamw(backend, this.tailStart, this.gradTail, 0, tailFloats)
+    var l = c.layers - 1
+    while (ok && l >= 0) {
+        ok = this.layerFwd(backend, l) && this.layerBwd(backend, l)
+        l = l - 1
+    }
+    // the embedding fed every stream
+    ok = ok && this.n1(backend, "q4t_stream_sum", kernelArgs().pointer(this.scr, s.dR).pointer(this.scr, s.x).u32(N).u32(c.hc).u32(D), N * D)
+    ok = ok && backend.launch("train_embed_bwd", kernelArgs().pointer(this.scr, s.tokens).pointer(this.scr, s.x).pointer(this.gradEmbed, 0)
+        .u32(N).u32(D), [N * D])
+    ok && this.adamw(backend, this.embed, this.gradEmbed, 0, c.vocab * D)
+}
+
+private trusted fun Q4TrainModel.uploadBatch(var backend: Backend, inputs: array<int>, targets: array<int>): bool {
+    val N = this.config.rows()
+    val base = nativePointerAddress(this.host.address)
+    for (i in 0 until N) {
+        ablaUnsafeStoreU32(nativePointerFromAddress(base + i * 4), inputs[i])
+        ablaUnsafeStoreU32(nativePointerFromAddress(base + N * 4 + i * 4), if (targets.size > i) targets[i] else 0)
+    }
+    backend.upload(this.scr, this.s.tokens, base, N * 4) && backend.upload(this.scr, this.s.targets, base + N * 4, N * 4)
+}
+
+// One step of forward, backward and AdamW on `inputs` -> `targets`; the mean loss, or negative on failure.
+trusted fun Q4TrainModel.trainStep(var backend: Backend, inputs: array<int>, targets: array<int>, lr: f64, weightDecay: f64): f64 {
+    val N = this.config.rows()
+    if (!this.uploadBatch(backend, inputs, targets)) return -1.0
+    this.step = this.step + 1
+    var b1t = 1.0
+    var b2t = 1.0
+    for (i in 0 until this.step) {
+        b1t = b1t * 0.9
+        b2t = b2t * 0.95
+    }
+    this.lr = lr
+    this.weightDecay = weightDecay
+    this.stepSize = lr / (1.0 - b1t)
+    this.bc2sqrt = sqrt(1.0 - b2t)
+    if (!this.forward(backend) || !this.backward(backend)) {
+        if (q4Error == "") q4Error = "a kernel launch failed"
+        return -1.0
+    }
+    val base = nativePointerAddress(this.host.address)
+    if (!backend.download(this.scr, this.s.loss, base, N * 4)) return -1.0
+    var sum = 0.0
+    for (i in 0 until N) sum = sum + f32ToF64(f32FromBits(u32(ablaUnsafeLoadU32(nativePointerFromAddress(base + i * 4)))))
+    sum / f64FromInt(N)
+}

@@ -119,8 +119,8 @@ private fun hfShards(dir: string): array<string> {
     names
 }
 
-// The checkpoint's name for each of the model's tensors, with its byte offset and value count.
-private class HfSlot(val name: string, val offset: int, val count: int)
+// A tensor to load: its name in the checkpoint, its byte offset in the parameters and its value count.
+class HfSlot(val name: string, val offset: int, val count: int)
 
 private fun hfSlots(model: TrainModel): array<HfSlot> {
     val c = model.config
@@ -161,7 +161,11 @@ private fun hfSlots(model: TrainModel): array<HfSlot> {
 
 // Fills the model's parameters from the checkpoint in `dir`; false (see hfLastError) when a tensor is missing or of
 // another size.
-fun TrainModel.loadHf(var backend: Backend, dir: string, mapper: FileMapper): bool {
+fun TrainModel.loadHf(var backend: Backend, dir: string, mapper: FileMapper): bool = hfLoadSlots(backend, dir, mapper, this.params, hfSlots(this))
+
+// Fills `params` (f32) from the checkpoint in `dir`, each slot's tensor (bf16 or f32) at its offset; false (see
+// hfLastError) when a tensor is missing or of another size.
+fun hfLoadSlots(var backend: Backend, dir: string, mapper: FileMapper, params: DeviceBuffer, slots: array<HfSlot>): bool {
     hfError = ""
     val mappings: array<FileMapping> = []
     val tensors: array<HfTensor> = []
@@ -180,33 +184,33 @@ fun TrainModel.loadHf(var backend: Backend, dir: string, mapper: FileMapper): bo
             break
         }
     }
-    val slots = hfSlots(this)
     var largest = 0
     for (slot in slots) if (slot.count > largest) largest = slot.count
-    if (ok) ok = this.uploadHfTensors(backend, slots, tensors, largest)
+    if (ok) ok = hfUploadTensors(backend, params, slots, tensors, largest)
     for (mapping in mappings) mapper.unmap(mapping.address, mapping.size)
     ok
 }
 
-private fun TrainModel.uploadHfTensors(var backend: Backend, slots: array<HfSlot>, tensors: array<HfTensor>, largest: int): bool {
+private fun hfUploadTensors(var backend: Backend, params: DeviceBuffer, slots: array<HfSlot>, tensors: array<HfTensor>, largest: int): bool {
     val staging = backend.allocate(largest * 2)
     if (staging == null) hfError = "cannot allocate a ${largest * 2}-byte staging buffer"
     val stage = move(staging) ?? return false
+    val byName: Map<string, int> = Map()
+    for (i in 0 until tensors.size) byName.set(tensors[i].name, i)
     for (slot in slots) {
-        var found: HfTensor? = null
-        for (t in tensors) if (t.name == slot.name) found = t
-        val tensor = found
-        if (tensor == null) {
+        val index = byName.get(slot.name)
+        if (index == null) {
             hfError = "the checkpoint has no tensor ${slot.name}"
             return false
         }
+        val tensor = tensors[index]
         if (tensor.count != slot.count) {
             hfError = "${slot.name} holds ${tensor.count} values, the configuration needs ${slot.count}"
             return false
         }
-        val ok = if (tensor.dtype == "F32") backend.upload(this.params, slot.offset, tensor.address, slot.count * 4)
+        val ok = if (tensor.dtype == "F32") backend.upload(params, slot.offset, tensor.address, slot.count * 4)
             else backend.upload(stage, 0, tensor.address, slot.count * 2) &&
-                backend.launch("train_bf16_to_f32_copy", kernelArgs().pointer(stage).pointer(this.params, slot.offset).u64(slot.count),
+                backend.launch("train_bf16_to_f32_copy", kernelArgs().pointer(stage).pointer(params, slot.offset).u64(slot.count),
                     [slot.count]) &&
                 backend.synchronize()
         if (!ok) {

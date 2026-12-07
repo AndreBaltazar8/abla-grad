@@ -260,37 +260,42 @@ extern "C" __global__ void train_embed_bwd(const unsigned *tokens, const float *
     atomicAdd(dwte + (unsigned long long)tokens[i / dim] * dim + i % dim, dout[i]);
 }
 
-// ---- RMSNorm, a block per row: out = x * rstd * w, rstd = 1 / sqrt(mean(x^2) + eps)
-extern "C" __global__ void train_rmsnorm_fwd(const float *x, const float *w, float *out, float *rstd, unsigned dim, float eps) {
+// ---- RMSNorm, a block per row: out = x * rstd * (wPlus + w), rstd = 1 / sqrt(mean(x^2) + eps). Row r uses weight row
+// r % wGroups (Qwen4's hyper-connection norm: one weight row per stream); wPlus 1 is the (1 + w) form.
+extern "C" __global__ void train_rmsnorm_fwd(const float *x, const float *w, float *out, float *rstd, unsigned dim, float eps,
+    unsigned wGroups, float wPlus) {
     __shared__ float scratch[33];
     const unsigned long long base = (unsigned long long)blockIdx.x * dim;
+    const float *wr = w + (unsigned long long)(blockIdx.x % wGroups) * dim;
     float sum = 0.0f;
     for (unsigned i = threadIdx.x; i < dim; i += blockDim.x) sum += x[base + i] * x[base + i];
     const float r = 1.0f / sqrtf(train_block_sum(sum, scratch) / float(dim) + eps);
-    for (unsigned i = threadIdx.x; i < dim; i += blockDim.x) out[base + i] = x[base + i] * r * w[i];
+    for (unsigned i = threadIdx.x; i < dim; i += blockDim.x) out[base + i] = x[base + i] * r * (wPlus + wr[i]);
     if (threadIdx.x == 0) rstd[blockIdx.x] = r;
 }
 
 // dx += r * (g - xhat * mean(g * xhat)), g = dout * w, xhat = x * r; dw += dout * xhat over the rows
 extern "C" __global__ void train_rmsnorm_bwd(const float *dout, const float *x, const float *w, const float *rstd, float *dx,
-    float *dw, unsigned dim) {
+    float *dw, unsigned dim, unsigned wGroups, float wPlus) {
     __shared__ float scratch[33];
     const unsigned long long base = (unsigned long long)blockIdx.x * dim;
+    const unsigned long long wBase = (unsigned long long)(blockIdx.x % wGroups) * dim;
     const float r = rstd[blockIdx.x];
     float dot = 0.0f;
-    for (unsigned i = threadIdx.x; i < dim; i += blockDim.x) dot += dout[base + i] * w[i] * x[base + i] * r;
+    for (unsigned i = threadIdx.x; i < dim; i += blockDim.x) dot += dout[base + i] * (wPlus + w[wBase + i]) * x[base + i] * r;
     const float mean = train_block_sum(dot, scratch) / float(dim);
     for (unsigned i = threadIdx.x; i < dim; i += blockDim.x) {
         const float xhat = x[base + i] * r;
-        dx[base + i] += r * (dout[base + i] * w[i] - xhat * mean);
-        atomicAdd(dw + i, dout[base + i] * xhat);
+        dx[base + i] += r * (dout[base + i] * (wPlus + w[wBase + i]) - xhat * mean);
+        atomicAdd(dw + wBase + i, dout[base + i] * xhat);
     }
 }
 
-// ---- between token rows [B*T, H*hd] and head-major [B, H, T, hd], rotating pairs (i, i + hd/2) by the position's
-// angle (rotate +1), its inverse (-1, the backward) or not at all (0). toHeads 1: rows -> heads; 0: heads -> rows.
+// ---- between token rows [B*T, H*hd] and head-major [B, H, T, hd], rotating pairs (i, i + rd/2) of the first rd
+// dimensions (rd = hd: all; partial rotary below) by the position's angle (rotate +1), its inverse (-1, the backward) or
+// not at all (0). toHeads 1: rows -> heads; 0: heads -> rows.
 extern "C" __global__ void train_rope_move(const float *in, float *out, unsigned B, unsigned T, unsigned H, unsigned hd,
-    float base, int rotate, unsigned toHeads) {
+    float base, int rotate, unsigned toHeads, unsigned rd) {
     const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned half = hd / 2;
     if (i >= (unsigned long long)B * T * H * half) return;
@@ -300,16 +305,26 @@ extern "C" __global__ void train_rope_move(const float *in, float *out, unsigned
     const unsigned long long row = ((unsigned long long)b * T + t) * H * hd + (unsigned long long)h * hd;
     const unsigned long long head = (((unsigned long long)b * H + h) * T + t) * hd;
     const unsigned long long src = toHeads ? row : head, dst = toHeads ? head : row;
-    const float x1 = in[src + p], x2 = in[src + p + half];
+    if (p >= rd / 2) {
+        // past the rotary part: the pair (p, p + half) of plain copies covers dims rd/2 + .. that rd does not rotate
+        const unsigned a = rd + (p - rd / 2) * 2;
+        if (a < hd) {
+            out[dst + a] = in[src + a];
+            out[dst + a + 1] = in[src + a + 1];
+        }
+        return;
+    }
+    const unsigned pr = rd / 2;
+    const float x1 = in[src + p], x2 = in[src + p + pr];
     float c = 1.0f, s = 0.0f;
     if (rotate != 0) {
-        const float inv = 1.0f / powf(base, float(2 * p) / float(hd));
+        const float inv = 1.0f / powf(base, float(2 * p) / float(rd));
         const float angle = float(t) * inv;
         c = cosf(angle);
         s = rotate > 0 ? sinf(angle) : -sinf(angle);
     }
     out[dst + p] = x1 * c - x2 * s;
-    out[dst + p + half] = x2 * c + x1 * s;
+    out[dst + p + pr] = x2 * c + x1 * s;
 }
 
 // ---- out[b, kv] = sum of in[b, kv * group + j] over j < group, matrices of `size` floats (gradients of shared k/v heads)

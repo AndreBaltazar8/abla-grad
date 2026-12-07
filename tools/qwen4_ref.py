@@ -15,14 +15,14 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
 
 
 def toy_config(a):
-    types = [("qwen_sparse_attention" if (i + 1) % 4 == 0 else "linear_attention") for i in range(a.layers)]
+    types = [("qwen_sparse_attention" if (i + 1) % a.attn_every == 0 else "linear_attention") for i in range(a.layers)]
     return Qwen4ExpTextConfig(
         vocab_size=a.vocab, hidden_size=a.dim, num_hidden_layers=a.layers, num_attention_heads=4, num_key_value_heads=2,
         head_dim=32, rope_parameters={"rope_type": "default", "rope_theta": 1000000.0, "partial_rotary_factor": 0.25,
                                       "mrope_section": [2, 1, 1], "mrope_interleaved": True},
         linear_conv_kernel_dim=4, linear_key_head_dim=16, linear_value_head_dim=16, linear_num_key_heads=2,
         linear_num_value_heads=4, moe_intermediate_size=32, shared_expert_intermediate_size=48, num_experts_per_tok=2,
-        num_experts=8, layer_types=types, hc_count=4, hc_lowrank=16, ple_layer_ids=[2], ple_embed_dim=32,
+        num_experts=8, layer_types=types, hc_count=4, hc_lowrank=16, ple_layer_ids=[a.ple_layer] if a.ple_layer else [], ple_embed_dim=32,
         ple_conv_kernel_size=4, ngram_size=3, heads_per_ngram=2, ngram_vocab_size_base=1000,
         make_ngram_vocab_size_divisible_by=8, indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=16,
         indexer_budget=256, indexer_compress_ratio=4, eos_token_id=1, bos_token_id=1, tie_word_embeddings=False,
@@ -45,6 +45,8 @@ def main():
     ap.add_argument("--dim", type=int, default=64)
     ap.add_argument("--vocab", type=int, default=1024)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--attn-every", type=int, default=4, help="every n-th layer is QSA attention, the rest Gated DeltaNet")
+    ap.add_argument("--ple-layer", type=int, default=2, help="the 1-based layer with the PLE n-gram embedding; 0: none")
     ap.add_argument("--steps", type=int, default=20)
     ap.add_argument("--batch", type=int, default=2)
     ap.add_argument("--seq", type=int, default=64)

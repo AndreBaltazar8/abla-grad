@@ -18,6 +18,7 @@ import "../train/llama_train.ab"
 import "../train/safetensors.ab"
 import "../train/gguf_export.ab"
 import "../train/nccl.ab"
+import "train_qwen4.ab"
 import "abla/fs"
 
 private fun trainUsage(): int {
@@ -90,7 +91,15 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
         return 1
     }
     // a Hugging Face checkpoint directory, or a weight file of tools/train_ref.py
-    val hf = Path(initPath + "/config.json").readTextResult().succeeded
+    val hfConfig = Path(initPath + "/config.json").readTextResult()
+    val hf = hfConfig.succeeded
+    if (hf && hfConfig.text.contains("qwen4_exp")) {
+        if (!tokenFile) {
+            println("train: a Qwen4 checkpoint trains on --tokens")
+            return 1
+        }
+        return trainQwen4(platform, initPath, tokensPath, steps, batch, seq, lr, wd, precision == "bf16")
+    }
     var init = FileMapping(0, 0)
     var configured: TrainConfig? = null
     if (hf) {

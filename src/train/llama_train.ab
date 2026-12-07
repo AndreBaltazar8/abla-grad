@@ -293,20 +293,20 @@ private fun TrainModel.rope(var backend: Backend, src: DeviceBuffer, srcOffset: 
     val c = this.config
     backend.launch("train_rope_move",
         kernelArgs().pointer(src, srcOffset).pointer(dst, dstOffset).u32(c.batch).u32(c.seq).u32(heads).u32(c.headDim).f32(c.base)
-            .i32(rotate).u32(if (toHeads) 1 else 0), [c.rows() * heads * c.headDim / 2])
+            .i32(rotate).u32(if (toHeads) 1 else 0).u32(c.headDim), [c.rows() * heads * c.headDim / 2])
 }
 
 private fun TrainModel.normFwd(var backend: Backend, x: int, w: int, out: DeviceBuffer, outOffset: int, rstd: int, rows: int, dim: int): bool =
     backend.launch("train_rmsnorm_fwd",
         kernelArgs().pointer(this.actBuffer, x).pointer(this.params, w).pointer(out, outOffset).pointer(this.actBuffer, rstd).u32(dim)
-            .f32(this.config.eps), [rows])
+            .f32(this.config.eps).u32(1).f32(0.0), [rows])
 
 // dx += the norm's input gradient; the weight's gradient (at gw, gwOffset) accumulates
 private fun TrainModel.normBwd(var backend: Backend, dout: DeviceBuffer, doutOffset: int, x: int, w: int, gw: DeviceBuffer, gwOffset: int,
     rstd: int, dx: DeviceBuffer, dxOffset: int, rows: int, dim: int): bool =
     backend.launch("train_rmsnorm_bwd",
         kernelArgs().pointer(dout, doutOffset).pointer(this.actBuffer, x).pointer(this.params, w).pointer(this.actBuffer, rstd)
-            .pointer(dx, dxOffset).pointer(gw, gwOffset).u32(dim), [rows])
+            .pointer(dx, dxOffset).pointer(gw, gwOffset).u32(dim).u32(1).f32(0.0), [rows])
 
 // AdamW on `count` parameters from byte `offset` with their gradients at (grads, gradOffset).
 private fun TrainModel.adamw(var backend: Backend, offset: int, grads: DeviceBuffer, gradOffset: int, count: int): bool {

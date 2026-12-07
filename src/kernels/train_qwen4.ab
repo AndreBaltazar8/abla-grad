@@ -1,0 +1,167 @@
+// Training kernels for Qwen4 (src/train/qwen4_train.ab): hyper-connections, the gated attention output, the shared
+// expert's gate. Token rows are N; the residual is hc streams of D, [N, hc, D]; forward and backward side by side.
+val kernelTrainQwen4 = """
+static __device__ __forceinline__ float q4t_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+static __device__ __forceinline__ float q4t_block_sum(float v, float *scratch) {
+    for (unsigned width = 16; width; width /= 2) v += __shfl_down_sync(0xffffffffu, v, width);
+    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    __syncthreads();
+    if (lane == 0) scratch[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        v = lane < blockDim.x / 32 ? scratch[lane] : 0.0f;
+        for (unsigned width = 16; width; width /= 2) v += __shfl_down_sync(0xffffffffu, v, width);
+        if (lane == 0) scratch[32] = v;
+    }
+    __syncthreads();
+    return scratch[32];
+}
+
+// y = silu(x); its backward dx = dy * silu'(x) * scale
+extern "C" __global__ void q4t_silu_fwd(const float *x, float *y, unsigned long long n) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = x[i] * q4t_sigmoid(x[i]);
+}
+
+extern "C" __global__ void q4t_silu_bwd(const float *dy, const float *x, float *dx, unsigned long long n, float scale) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float s = q4t_sigmoid(x[i]);
+    dx[i] = dy[i] * s * (1.0f + x[i] * (1.0f - s)) * scale;
+}
+
+// ---- the hyper-connection mixer: g = sigmoid(u) in place; mixed[t, d] = mean_c g[t, c, d] * xn[t, c, d]
+extern "C" __global__ void q4t_hc_mix_fwd(float *u, const float *xn, float *mixed, unsigned N, unsigned hc, unsigned D) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * D) return;
+    const unsigned long long t = i / D, d = i % D;
+    float sum = 0.0f;
+    for (unsigned c = 0; c < hc; ++c) {
+        const unsigned long long at = (t * hc + c) * D + d;
+        const float g = q4t_sigmoid(u[at]);
+        u[at] = g;
+        sum += g * xn[at];
+    }
+    mixed[i] = sum / float(hc);
+}
+
+// its backward from dmixed: dxn = dmixed / hc * g (written), du = dmixed / hc * xn * g (1 - g) (written)
+extern "C" __global__ void q4t_hc_mix_bwd(const float *dmixed, const float *g, const float *xn, float *dxn, float *du, unsigned N,
+    unsigned hc, unsigned D) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * hc * D) return;
+    const unsigned long long t = i / ((unsigned long long)hc * D), d = i % D;
+    const float dp = dmixed[t * D + d] / float(hc);
+    dxn[i] = dp * g[i];
+    du[i] = dp * xn[i] * g[i] * (1.0f - g[i]);
+}
+
+// inj = 2 sigmoid(v) in place (v already scaled by 1 / hc); its backward dv = dinj * inj (1 - inj / 2) * scale
+extern "C" __global__ void q4t_inject_fwd(float *v, unsigned long long n) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) v[i] = 2.0f * q4t_sigmoid(v[i]);
+}
+
+extern "C" __global__ void q4t_inject_bwd(const float *dinj, const float *inj, float *dv, unsigned long long n, float scale) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dv[i] = dinj[i] * inj[i] * (1.0f - 0.5f * inj[i]) * scale;
+}
+
+// ---- the combine: next[t, c, d] = res[t, c, d] + inj[t, c] * out[t, d]
+extern "C" __global__ void q4t_hc_combine_fwd(const float *res, const float *inj, const float *out, float *next, unsigned N,
+    unsigned hc, unsigned D) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * hc * D) return;
+    const unsigned long long tc = i / D, t = tc / hc, d = i % D;
+    next[i] = res[i] + inj[tc] * out[t * D + d];
+}
+
+// its backward, a block per token: dout[t, d] = sum_c inj[t, c] dnext[t, c, d]; dinj[t, c] = dnext[t, c] . out[t]
+extern "C" __global__ void q4t_hc_combine_bwd(const float *dnext, const float *inj, const float *out, float *dout, float *dinj,
+    unsigned hc, unsigned D) {
+    __shared__ float scratch[33];
+    const unsigned long long t = blockIdx.x;
+    for (unsigned d = threadIdx.x; d < D; d += blockDim.x) {
+        float sum = 0.0f;
+        for (unsigned c = 0; c < hc; ++c) sum += inj[t * hc + c] * dnext[(t * hc + c) * D + d];
+        dout[t * D + d] = sum;
+    }
+    for (unsigned c = 0; c < hc; ++c) {
+        float dot = 0.0f;
+        for (unsigned d = threadIdx.x; d < D; d += blockDim.x) dot += dnext[(t * hc + c) * D + d] * out[t * D + d];
+        dot = q4t_block_sum(dot, scratch);
+        if (threadIdx.x == 0) dinj[t * hc + c] = dot;
+    }
+}
+
+// x[t] = sum of the hc streams of r[t] (the residual's gradient into a replicated input: the embedding)
+extern "C" __global__ void q4t_stream_sum(const float *r, float *x, unsigned N, unsigned hc, unsigned D) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * D) return;
+    const unsigned long long t = i / D, d = i % D;
+    float sum = 0.0f;
+    for (unsigned c = 0; c < hc; ++c) sum += r[(t * hc + c) * D + d];
+    x[i] = sum;
+}
+
+// r[t, c] = x[t] for every stream c
+extern "C" __global__ void q4t_stream_repeat(const float *x, float *r, unsigned N, unsigned hc, unsigned D) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * hc * D) return;
+    const unsigned long long t = i / ((unsigned long long)hc * D), d = i % D;
+    r[i] = x[t * D + d];
+}
+
+// ---- attention: q_proj gives per head hd query values then hd gate values; split into q [N, H*hd] and gate [N, H*hd]
+// (merge: the backward)
+extern "C" __global__ void q4t_split_qgate(const float *qg, float *q, float *gate, unsigned N, unsigned H, unsigned hd, unsigned merge) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * H * hd) return;
+    const unsigned long long th = i / hd, e = i % hd;
+    const unsigned long long src = th * 2 * hd + e;
+    if (merge) {
+        float *out = const_cast<float *>(qg);
+        out[src] = q[i];
+        out[src + hd] = gate[i];
+    } else {
+        q[i] = qg[src];
+        gate[i] = qg[src + hd];
+    }
+}
+
+// a = o * sigmoid(gate); backward do = da * s, dgate = da * o * s (1 - s)
+extern "C" __global__ void q4t_out_gate_fwd(const float *o, const float *gate, float *a, unsigned long long n) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) a[i] = o[i] * q4t_sigmoid(gate[i]);
+}
+
+extern "C" __global__ void q4t_out_gate_bwd(const float *da, const float *o, const float *gate, float *dO, float *dgate,
+    unsigned long long n) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float s = q4t_sigmoid(gate[i]);
+    dO[i] = da[i] * s;
+    dgate[i] = da[i] * o[i] * s * (1.0f - s);
+}
+
+// ---- the shared expert: out[t] += sigmoid(sg[t]) * shared[t]; backward dshared = dout * s, dsg = (dout . shared) s (1 - s)
+extern "C" __global__ void q4t_shared_add(const float *sg, const float *shared, float *out, unsigned N, unsigned D) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * D) return;
+    out[i] += q4t_sigmoid(sg[i / D]) * shared[i];
+}
+
+extern "C" __global__ void q4t_shared_bwd(const float *dout, const float *sg, const float *shared, float *dshared, float *dsg, unsigned D) {
+    __shared__ float scratch[33];
+    const unsigned long long t = blockIdx.x;
+    const float s = q4t_sigmoid(sg[t]);
+    float dot = 0.0f;
+    for (unsigned d = threadIdx.x; d < D; d += blockDim.x) {
+        dshared[t * D + d] = dout[t * D + d] * s;
+        dot += dout[t * D + d] * shared[t * D + d];
+    }
+    dot = q4t_block_sum(dot, scratch);
+    if (threadIdx.x == 0) dsg[t] = dot * s * (1.0f - s);
+}
+"""
