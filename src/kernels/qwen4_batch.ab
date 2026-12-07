@@ -424,6 +424,15 @@ extern "C" __global__ void qwen4_idx_select_b(const float *scores, unsigned *sel
     if (t == 0) sel[0] = budget * ratio + tail;
 }
 
+// The MTP block's input per stream: out[t][c] = [e[t] ; h[t][c]] (2n values), e and h already normed.
+extern "C" __global__ void qwen4_mtp_eh_in_b(const float *e, const float *h, float *out, unsigned n, unsigned hc) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2 * n * hc) return;
+    const unsigned t = blockIdx.y, c = i / (2 * n), j = i % (2 * n);
+    out[static_cast<unsigned long long>(t) * hc * 2 * n + i] = j < n ? e[static_cast<unsigned long long>(t) * n + j]
+        : h[(static_cast<unsigned long long>(t) * hc + c) * n + (j - n)];
+}
+
 // The routed experts of T tokens: slot s (of nUsed * T) is expert ids[s] for token s / nUsed, x token stride xStride.
 extern "C" __global__ void __launch_bounds__(128) qwen4_q4k_gate_up_b(const unsigned char *gate, const unsigned char *up,
     const float *x, float *act, unsigned rows, unsigned cols, const unsigned *ids, unsigned long long gateStride,

@@ -208,7 +208,7 @@ fun cmdGenerate(platform: Platform, args: array<string>): int {
     val sampler = tokenSampler(options.temperature, options.topP, options.seed)
     val stream = Utf8TokenStream()
     if (architecture == "qwen4exp") {
-        val result = qwen4Generate(platform, options.model, file, tokenizer, ids, context, options.maxTokens, sampler, options.speculate,
+        val result = qwen4Generate(platform, options.model, file, tokenizer, ids, context, options.maxTokens, sampler, options.speculate, options.drafter,
             { token -> print(stream.push(tokenizer.decode([token]))) })
         if (result == 0) print(stream.finish())
         return result
@@ -222,13 +222,14 @@ fun cmdGenerate(platform: Platform, args: array<string>): int {
 // Qwen4: the model loads from its path (all shards); prompt then greedy or sampled continuation, with the decode rate on stderr.
 private fun qwen4Generate(
     platform: Platform, path: string, file: GgufFile, tokenizer: Tokenizer, prompt: array<int>, context: int,
-    maxTokens: int, var sampler: TokenSampler, speculate: string, var emit: FnMut(int) -> void
+    maxTokens: int, var sampler: TokenSampler, speculate: string, drafter: string, var emit: FnMut(int) -> void
 ): int {
     if (prompt.size == 0) return generateError("prompt tokenized to zero tokens")
     if (context < prompt.size || maxTokens > context - prompt.size) return generateError("prompt and continuation do not fit --ctx $context")
     val stops = generationStops(file, tokenizer, "qwen4exp")
     var backend = platform.createBackend(0) ?? return generateError(platform.lastError())
-    var model = qwen4Load(backend, path, context) ?? return generateError("${qwen4LastError()} (${platform.lastError()})")
+    var model = qwen4Load(backend, path, context, drafter) ?? return generateError("${qwen4LastError()} (${platform.lastError()})")
+    if (model.mtp != null && sampler.temperature == 0.0 && speculate == "auto") return qwen4GenerateMtp(platform, model, backend, stops, prompt, context, maxTokens, emit)
     if (model.offloadedLayers > 0) eprintln("generate: the experts of ${model.offloadedLayers} layers stay in host memory (device memory is short)")
     val start = monotonicNanoseconds()
     // all but the last prompt token in batches; the last one through the decode path, which leaves its logits
@@ -350,4 +351,78 @@ private fun qwen4LookupDrafts(history: array<int>, limit: int): array<int> {
         n -= 1
     }
     out
+}
+
+// Greedy decoding with the MTP draft head (--drafter mtp-*.gguf): each round drafts up to ABLA_GRAD_QWEN4_MTP_DRAFTS
+// tokens (default 3) with the head, verifies [current, drafts...] in one batch, keeps the accepted prefix, and catches
+// the head up on the kept tokens. The output is the plain greedy output.
+private fun qwen4GenerateMtp(platform: Platform, var model: Qwen4Model, var backend: Backend, stops: array<int>, prompt: array<int>,
+    context: int, maxTokens: int, var emit: FnMut(int) -> void): int {
+    val maxDrafts = (processEnvironmentOr("ABLA_GRAD_QWEN4_MTP_DRAFTS", "3").parseInt()) ?? 3
+    val start = monotonicNanoseconds()
+    var pos = 0
+    var lastT = 0
+    while (pos < prompt.size) {
+        val count = if (prompt.size - pos < QWEN4_MAX_BATCH) prompt.size - pos else QWEN4_MAX_BATCH
+        val chunk: array<int> = []
+        for (i in 0 until count) chunk.append(prompt[pos + i])
+        if (!model.forwardBatch(backend, chunk, count)) return generateError("${qwen4LastError()} (${platform.lastError()})")
+        if (!model.mtpCatchUp(backend, chunk, pos)) return generateError("${qwen4LastError()} (${platform.lastError()})")
+        lastT = count
+        pos = pos + count
+    }
+    // the logits of the prompt's last token: the trunk's batch logits were overwritten by the catch-up only if it
+    // produced logits, which it does not
+    var current = model.argmaxBatch(backend, lastT - 1)
+    val decodeStart = monotonicNanoseconds()
+    var generated = 0
+    var drafted = 0
+    var accepted = 0
+    var rounds = 0
+    var done = false
+    while (!done) {
+        if (current < 0) return generateError("model returned no usable logits (${qwen4LastError()})")
+        for (id in stops) if (id == current) done = true
+        if (done) break
+        emit(current)
+        generated += 1
+        if (generated >= maxTokens) break
+        val p = model.tokens.size
+        val room = context - p - 1
+        var k = if (room < maxDrafts) room else maxDrafts
+        if (k > QWEN4_MAX_BATCH - 1) k = QWEN4_MAX_BATCH - 1
+        val batch: array<int> = [current]
+        var token = current
+        for (i in 0 until k) {
+            val d = model.mtpDraft(backend, token, p + i, i == 0)
+            if (d < 0) return generateError("${qwen4LastError()} (${platform.lastError()})")
+            batch.append(d)
+            token = d
+        }
+        val predicted = model.verify(backend, batch) ?? return generateError("${qwen4LastError()} (${platform.lastError()})")
+        var a = 0
+        while (a < k && batch[a + 1] == predicted[a]) a += 1
+        if (!model.accept(backend, a + 1, batch.size)) return generateError("${qwen4LastError()} (${platform.lastError()})")
+        val kept: array<int> = []
+        for (i in 0..a) kept.append(batch[i])
+        if (!model.mtpCatchUp(backend, kept, p)) return generateError("${qwen4LastError()} (${platform.lastError()})")
+        drafted += k
+        accepted += a
+        rounds += 1
+        for (i in 1..a) {
+            if (done) break
+            for (id in stops) if (id == batch[i]) done = true
+            if (done) break
+            emit(batch[i])
+            generated += 1
+            if (generated >= maxTokens) done = true
+        }
+        current = predicted[a]
+    }
+    val end = monotonicNanoseconds()
+    val promptSeconds = f64FromInt(decodeStart - start) / 1000000000.0
+    val decodeSeconds = f64FromInt(end - decodeStart) / 1000000000.0
+    eprintln("\ngenerate: MTP $rounds rounds accepted $accepted of $drafted drafted tokens")
+    eprintln("generate: prompt ${prompt.size} tokens in ${promptSeconds} s, $generated tokens in ${decodeSeconds} s (${f64FromInt(generated) / decodeSeconds} tok/s)")
+    0
 }
