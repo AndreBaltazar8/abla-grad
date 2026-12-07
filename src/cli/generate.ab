@@ -1,3 +1,4 @@
+import "abla/process/environment"
 import "abla/float/text"
 import "abla/float"
 import "abla/fs"
@@ -207,7 +208,7 @@ fun cmdGenerate(platform: Platform, args: array<string>): int {
     val sampler = tokenSampler(options.temperature, options.topP, options.seed)
     val stream = Utf8TokenStream()
     if (architecture == "qwen4exp") {
-        val result = qwen4Generate(platform, options.model, file, tokenizer, ids, context, options.maxTokens, sampler,
+        val result = qwen4Generate(platform, options.model, file, tokenizer, ids, context, options.maxTokens, sampler, options.speculate,
             { token -> print(stream.push(tokenizer.decode([token]))) })
         if (result == 0) print(stream.finish())
         return result
@@ -221,7 +222,7 @@ fun cmdGenerate(platform: Platform, args: array<string>): int {
 // Qwen4: the model loads from its path (all shards); prompt then greedy or sampled continuation, with the decode rate on stderr.
 private fun qwen4Generate(
     platform: Platform, path: string, file: GgufFile, tokenizer: Tokenizer, prompt: array<int>, context: int,
-    maxTokens: int, var sampler: TokenSampler, var emit: FnMut(int) -> void
+    maxTokens: int, var sampler: TokenSampler, speculate: string, var emit: FnMut(int) -> void
 ): int {
     if (prompt.size == 0) return generateError("prompt tokenized to zero tokens")
     if (context < prompt.size || maxTokens > context - prompt.size) return generateError("prompt and continuation do not fit --ctx $context")
@@ -242,18 +243,69 @@ private fun qwen4Generate(
     if (!model.forward(backend, prompt[pos], pos)) return generateError("${qwen4LastError()} (${platform.lastError()})")
     val decodeStart = monotonicNanoseconds()
     var generated = 0
-    for (index in 0 until maxTokens) {
-        val token = if (sampler.temperature == 0.0) model.argmax(backend)
-            else sampler.choose(model.readLogits(backend) ?? return generateError(qwen4LastError()))
-        if (token < 0) return generateError("model returned no usable logits")
-        var stop = false
-        for (id in stops) if (id == token) stop = true
-        if (stop) break
-        emit(token)
+    // greedy decoding with --speculate auto drafts from the context (prompt lookup) and verifies drafts in one batch
+    val lookup = speculate == "auto" && sampler.temperature == 0.0
+    val history: array<int> = []
+    for (id in prompt) history.append(id)
+    var drafted = 0
+    var acceptedDrafts = 0
+    var verifies = 0
+    // drafts per verification follow the acceptance: double after a full accept, drop to what was accepted (at least
+    // 1) after a miss; a verification that accepts nothing pauses drafting for 4 tokens, 32 below a third accepted
+    var draftCap = 4
+    var pause = 0
+    var current = if (sampler.temperature == 0.0) model.argmax(backend)
+        else sampler.choose(model.readLogits(backend) ?? return generateError(qwen4LastError()))
+    var done = false
+    while (!done) {
+        if (current < 0) return generateError("model returned no usable logits")
+        for (id in stops) if (id == current) done = true
+        if (done) break
+        emit(current)
+        history.append(current)
         generated += 1
-        if (index + 1 < maxTokens && !model.forward(backend, token, prompt.size + index))
-            return generateError("${qwen4LastError()} (${platform.lastError()})")
+        if (generated >= maxTokens) break
+        val pos = model.tokens.size
+        val room = context - pos
+        var cap = if (room - 1 < draftCap) room - 1 else draftCap
+        if (pause > 0) {
+            pause -= 1
+            cap = 0
+        }
+        val drafts = if (lookup && cap >= 1) qwen4LookupDrafts(history, cap) else []
+        if (drafts.size > 0) {
+            val batch: array<int> = [current]
+            for (d in drafts) batch.append(d)
+            val verifyStart = monotonicNanoseconds()
+            val predicted = model.verify(backend, batch) ?? return generateError("${qwen4LastError()} (${platform.lastError()})")
+            if (qwen4SpecTrace) eprintln("verify T=${batch.size} ${f64FromInt(monotonicNanoseconds() - verifyStart) / 1000000.0} ms")
+            var accepted = 0
+            while (accepted < drafts.size && drafts[accepted] == predicted[accepted]) accepted += 1
+            if (!model.accept(backend, accepted + 1, batch.size)) return generateError("${qwen4LastError()} (${platform.lastError()})")
+            drafted += drafts.size
+            acceptedDrafts += accepted
+            if (accepted == drafts.size) draftCap = if (draftCap * 2 > QWEN4_MAX_BATCH - 1) QWEN4_MAX_BATCH - 1 else draftCap * 2
+            else draftCap = if (accepted < 1) 1 else accepted
+            // a verification costs more than a decode step, so drafting pauses longer while few drafts are kept
+            if (accepted == 0) pause = if (verifies >= 4 && acceptedDrafts * 3 < drafted) 32 else 4
+            verifies += 1
+            for (i in 0 until accepted) {
+                if (done) break
+                for (id in stops) if (id == drafts[i]) done = true
+                if (done) break
+                emit(drafts[i])
+                history.append(drafts[i])
+                generated += 1
+                if (generated >= maxTokens) done = true
+            }
+            current = predicted[accepted]
+        } else {
+            if (!model.forward(backend, current, pos)) return generateError("${qwen4LastError()} (${platform.lastError()})")
+            current = if (sampler.temperature == 0.0) model.argmax(backend)
+                else sampler.choose(model.readLogits(backend) ?? return generateError(qwen4LastError()))
+        }
     }
+    if (verifies > 0) eprintln("\ngenerate: $verifies verifications accepted $acceptedDrafts of $drafted drafted tokens")
     val end = monotonicNanoseconds()
     val promptSeconds = f64FromInt(decodeStart - start) / 1000000000.0
     val decodeSeconds = f64FromInt(end - decodeStart) / 1000000000.0
@@ -268,4 +320,34 @@ private fun drafterFor(options: GenerateArgs): string {
     val slash = options.model.lastIndexOf("/")
     val directory = if (slash >= 0) options.model.codePointSlice(0, slash + 1) else ""
     "${directory}dspark-Inkling-2-Mini-Q8_0.gguf"
+}
+
+private val qwen4SpecTrace = processEnvironmentOr("ABLA_GRAD_QWEN4_SPEC_TRACE", "") != ""
+
+// Prompt lookup: the tokens that followed the latest earlier occurrence of the context's last 3 (else 2) tokens, at most
+// `limit` of them; none without a match.
+private fun qwen4LookupDrafts(history: array<int>, limit: int): array<int> {
+    val out: array<int> = []
+    val size = history.size
+    var n = 3
+    while (n >= 2) {
+        if (size > n) {
+            var j = size - n - 1
+            while (j >= 0) {
+                var same = true
+                for (k in 0 until n) if (history[j + k] != history[size - n + k]) same = false
+                if (same) {
+                    var at = j + n
+                    while (at < size && out.size < limit) {
+                        out.append(history[at])
+                        at += 1
+                    }
+                    return out
+                }
+                j -= 1
+            }
+        }
+        n -= 1
+    }
+    out
 }
