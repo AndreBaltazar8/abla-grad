@@ -9,16 +9,20 @@ import "abla/unsafe/memory/raw"
 import "../src/backend/backend.ab"
 import "../macos/probe/probe_add.ab"
 
+// The host memory behind HostAddBackend's buffers. It lives here, not in the backend, because a class used as the plain
+// interface Backend may not hold a resource (ablac 0.2.83, docs/migrating-to-v0.2.83.md section 1). It lives until exit.
+private val hostAddMemory: array<NativeByteBuffer> = []
+
 // add in host memory: a DeviceBuffer's handle is its host address. `fault` breaks it: "wrong" adds 1 to element 7,
 // "overrun" also writes the element past the end, "norecord" refuses recordings.
-class HostAddBackend(val fault: string = "", val memory: array<NativeByteBuffer> = [], var recording: bool = false,
+class HostAddBackend(val fault: string = "", var recording: bool = false,
     val recorded: array<KernelArgs> = [], val launches: array<array<KernelArgs>> = []) : Backend {
     fun name(): string = "host add"
     fun supportsFp8Kv(): bool = false
     trusted fun allocate(bytes: int): DeviceBuffer? {
         val buffer = nativeByteBuffer(bytes)
         val address = nativePointerAddress(buffer.address)
-        this.memory.append(move(buffer))
+        hostAddMemory.append(move(buffer))
         DeviceBuffer(this, address, bytes)
     }
     trusted fun upload(destination: DeviceBuffer, offset: int, hostAddress: int, bytes: int): bool {
