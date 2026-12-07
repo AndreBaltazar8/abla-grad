@@ -230,9 +230,16 @@ private fun qwen4Generate(
     var model = qwen4Load(backend, path, context) ?? return generateError("${qwen4LastError()} (${platform.lastError()})")
     if (model.offloadedLayers > 0) eprintln("generate: the experts of ${model.offloadedLayers} layers stay in host memory (device memory is short)")
     val start = monotonicNanoseconds()
-    for (pos in 0 until prompt.size) {
-        if (!model.forward(backend, prompt[pos], pos)) return generateError("${qwen4LastError()} (${platform.lastError()})")
+    // all but the last prompt token in batches; the last one through the decode path, which leaves its logits
+    var pos = 0
+    while (pos + 1 < prompt.size) {
+        val count = if (prompt.size - 1 - pos < QWEN4_MAX_BATCH) prompt.size - 1 - pos else QWEN4_MAX_BATCH
+        val chunk: array<int> = []
+        for (i in 0 until count) chunk.append(prompt[pos + i])
+        if (!model.forwardBatch(backend, chunk, count)) return generateError("${qwen4LastError()} (${platform.lastError()})")
+        pos = pos + count
     }
+    if (!model.forward(backend, prompt[pos], pos)) return generateError("${qwen4LastError()} (${platform.lastError()})")
     val decodeStart = monotonicNanoseconds()
     var generated = 0
     for (index in 0 until maxTokens) {
