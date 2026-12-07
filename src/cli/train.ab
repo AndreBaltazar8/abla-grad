@@ -16,10 +16,11 @@ import "../backend/platform.ab"
 import "../gguf/mapping.ab"
 import "../train/llama_train.ab"
 import "../train/safetensors.ab"
+import "../train/gguf_export.ab"
 import "abla/fs"
 
 private fun trainUsage(): int {
-    println("usage: abla-grad train --init WEIGHTS.bin --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X] [--save OUT] [--sample N] [--precision f32|bf16]\n       [--moments f32|bf16] [--recompute 1] [--tokens U32FILE]")
+    println("usage: abla-grad train --init WEIGHTS.bin --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X] [--save OUT] [--sample N] [--precision f32|bf16]\n       [--moments f32|bf16] [--recompute 1] [--tokens U32FILE] [--eval 1] [--export-gguf OUT.gguf]")
     2
 }
 
@@ -43,6 +44,8 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
     var moments = "f32"
     var recompute = false
     var tokensPath = ""
+    var exportPath = ""
+    var evaluate = false
     var i = 0
     while (i + 1 < args.size) {
         val flag = args[i]
@@ -61,6 +64,8 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
             "--moments" -> moments = value
             "--recompute" -> recompute = value == "1"
             "--tokens" -> tokensPath = value
+            "--export-gguf" -> exportPath = value
+            "--eval" -> evaluate = value == "1"
             else -> return trainUsage()
         }
         i += 2
@@ -144,6 +149,31 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
             return 1
         }
         eprintln("train: saved $savePath")
+    }
+    if (evaluate) {
+        // the loss on step 0's batch
+        val inputs: array<int> = []
+        val targets: array<int> = []
+        for (b in 0 until batch) {
+            val offset = (b * seq) % span
+            for (t in 0 until seq) {
+                inputs.append(tokenAt(data.address, offset + t, tokenFile))
+                targets.append(tokenAt(data.address, offset + t + 1, tokenFile))
+            }
+        }
+        println("eval loss ${model.evalLoss(backend, inputs, targets)}")
+    }
+    if (exportPath != "") {
+        if (!hf) {
+            println("train: --export-gguf needs --init to be a Hugging Face checkpoint directory (for its tokenizer)")
+            return 1
+        }
+        val exportStart = monotonicNanoseconds()
+        if (!model.exportGguf(backend, exportPath, initPath, "abla-grad trained")) {
+            println("train: ${ggufExportLastError()} ${platform.lastDiagnostic()}")
+            return 1
+        }
+        eprintln("train: wrote $exportPath in ${f64FromInt(monotonicNanoseconds() - exportStart) / 1000000000.0} s")
     }
     if (sample > 0) {
         // greedy bytes after the data's first line, in a window of seq tokens (batch row 0; causal, so the padding after

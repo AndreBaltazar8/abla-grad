@@ -409,6 +409,12 @@ extern "C" __global__ void train_bf16_to_f32_copy(const unsigned short *in, floa
     if (i < n) out[i] = train_bf16_to_f32(in[i]);
 }
 
+// ---- f32 parameters rounded to bf16 (GGUF export)
+extern "C" __global__ void train_f32_to_bf16_copy(const float *in, unsigned short *out, unsigned long long n) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = train_f32_to_bf16(in[i]);
+}
+
 // ---- AdamW as torch's single-tensor step: p *= 1 - lr * wd; m += (1 - b1)(g - m); v = b2 v + (1 - b2) g^2;
 // p -= stepSize * m / (sqrt(v) / bc2sqrt + eps), stepSize = lr / (1 - b1^t), bc2sqrt = sqrt(1 - b2^t)
 extern "C" __global__ void train_adamw(float *p, const float *g, float *m, float *v, unsigned long long n, float decay,

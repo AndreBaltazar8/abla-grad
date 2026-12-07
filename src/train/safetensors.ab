@@ -69,7 +69,7 @@ private fun hfShardTensors(address: int, size: int, var out: array<HfTensor>): b
     if (size < 8) return false
     val headerBytes = hfU64At(address)
     if (headerBytes <= 0 || 8 + headerBytes > size) return false
-    val parsed = jsonParse(hfText(address + 8, headerBytes))
+    val parsed = jsonParse(hfText(address + 8, headerBytes), jsonPermissiveLimits)
     if (!parsed.succeeded) return false
     val header = parsed.value
     val data = address + 8 + headerBytes

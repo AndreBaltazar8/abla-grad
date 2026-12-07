@@ -1,0 +1,272 @@
+// Exporting a trained model as GGUF for llama.cpp (and the engines that read its files): llama.cpp's qwen3 or llama
+// architecture, bf16 matrices and f32 norms, with the tokenizer (byte-level BPE) and chat template of the Hugging
+// Face checkpoint the training started from. For llama the q and k rows go from the checkpoint's rotate-half order
+// to the interleaved pairs llama.cpp's llama rotary uses, as its converter does.
+import "abla/fs"
+import "abla/json"
+import "abla/text"
+import "abla/bytes"
+import "abla/float"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "../backend/backend.ab"
+import "llama_train.ab"
+import "files.ab"
+
+private var exportError = ""
+fun ggufExportLastError(): string = exportError
+
+private fun le(value: int, bytes: int): string {
+    val parts: array<string> = []
+    var v = value
+    for (i in 0 until bytes) {
+        parts.append(byteEncode(v % 256))
+        v = v / 256
+    }
+    textJoin(parts, "")
+}
+
+private fun ggufStr(value: string): string = le(value.size, 8) + value
+
+// GGUF metadata, appended as encoded pieces.
+private class GgufMeta(val parts: array<string>, var count: int = 0) {
+    fun key(name: string, kind: int): void {
+        this.parts.append(ggufStr(name))
+        this.parts.append(le(kind, 4))
+        this.count = this.count + 1
+    }
+    fun u32(name: string, value: int): void {
+        this.key(name, 4)
+        this.parts.append(le(value, 4))
+    }
+    fun f32(name: string, value: f32): void {
+        this.key(name, 6)
+        this.parts.append(le(f32ToBits(value), 4))
+    }
+    fun boolean(name: string, value: bool): void {
+        this.key(name, 7)
+        this.parts.append(byteEncode(if (value) 1 else 0))
+    }
+    fun str(name: string, value: string): void {
+        this.key(name, 8)
+        this.parts.append(ggufStr(value))
+    }
+    fun strings(name: string, values: array<string>): void {
+        this.key(name, 9)
+        this.parts.append(le(8, 4))
+        this.parts.append(le(values.size, 8))
+        for (v in values) this.parts.append(ggufStr(v))
+    }
+    fun ints(name: string, values: array<int>): void {
+        this.key(name, 9)
+        this.parts.append(le(5, 4))
+        this.parts.append(le(values.size, 8))
+        for (v in values) this.parts.append(le(v, 4))
+    }
+}
+
+// One exported tensor: its GGUF name, its byte offset in the parameters, its shape [rows, cols] (rows 1 for a
+// vector), whether it is stored as bf16, and for llama q/k the heads whose rows are reordered (0: none).
+private class ExportTensor(val name: string, val offset: int, val rows: int, val cols: int, val bf16: bool, val permuteHeads: int)
+
+private fun exportTensors(model: TrainModel, llama: bool): array<ExportTensor> {
+    val c = model.config
+    val D = c.dim
+    val out: array<ExportTensor> = []
+    out.append(ExportTensor("token_embd.weight", model.wte, c.vocab, D, true, 0))
+    for (l in 0 until c.layers) {
+        val p = model.layers[l]
+        val at = "blk.$l."
+        out.append(ExportTensor(at + "attn_norm.weight", p.attnNorm, 1, D, false, 0))
+        out.append(ExportTensor(at + "attn_q.weight", p.wq, c.qDim(), D, true, if (llama) c.heads else 0))
+        out.append(ExportTensor(at + "attn_k.weight", p.wk, c.kvDim(), D, true, if (llama) c.kvHeads else 0))
+        out.append(ExportTensor(at + "attn_v.weight", p.wv, c.kvDim(), D, true, 0))
+        out.append(ExportTensor(at + "attn_output.weight", p.wo, D, c.qDim(), true, 0))
+        if (c.qkNorm()) {
+            out.append(ExportTensor(at + "attn_q_norm.weight", p.qNorm, 1, c.headDim, false, 0))
+            out.append(ExportTensor(at + "attn_k_norm.weight", p.kNorm, 1, c.headDim, false, 0))
+        }
+        out.append(ExportTensor(at + "ffn_norm.weight", p.mlpNorm, 1, D, false, 0))
+        out.append(ExportTensor(at + "ffn_gate.weight", p.w1, c.ffn, D, true, 0))
+        out.append(ExportTensor(at + "ffn_up.weight", p.w3, c.ffn, D, true, 0))
+        out.append(ExportTensor(at + "ffn_down.weight", p.w2, D, c.ffn, true, 0))
+    }
+    out.append(ExportTensor("output_norm.weight", model.finalNorm, 1, D, false, 0))
+    if (!c.tied()) out.append(ExportTensor("output.weight", model.wout, c.vocab, D, true, 0))
+    out
+}
+
+private fun exportBytes(t: ExportTensor): int = t.rows * t.cols * (if (t.bf16) 2 else 4)
+
+private fun readJson(path: string): Json? {
+    val read = Path(path).readTextResult()
+    if (!read.succeeded) return null
+    // tokenizer.json is past the default limits (11 MB, ~150K vocabulary members)
+    val parsed = jsonParse(read.text, jsonPermissiveLimits)
+    if (parsed.succeeded) parsed.value else null
+}
+
+// The tokenizer metadata of a checkpoint's tokenizer.json (and tokenizer_config.json's chat template).
+private fun exportTokenizer(var meta: GgufMeta, dir: string, vocab: int, model: string, config: Json): bool {
+    val tokenizer = readJson(dir + "/tokenizer.json")
+    if (tokenizer == null) {
+        exportError = "cannot read $dir/tokenizer.json"
+        return false
+    }
+    val bpe = tokenizer.get("model")
+    if (bpe.getString("type") != "BPE") {
+        exportError = "only byte-level BPE tokenizers export"
+        return false
+    }
+    val tokens: array<string> = []
+    val types: array<int> = []
+    for (i in 0 until vocab) {
+        tokens.append("[PAD$i]")
+        types.append(5)
+    }
+    val map = bpe.get("vocab")
+    for (i in 0 until map.keys.size) {
+        val id = map.values[i].asInt()
+        if (id >= 0 && id < vocab) {
+            tokens[id] = map.keys[i]
+            types[id] = 1
+        }
+    }
+    val added = tokenizer.get("added_tokens")
+    for (i in 0 until added.size()) {
+        val token = added.at(i)
+        val id = token.getInt("id")
+        if (id >= 0 && id < vocab) {
+            tokens[id] = token.getString("content")
+            types[id] = if (token.get("special").asBoolean()) 3 else 4
+        }
+    }
+    val merges: array<string> = []
+    val list = bpe.get("merges")
+    for (i in 0 until list.size()) {
+        val merge = list.at(i)
+        merges.append(if (merge.isArray()) merge.at(0).asString() + " " + merge.at(1).asString() else merge.asString())
+    }
+    meta.str("tokenizer.ggml.model", "gpt2")
+    meta.str("tokenizer.ggml.pre", if (model == "qwen3") "qwen2" else "llama-bpe")
+    meta.strings("tokenizer.ggml.tokens", tokens)
+    meta.ints("tokenizer.ggml.token_type", types)
+    meta.strings("tokenizer.ggml.merges", merges)
+    if (config.has("bos_token_id") && config.get("bos_token_id").isNumber()) meta.u32("tokenizer.ggml.bos_token_id", config.getInt("bos_token_id"))
+    val eos = config.get("eos_token_id")
+    if (eos.isNumber()) meta.u32("tokenizer.ggml.eos_token_id", eos.asInt())
+    else if (eos.isArray() && eos.size() > 0) meta.u32("tokenizer.ggml.eos_token_id", eos.at(0).asInt())
+    if (model == "qwen3" && config.has("bos_token_id")) meta.u32("tokenizer.ggml.padding_token_id", config.getInt("bos_token_id"))
+    val tokenizerConfig = readJson(dir + "/tokenizer_config.json")
+    if (tokenizerConfig != null) {
+        meta.boolean("tokenizer.ggml.add_bos_token", tokenizerConfig.get("add_bos_token").asBoolean())
+        val template = tokenizerConfig.getString("chat_template")
+        if (template != "") meta.str("tokenizer.chat_template", template)
+    }
+    true
+}
+
+private trusted fun stringAddress(value: string): int = nativeStringDataAddress(value)
+
+// Writes the model as GGUF at `path`, its tokenizer and architecture from the checkpoint directory `hfDir`.
+trusted fun TrainModel.exportGguf(var backend: Backend, path: string, hfDir: string, name: string): bool {
+    exportError = ""
+    val c = this.config
+    val config = readJson(hfDir + "/config.json")
+    if (config == null) {
+        exportError = "cannot read $hfDir/config.json"
+        return false
+    }
+    val model = config.getString("model_type")
+    val llama = model == "llama"
+    var meta = GgufMeta([])
+    meta.str("general.architecture", model)
+    meta.str("general.name", name)
+    meta.u32("general.file_type", 32)
+    meta.u32("general.alignment", 32)
+    meta.u32("$model.block_count", c.layers)
+    meta.u32("$model.context_length", if (config.has("max_position_embeddings")) config.getInt("max_position_embeddings") else 4096)
+    meta.u32("$model.embedding_length", c.dim)
+    meta.u32("$model.feed_forward_length", c.ffn)
+    meta.u32("$model.attention.head_count", c.heads)
+    meta.u32("$model.attention.head_count_kv", c.kvHeads)
+    meta.u32("$model.attention.key_length", c.headDim)
+    meta.u32("$model.attention.value_length", c.headDim)
+    meta.u32("$model.rope.dimension_count", c.headDim)
+    meta.f32("$model.rope.freq_base", c.base)
+    meta.f32("$model.attention.layer_norm_rms_epsilon", c.eps)
+    if (llama) meta.u32("$model.vocab_size", c.vocab)
+    if (!exportTokenizer(meta, hfDir, c.vocab, model, config)) return false
+
+    val tensors = exportTensors(this, llama)
+    val head: array<string> = []
+    head.append(le(0x46554747, 4))
+    head.append(le(3, 4))
+    head.append(le(tensors.size, 8))
+    head.append(le(meta.count, 8))
+    for (part in meta.parts) head.append(part)
+    var dataAt = 0
+    for (t in tensors) {
+        head.append(ggufStr(t.name))
+        head.append(le(if (t.rows == 1) 1 else 2, 4))
+        head.append(le(t.cols, 8))
+        if (t.rows != 1) head.append(le(t.rows, 8))
+        head.append(le(if (t.bf16) 30 else 0, 4))
+        head.append(le(dataAt, 8))
+        dataAt = (dataAt + exportBytes(t) + 31) / 32 * 32
+    }
+    var header = textJoin(head, "")
+    val pad: array<string> = []
+    for (i in 0 until (32 - header.size % 32) % 32) pad.append(byteEncode(0))
+    header = header + textJoin(pad, "")
+
+    val file = trainFileCreate(path)
+    if (file == null) {
+        exportError = "cannot create $path"
+        return false
+    }
+    var ok = file.write(stringAddress(header), header.size)
+    var largest = 0
+    for (t in tensors) if (exportBytes(t) > largest) largest = exportBytes(t)
+    val staging = backend.allocate(largest)
+    if (staging == null) {
+        file.close()
+        exportError = "cannot allocate a $largest-byte staging buffer"
+        return false
+    }
+    val stage = move(staging)
+    val host = nativeByteBuffer(largest + 32)
+    val base = nativePointerAddress(host.address)
+    val zeros = nativeByteBuffer(32)
+    for (i in 0 until 32) ablaUnsafeStoreU8(nativePointerFromAddress(nativePointerAddress(zeros.address) + i), 0)
+    for (t in tensors) {
+        if (!ok) break
+        val bytes = exportBytes(t)
+        val count = t.rows * t.cols
+        if (t.bf16) {
+            ok = backend.launch("train_f32_to_bf16_copy", kernelArgs().pointer(this.params, t.offset).pointer(stage).u64(count), [count]) &&
+                backend.download(stage, 0, base, bytes)
+        } else {
+            ok = backend.download(this.params, t.offset, base, bytes)
+        }
+        if (ok && t.permuteHeads > 0) {
+            // GGUF row (h, 2i + j) is checkpoint row (h, i + j * half)
+            val hd = t.rows / t.permuteHeads
+            val half = hd / 2
+            val rowBytes = t.cols * 2
+            for (h in 0 until t.permuteHeads) {
+                for (i in 0 until half) {
+                    if (ok) ok = file.write(base + (h * hd + i) * rowBytes, rowBytes)
+                    if (ok) ok = file.write(base + (h * hd + i + half) * rowBytes, rowBytes)
+                }
+            }
+        } else if (ok) {
+            ok = file.write(base, bytes)
+        }
+        val padding = (32 - bytes % 32) % 32
+        if (ok && padding > 0) ok = file.write(nativePointerAddress(zeros.address), padding)
+    }
+    file.close()
+    if (!ok && exportError == "") exportError = "writing $path failed"
+    ok
+}
