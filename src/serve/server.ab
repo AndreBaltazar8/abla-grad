@@ -11,6 +11,7 @@ import "abla/fs/secure"
 import "abla/http"
 import "abla/net"
 import "abla/process/time"
+import "abla/process/environment"
 import "../backend/backend.ab"
 import "../backend/platform.ab"
 import "../gguf/reader.ab"
@@ -28,6 +29,9 @@ import "outparse.ab"
 import "openai.ab"
 import "tool_schema.ab"
 import "queue.ab"
+import "qwen4_template.ab"
+import "../model/qwen4.ab"
+import "../model/qwen4_session.ab"
 
 // Speculation stops paying near this prompt length (replay of the opencode capture on b97ba0d, speculation / plain decode tok/s: 19.5k 152.8 / 126.9, 38k 121.5 / 124.8,
 // 56k 115.2 / 117.6, 75k 109.1 / 113.0, 111k 101.4 / 105.2): longer prompts decode plain. The crossover lies between 19.5k and 38k.
@@ -628,8 +632,12 @@ fun cmdServe(platform: Platform, args: array<string>): int {
         return 1
     }
     val architecture = file.getString("general.architecture") ?? ""
+    if (architecture == "qwen4exp") {
+        return serveQwen4Main(platform, modelPath, file, tokenizerPath, drafterPath, port, context, maxTokens,
+            if (modelName == "inkling-2-mini") "qwen4-35b-a3b" else modelName, capturePath)
+    }
     if (!isInklingChat(architecture)) {
-        eprintln("serve: only Inkling models are supported (architecture '$architecture')")
+        eprintln("serve: only Inkling and Qwen4 models are supported (architecture '$architecture')")
         return 1
     }
     val config = inklingConfigFrom(file) ?? return serveFail("the model configuration is not usable: ${inklingConfigLastError()}")
@@ -744,4 +752,148 @@ private fun serveWarmPrefill(platform: Platform, var backend: Backend, var model
     }
     eprintln("serve: prefill chunk ${probe.chunk}, ${backend.freeMemory() / 1048576} MiB of device memory to spare")
     true
+}
+
+// ---- Qwen4 (GGUF arch qwen4exp) ----
+
+// Without --ctx: room for long agent sessions; the loader keeps experts in host memory if the device runs short.
+private val SERVE_QWEN4_CTX = 32768
+
+private fun serveQwen4Chat(platform: Platform, var backend: Backend, var model: Qwen4Model, var connection: TcpConnection,
+    tokenizer: Tokenizer, stops: array<int>, markers: array<int>, body: string, modelName: string, defaultMaxTokens: int, drafts: int,
+    var counters: ServeCounters, var queue: ServeQueue): bool {
+    val started = monotonicNanoseconds()
+    val errors: array<string> = []
+    val request = serveParseRequest(body, errors)
+    if (request == null) {
+        serveWriteError(connection, 400, if (errors.size > 0) errors[0] else "invalid request", "invalid_request_error", "")
+        return true
+    }
+    val tools = if (request.toolChoiceNone) [] else request.tools
+    val text = qwen4RenderPrompt(request.messages, tools, request.effort, errors)
+    if (text == "") {
+        serveWriteError(connection, 400, if (errors.size > 0) errors[0] else "the prompt could not be rendered", "invalid_request_error", "")
+        return true
+    }
+    val tokens = tokenizer.encode(text, true, true)
+    val context = model.maxCtx
+    val room = context - tokens.size
+    if (room < 16) {
+        serveWriteError(connection, 400, "This model's context is ${context} tokens, but the conversation has ${tokens.size} tokens.", "invalid_request_error", "context_length_exceeded")
+        return true
+    }
+    var maxTokens = if (request.maxTokens > 0) request.maxTokens else defaultMaxTokens
+    if (maxTokens > room - 8) maxTokens = room - 8
+    counters.requests = counters.requests + 1
+    val id = "chatcmpl-${counters.requests}-${monotonicMilliseconds()}"
+    val created = realtimeMilliseconds() / 1000
+    val name = if (request.model != "") request.model else modelName
+    platform.clearAllocationError()
+    var run = ServeRun(connection.descriptor, request.stream, id, created, name, request.stop, "call_${counters.requests}")
+    run.begin()
+    val prefilled = qwen4Prefill(model, backend, tokens)
+    if (prefilled == null) {
+        val message = "prefill failed: ${qwen4LastError()} ${platform.lastDiagnostic()}"
+        eprintln("serve: $message")
+        model.ckptTokens = []
+        model.tokens = []
+        if (!request.stream) serveWriteError(connection, 500, message, "server_error", "")
+        else run.send("data: ${serveErrorBody("generation failed", "server_error", "")}\n\n")
+        connection.close()
+        return platform.lastAllocationError() == ""
+    }
+    val prefillDone = monotonicNanoseconds()
+    var parser = qwen4OutputParser(markers[0], markers[1], markers[2], tools, request.effort)
+    val events: array<ServeEvent> = []
+    var count = 0
+    val decoded = qwen4Decode(model, backend, prefilled.first, maxTokens, stops, drafts, { token ->
+        if (run.firstRaw == 0) run.firstRaw = monotonicNanoseconds()
+        count += 1
+        if ((count & 15) == 0) queue.pump(0)
+        parser.feed(token, tokenizer.decodePiece(token), events)
+        for (event in events) run.handle(event)
+        events.clear()
+        !run.cancel
+    })
+    parser.finish(events)
+    for (event in events) run.handle(event)
+    if (!decoded.ok) {
+        val message = "generation failed: ${qwen4LastError()} ${platform.lastDiagnostic()}"
+        eprintln("serve: $message")
+        model.ckptTokens = []
+        model.tokens = []
+        if (!request.stream) serveWriteError(connection, 500, message, "server_error", "")
+        else run.send("data: ${serveErrorBody("generation failed", "server_error", "")}\n\n")
+        connection.close()
+        return platform.lastAllocationError() == ""
+    }
+    val finish = run.complete(connection, request.includeUsage, tokens.size, decoded.generated, prefilled.reused, decoded.stopped)
+    connection.close()
+    val now = monotonicNanoseconds()
+    val decodeSeconds = f64FromInt(now - prefillDone) / 1000000000.0
+    val rawTtft = if (run.firstRaw > 0) f64FromInt(run.firstRaw - started) / 1000000000.0 else 0.0
+    val drafting = if (decoded.drafted > 0) ", MTP ${decoded.accepted}/${decoded.drafted} drafts kept" else ""
+    eprintln("[serve] ${tokens.size} prompt tokens (${prefilled.reused} reused), ${decoded.generated} generated, first token ${rawTtft} s, " +
+        "${f64FromInt(decoded.generated) / (if (decodeSeconds > 0.0) decodeSeconds else 1.0)} tok/s$drafting, finish $finish${if (request.stream) ", streamed" else ""}, id $id")
+    true
+}
+
+private fun serveQwen4Main(platform: Platform, modelPath: string, file: GgufFile, tokenizerPath: string, drafterPath: string, port: int,
+    contextRequest: int, maxTokens: int, modelName: string, capturePath: string): int {
+    val tokenizer = (if (tokenizerPath == "") tokenizerFromGguf(file) else tokenizerFromJson(tokenizerPath)) ?? return serveFail("the tokenizer could not be loaded: ${tokenizerLastError()}")
+    val stops = generationStops(file, tokenizer, "qwen4exp")
+    val markers = [serveSpecialId(tokenizer, "</think>"), serveSpecialId(tokenizer, "<tool_call>"), serveSpecialId(tokenizer, "</tool_call>")]
+    for (marker in markers) if (marker < 0) return serveFail("the tokenizer lacks Qwen4's </think> or <tool_call> tokens")
+    val context = if (contextRequest > 0) contextRequest else SERVE_QWEN4_CTX
+    val drafts = (processEnvironmentOr("ABLA_GRAD_QWEN4_MTP_DRAFTS", "2").parseInt()) ?? 2
+    var backend = platform.createBackend(0) ?? return serveFail("creating the ${platform.name()} backend failed: ${platform.lastDiagnostic()}")
+    eprintln("serve: ${backend.freeMemory() / 1048576} MiB of device memory free; loading Qwen4 (context $context tokens${if (drafterPath != "") ", MTP head $drafterPath" else ""})...")
+    var model = qwen4Load(backend, modelPath, context, drafterPath) ?? return serveFail("loading the model failed: ${qwen4LastError()} ${platform.lastDiagnostic()}; try a smaller --ctx")
+    if (model.offloadedLayers > 0) eprintln("serve: the experts of ${model.offloadedLayers} layers stay in host memory (device memory is short)")
+    val listener = tcpListenAddress(ipv4SocketAddress("127.0.0.1", port), 16)
+    if (listener.descriptor < 0 || !listener.setNonblocking()) return serveFail("cannot listen on 127.0.0.1:$port")
+    val poller = socketPoller()
+    if (poller.descriptor < 0 || !poller.watchDescriptor(listener.descriptor) || !poller.watchGracefulShutdown()) return serveFail("cannot start the request poller")
+    val queue = ServeQueue(listener.descriptor, poller.descriptor)
+    defer { queue.closePending() }
+    val capture = if (capturePath == "") null else serveCaptureFile(capturePath)
+    if (capture != null && capture.descriptor < 0) return serveFail("could not create a new request capture file at $capturePath")
+    eprintln("serve: listening on http://127.0.0.1:$port (model '$modelName')")
+    val counters = ServeCounters()
+    val created = realtimeMilliseconds() / 1000
+    while (!tcpShutdownRequested()) {
+        queue.pump(if (queue.waiting.size == 0) 1000 else 0)
+        if (queue.failed) return serveFail("the request poller failed")
+        if (tcpShutdownRequested()) break
+        val entry = queue.take()
+        if (entry == null) continue
+        var connection = serveQueuedConnection(entry.descriptor)
+        if (connection.descriptor < 0) continue
+        val request = entry.request
+        val path = request.path
+        if (request.method == "OPTIONS") {
+            connection.write("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n")
+            connection.close()
+        } else if (request.method == "GET" && (path == "/v1/models" || path == "/models")) {
+            serveWriteJson(connection, 200, serveModelsBody(modelName, created))
+            connection.close()
+        } else if (request.method == "GET" && (path == "/health" || path == "/")) {
+            serveWriteJson(connection, 200, "{\"status\":\"ok\"}")
+            connection.close()
+        } else if (request.method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")) {
+            if (capture != null && !capture.write(jsonStringify(jsonObject(["body"], [jsonString(request.body)])) + "\n")) {
+                serveWriteError(connection, 500, "request capture failed", "server_error", "")
+                connection.close()
+                return serveFail("writing the request capture failed")
+            }
+            val keepServing = serveQwen4Chat(platform, backend, model, connection, tokenizer, stops, markers, request.body, modelName, maxTokens,
+                drafts, counters, queue)
+            connection.close()
+            if (!keepServing) return 1
+        } else {
+            serveWriteError(connection, 404, "no such endpoint: ${request.method} $path", "invalid_request_error", "not_found")
+            connection.close()
+        }
+    }
+    0
 }

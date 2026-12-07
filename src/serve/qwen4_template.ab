@@ -1,0 +1,238 @@
+// Qwen4's chat template and output grammar for the OpenAI-style server (the GGUF's Jinja template, rendered by hand).
+//   - one system message first: "Reasoning effort is set to EFFORT." and, with tools, the tool block (each tool as a
+//     JSON line inside <tools></tools>, then the <tool_call> format); the request's own system messages follow it;
+//   - a message is <|im_start|>ROLE\nTEXT<|im_end|>\n; a tool result is <|im_start|>tool\nTEXT\n<|im_end|>\n;
+//   - an assistant message is <|im_start|>assistant\n<think>REASONING</think>CONTENT[tool calls]<|im_end|>\n (with
+//     effort off and no reasoning, <think></think>), a call being
+//     <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n...</function>\n</tool_call>, VALUE a string as is
+//     and anything else as JSON;
+//   - the reply starts after <|im_start|>assistant\n<think> (</think> too with effort off).
+// JSON in the template is Python's json.dumps (", " and ": " separators, keys in their given order, non-ASCII kept).
+import "abla/bytes"
+import "abla/text"
+import "abla/json"
+import "template.ab"
+import "outparse.ab"
+import "../cli/utf8_stream.ab"
+
+/** Qwen4's effort for an OpenAI `reasoning_effort` ("" absent = high); "" when it is not one Qwen4 can map. */
+fun qwen4ServeEffort(effort: string): string = when (effort) {
+    "" -> "high"
+    "none", "minimal", "off" -> "off"
+    "low" -> "low"
+    "medium", "high" -> "high"
+    "xhigh", "max" -> "xhigh"
+    else -> ""
+}
+
+/** `value` as Python's json.dumps writes it. */
+fun qwen4PyJson(value: Json): string {
+    if (value.isObject()) {
+        var text = "{"
+        var first = true
+        for (key in value.keys) {
+            if (!first) text = text + ", "
+            first = false
+            text = text + jsonStringify(jsonString(key)) + ": " + qwen4PyJson(value.get(key))
+        }
+        return text + "}"
+    }
+    if (value.isArray()) {
+        var text = "["
+        var first = true
+        for (item in value.values) {
+            if (!first) text = text + ", "
+            first = false
+            text = text + qwen4PyJson(item)
+        }
+        return text + "]"
+    }
+    jsonStringify(value)
+}
+
+private fun qwen4ToolBlock(tools: array<Json>): string {
+    var text = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+    for (tool in tools) {
+        val spec = if (tool.has("type") && tool.get("type").isString() && tool.getString("type") == "function" && tool.has("function")) tool
+            else jsonObject(["type", "function"], [jsonString("function"), if (tool.has("function")) tool.get("function") else tool])
+        text = text + qwen4PyJson(spec) + "\n"
+    }
+    text + "</tools>\n\nIf you choose to call a function, use exactly this format:\n" +
+        "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
+}
+
+private fun qwen4MessageText(message: ServeMessage): string {
+    if (message.parts.size > 0) {
+        var text = ""
+        for (part in message.parts) text = text + part
+        return text
+    }
+    message.content
+}
+
+/** The prompt text of a conversation (ending with the generation prompt), or "" with a message in `errors`. */
+fun qwen4RenderPrompt(messages: array<ServeMessage>, tools: array<Json>, effortRequest: string, var errors: array<string>): string {
+    val effort = qwen4ServeEffort(effortRequest)
+    if (effort == "") {
+        errors.append("reasoning_effort must be one of none, minimal, low, medium, high, xhigh or max")
+        return ""
+    }
+    val out = byteBuffer()
+    out.appendText("<|im_start|>system\nReasoning effort is set to $effort.")
+    if (tools.size > 0) out.appendText("\n\n" + qwen4ToolBlock(tools))
+    out.appendText("<|im_end|>\n")
+    for (message in messages) {
+        val role = if (message.role == "developer") "system" else message.role
+        if (role == "system" || role == "user") {
+            out.appendText("<|im_start|>$role\n${qwen4MessageText(message)}<|im_end|>\n")
+        } else if (role == "assistant") {
+            val reasoning = message.reasoning.trim()
+            val content = qwen4MessageText(message).trim()
+            out.appendText("<|im_start|>assistant\n<think>")
+            out.appendText(if (effort == "off" && reasoning == "") "</think>" else "$reasoning</think>")
+            out.appendText(content)
+            for (call in message.toolCalls) {
+                out.appendText("<tool_call>\n<function=${call.name}>\n")
+                if (call.arguments.trim() != "") {
+                    val parsed = jsonParse(call.arguments)
+                    if (!parsed.succeeded || !parsed.value.isObject()) {
+                        errors.append("the arguments of tool call ${call.name} are not a JSON object")
+                        return ""
+                    }
+                    for (key in parsed.value.keys) {
+                        val value = parsed.value.get(key)
+                        out.appendText("<parameter=$key>\n${if (value.isString()) value.asString() else qwen4PyJson(value)}\n</parameter>\n")
+                    }
+                }
+                out.appendText("</function>\n</tool_call>")
+            }
+            out.appendText("<|im_end|>\n")
+        } else if (role == "tool") {
+            out.appendText("<|im_start|>tool\n${qwen4MessageText(message)}\n<|im_end|>\n")
+        } else {
+            errors.append("unknown message role: ${message.role}")
+            return ""
+        }
+    }
+    out.appendText("<|im_start|>assistant\n<think>")
+    if (effort == "off") out.appendText("</think>")
+    out.toText()
+}
+
+// ---- the reply ----
+
+// Reads Qwen4's reply a token at a time: reasoning until </think>, then the answer, with tool calls between <tool_call>
+// and </tool_call>. Events as ServeOutputParser's (1 reasoning, 2 answer, 3 a complete call).
+class Qwen4OutputParser(
+    val idThinkEnd: int,
+    val idCall: int,
+    val idCallEnd: int,
+    // the tools' parameter types by "tool\nparameter", for turning values into JSON
+    val types: Map<string, string>,
+    var thinking: bool = true,
+    var inCall: bool = false,
+    var call: string = "",
+    var stream: Utf8TokenStream = Utf8TokenStream()
+)
+
+/** The parser for a reply whose prompt ends after <think> (or after </think> with effort off). */
+fun qwen4OutputParser(idThinkEnd: int, idCall: int, idCallEnd: int, tools: array<Json>, effortRequest: string): Qwen4OutputParser {
+    val types: Map<string, string> = Map()
+    for (tool in tools) {
+        val fn = if (tool.has("function")) tool.get("function") else tool
+        if (!fn.has("parameters") || !fn.get("parameters").isObject()) continue
+        val parameters = fn.get("parameters")
+        if (!parameters.has("properties") || !parameters.get("properties").isObject()) continue
+        val properties = parameters.get("properties")
+        for (key in properties.keys) {
+            val spec = properties.get(key)
+            val type = if (spec.isObject() && spec.has("type") && spec.get("type").isString()) spec.getString("type") else ""
+            types.set("${fn.getString("name")}\n$key", type)
+        }
+    }
+    Qwen4OutputParser(idThinkEnd, idCall, idCallEnd, types, qwen4ServeEffort(effortRequest) != "off")
+}
+
+private fun Qwen4OutputParser.flush(var events: array<ServeEvent>): void {
+    val tail = this.stream.finish()
+    if (tail != "") events.append(ServeEvent(if (this.thinking) 1 else 2, tail, "", ""))
+    this.stream = Utf8TokenStream()
+}
+
+/** Feeds one generated token (its id and decoded text). */
+fun Qwen4OutputParser.feed(token: int, piece: string, var events: array<ServeEvent>): void {
+    if (token == this.idThinkEnd) {
+        this.flush(events)
+        this.thinking = false
+        return
+    }
+    if (token == this.idCall) {
+        this.flush(events)
+        this.thinking = false
+        this.inCall = true
+        this.call = ""
+        return
+    }
+    if (this.inCall) {
+        if (token == this.idCallEnd) {
+            this.inCall = false
+            this.finishCall(events)
+        } else {
+            this.call = this.call + piece
+        }
+        return
+    }
+    val text = this.stream.push(piece)
+    if (text != "") events.append(ServeEvent(if (this.thinking) 1 else 2, text, "", ""))
+}
+
+/** The end of the reply: text still held back, and a call left open. */
+fun Qwen4OutputParser.finish(var events: array<ServeEvent>): void {
+    if (this.inCall) {
+        this.inCall = false
+        this.finishCall(events)
+    }
+    this.flush(events)
+}
+
+// One parameter value as JSON: strings stay text unless the schema gives another type that parses.
+private fun Qwen4OutputParser.value(tool: string, key: string, raw: string): Json {
+    val type = this.types.get("$tool\n$key") ?? ""
+    if (type == "string") return jsonString(raw)
+    val parsed = jsonParse(raw)
+    if (parsed.succeeded && (type != "" || !parsed.value.isString())) return parsed.value
+    jsonString(raw)
+}
+
+// "\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n...</function>\n" into a call event; anything else is
+// passed on as answer text.
+private fun Qwen4OutputParser.finishCall(var events: array<ServeEvent>): void {
+    val text = this.call
+    val open = text.indexOf("<function=")
+    val nameEnd = if (open >= 0) text.indexOf(">", open) else -1
+    if (open < 0 || nameEnd < 0) {
+        events.append(ServeEvent(2, "<tool_call>$text</tool_call>", "", ""))
+        return
+    }
+    val name = text.slice(open + 10, nameEnd).trim()
+    val keys: array<string> = []
+    val values: array<Json> = []
+    var at = nameEnd + 1
+    while (true) {
+        val start = text.indexOf("<parameter=", at)
+        if (start < 0) break
+        val keyEnd = text.indexOf(">", start)
+        if (keyEnd < 0) break
+        val close = text.indexOf("</parameter>", keyEnd)
+        val stop = if (close < 0) text.size else close
+        var raw = text.slice(keyEnd + 1, stop)
+        if (raw.startsWith("\n")) raw = raw.slice(1, raw.size)
+        if (raw.endsWith("\n")) raw = raw.slice(0, raw.size - 1)
+        val key = text.slice(start + 11, keyEnd).trim()
+        keys.append(key)
+        values.append(this.value(name, key, raw))
+        if (close < 0) break
+        at = close + 12
+    }
+    events.append(ServeEvent(3, "", name, jsonStringify(jsonObject(keys, values))))
+}

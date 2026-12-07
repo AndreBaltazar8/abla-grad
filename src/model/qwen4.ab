@@ -552,6 +552,10 @@ resource class Qwen4Model(
     val bhost: NativeByteBuffer,
     // the MTP draft head when one was loaded; its attention uses the last KV and indexer cache slot
     val mtp: Qwen4Mtp?,
+    // a copy of the recurrent state (conv history, DeltaNet state, PLE history, the MTP carry-over) after ckptTokens,
+    // which a later prompt sharing that prefix restores (the attention caches need no copy: later positions are rewritten)
+    val ckpt: DeviceBuffer,
+    var ckptTokens: array<int>,
     var tokens: array<int>,
     // the token's launches recorded once (after a first eager token has loaded the kernels) and replayed
     var useGraph: bool = true,
@@ -605,7 +609,8 @@ fun qwen4Load(var backend: Backend, path: string, maxCtx: int, mtpPath: string =
     val convChannelsAll = 2 * config.ssmKHeads * config.ssmHeadDim + config.ssmVHeads * config.ssmHeadDim
     val extra = 2 * nAttnLayers * config.nHeadKv * maxCtx * config.headDim * 4 + layoutBytes + idxLayoutFor(config, nAttnLayers, maxCtx).total +
         (config.nLayer - nAttnLayers) * (convChannelsAll * (config.ssmConv - 1) + config.ssmVHeads * config.ssmHeadDim * config.ssmHeadDim) * 4 +
-        config.hc * config.nEmbd * 64 + 419430400
+        config.hc * config.nEmbd * 64 + 419430400 +
+        (config.nLayer - nAttnLayers + cacheLayers) * (convChannelsAll * (config.ssmConv - 1) + config.ssmVHeads * config.ssmHeadDim * config.ssmHeadDim) * 4
     val offloaded: array<bool> = []
     for (layer in 0 until config.nLayer) offloaded.append(false)
     val full = planDevice(config, files, offloaded) ?? return null
@@ -674,6 +679,8 @@ fun qwen4Load(var backend: Backend, path: string, maxCtx: int, mtpPath: string =
     val bLayout = batchScratchFor(config, maxCtx)
     val bscratch = allocateBuffer(backend, bLayout.total, "batch scratch", { message -> qwen4Error = message }) ?? return null
     val bhost = nativeByteBuffer(QWEN4_MAX_BATCH * config.nEmbd * 8 + 16)
+    val ckpt = allocateBuffer(backend, convBytes + stateBytes + pleHistBytes + config.hc * config.nEmbd * 4, "prompt checkpoint",
+        { message -> qwen4Error = message }) ?? return null
     val output = plan.refs.get("output.weight") ?? ref(plan, "token_embd.weight")
     val mb = "blk.${config.nLayer}."
     val mtp = if (hasMtp) Qwen4Mtp(buildLayer(plan, pinned, config.nLayer, false), ref(plan, mb + "nextn.eh_proj.weight"),
@@ -683,7 +690,7 @@ fun qwen4Load(var backend: Backend, path: string, maxCtx: int, mtpPath: string =
         config, move(files), buildLayers(config, plan, pinned), output, ref(plan, "output_hc_norm.weight"), ref(plan, "output_hc_down.weight"),
         ref(plan, "output_hc_up.weight"), embdAddress, embd.info.type, embdRowBytes, pleAddress, pleType, pleRowBytes, maxCtx, layout,
         move(arena), move(scratch), move(kCache), move(vCache), idx, move(idxCache), move(convHist), move(ssmState), move(pleHist), move(pinnedBuffers), count, move(host), bLayout,
-        move(bscratch), move(bhost), mtp, []
+        move(bscratch), move(bhost), mtp, move(ckpt), [], []
     )
     if (!model.reset(backend)) return null
     model
@@ -1507,8 +1514,8 @@ private fun Qwen4Model.moeB(var backend: Backend, layer: Qwen4Layer, T: int): bo
                 this.bscratch, 0, false)
         }
     } else if (g.type != GGML_TYPE_Q4_K || u.type != GGML_TYPE_Q4_K || (d.type != GGML_TYPE_Q4_K && d.type != GGML_TYPE_Q6_K) ||
-        layer.gateBuf != layer.upBuf || layer.upBuf != layer.downBuf) {
-        qwen4Error = "the batched MoE needs Q4_K experts kept in one place"
+        (layer.gateBuf < 0) != (layer.upBuf < 0) || (layer.upBuf < 0) != (layer.downBuf < 0)) {
+        qwen4Error = "the batched MoE needs Q4_K (or Q6_K down) experts, all on the device or all in host memory"
         return false
     } else if (layer.gateBuf < 0) {
         ok = ok && backend.launch("qwen4_q4k_gate_up_b",
@@ -1952,4 +1959,48 @@ private fun Qwen4Model.argmaxRows(var backend: Backend, T: int): bool {
 fun Qwen4Model.mtpCatchUpAfterDraft(var backend: Backend, drafts: array<int>, pos: int): bool {
     if (drafts.size > 0 && !this.uploadEmb(backend, drafts, pos)) return false
     this.keyed(backend, QWEN4_KEY_CATCH_UP_DRAFTED * 16 + drafts.size)
+}
+
+// ---- prompt checkpoints ----
+
+// Copies the recurrent state into the checkpoint (`save`) or back (restore).
+private fun Qwen4Model.ckptCopy(var backend: Backend, save: bool): bool {
+    val wide = this.config.hc * this.config.nEmbd
+    val conv = this.convHist.bytes
+    val state = this.ssmState.bytes
+    val ple = this.pleHist.bytes
+    if (save) {
+        return opCopy(backend, this.convHist, 0, this.ckpt, 0, conv / 4) && opCopy(backend, this.ssmState, 0, this.ckpt, conv, state / 4) &&
+            opCopy(backend, this.pleHist, 0, this.ckpt, conv + state, ple / 4) &&
+            opCopy(backend, this.bscratch, this.b.mtpPending, this.ckpt, conv + state + ple, wide)
+    }
+    opCopy(backend, this.ckpt, 0, this.convHist, 0, conv / 4) && opCopy(backend, this.ckpt, conv, this.ssmState, 0, state / 4) &&
+        opCopy(backend, this.ckpt, conv + state, this.pleHist, 0, ple / 4) &&
+        opCopy(backend, this.ckpt, conv + state + ple, this.bscratch, this.b.mtpPending, wide)
+}
+
+/** Remembers the state after the tokens processed so far. */
+fun Qwen4Model.saveCheckpoint(var backend: Backend): bool {
+    if (!this.ckptCopy(backend, true)) {
+        qwen4Error = "saving the prompt checkpoint failed"
+        this.ckptTokens = []
+        return false
+    }
+    val copy: array<int> = []
+    for (token in this.tokens) copy.append(token)
+    this.ckptTokens = copy
+    true
+}
+
+/** Returns to the checkpoint's state (false without one). */
+fun Qwen4Model.restoreCheckpoint(var backend: Backend): bool {
+    if (this.ckptTokens.size == 0) return false
+    if (!this.ckptCopy(backend, false)) {
+        qwen4Error = "restoring the prompt checkpoint failed"
+        return false
+    }
+    val copy: array<int> = []
+    for (token in this.ckptTokens) copy.append(token)
+    this.tokens = copy
+    true
 }

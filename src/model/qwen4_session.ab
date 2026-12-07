@@ -1,0 +1,115 @@
+// A Qwen4 conversation on the server: prompts that share a start with what the model already processed (or with the
+// checkpoint taken after the previous prompt) skip that prefix, and the reply decodes greedily, with the MTP head
+// drafting when one is loaded.
+import "abla/text"
+import "../backend/backend.ab"
+import "qwen4.ab"
+
+class Qwen4Prefilled(val reused: int, val first: int)
+
+private fun qwen4CommonPrefix(a: array<int>, b: array<int>): int {
+    var n = 0
+    while (n < a.size && n < b.size && a[n] == b[n]) n += 1
+    n
+}
+
+/**
+ * Processes `prompt`, keeping the longest usable prefix: the tokens already processed when they start the prompt, else
+ * the checkpoint's when they do, else nothing. The last prompt token is always processed (its logits pick the first
+ * reply token), and the state after the prompt becomes the new checkpoint. Null on failure (qwen4LastError).
+ */
+fun qwen4Prefill(var model: Qwen4Model, var backend: Backend, prompt: array<int>): Qwen4Prefilled? {
+    if (prompt.size == 0) return null
+    var keep = qwen4CommonPrefix(model.tokens, prompt)
+    if (keep > prompt.size - 1) keep = prompt.size - 1
+    if (keep == 0 || keep != model.tokens.size) {
+        val saved = model.ckptTokens.size
+        if (saved > 0 && saved <= prompt.size - 1 && qwen4CommonPrefix(model.ckptTokens, prompt) == saved) {
+            if (!model.restoreCheckpoint(backend)) return null
+            keep = saved
+        } else {
+            if (!model.reset(backend)) return null
+            keep = 0
+        }
+    }
+    var pos = keep
+    var last = 0
+    while (pos < prompt.size) {
+        val count = if (prompt.size - pos < QWEN4_MAX_BATCH) prompt.size - pos else QWEN4_MAX_BATCH
+        val chunk: array<int> = []
+        for (i in 0 until count) chunk.append(prompt[pos + i])
+        if (!model.forwardBatch(backend, chunk, count)) return null
+        if (model.mtp != null && !model.mtpCatchUp(backend, chunk, pos)) return null
+        last = count
+        pos = pos + count
+    }
+    val first = model.argmaxBatch(backend, last - 1)
+    if (first < 0) return null
+    if (!model.saveCheckpoint(backend)) return null
+    Qwen4Prefilled(keep, first)
+}
+
+class Qwen4Decoded(val generated: int, val stopped: bool, val ok: bool, val drafted: int, val accepted: int)
+
+/**
+ * Greedy decoding from `first` (the token after the prompt): `emit` gets each reply token and returns false to stop.
+ * The stop tokens end the reply without being emitted. With the MTP head, each round drafts `drafts` tokens and keeps
+ * the verified prefix; the output is the same either way.
+ */
+fun qwen4Decode(var model: Qwen4Model, var backend: Backend, first: int, maxTokens: int, stops: array<int>, drafts: int,
+    var emit: FnMut(int) -> bool): Qwen4Decoded {
+    var current = first
+    var generated = 0
+    var drafted = 0
+    var accepted = 0
+    var stopped = false
+    while (generated < maxTokens) {
+        if (current < 0) return Qwen4Decoded(generated, false, false, drafted, accepted)
+        for (id in stops) if (id == current) stopped = true
+        if (stopped) break
+        generated += 1
+        if (!emit(current) || generated >= maxTokens) break
+        val p = model.tokens.size
+        val room = model.maxCtx - p - 1
+        if (room < 1) break
+        if (model.mtp == null || drafts < 1) {
+            if (!model.forward(backend, current, p)) return Qwen4Decoded(generated, false, false, drafted, accepted)
+            current = model.argmax(backend)
+            continue
+        }
+        var k = if (room - 1 < drafts) room - 1 else drafts
+        if (k > QWEN4_MAX_BATCH - 1) k = QWEN4_MAX_BATCH - 1
+        val batch: array<int> = [current]
+        var token = current
+        for (i in 0 until k) {
+            val d = model.mtpDraft(backend, token, p + i, i == 0)
+            if (d < 0) return Qwen4Decoded(generated, false, false, drafted, accepted)
+            batch.append(d)
+            token = d
+        }
+        val predicted = model.verify(backend, batch) ?? return Qwen4Decoded(generated, false, false, drafted, accepted)
+        var a = 0
+        while (a < k && batch[a + 1] == predicted[a]) a += 1
+        if (!model.accept(backend, a + 1, batch.size)) return Qwen4Decoded(generated, false, false, drafted, accepted)
+        val kept: array<int> = []
+        for (i in 1..a) kept.append(batch[i])
+        val caught = if (k > 0) model.mtpCatchUpAfterDraft(backend, kept, p + 1) else model.mtpCatchUp(backend, [current], p)
+        if (!caught) return Qwen4Decoded(generated, false, false, drafted, accepted)
+        drafted += k
+        accepted += a
+        var cut = false
+        for (i in 1..a) {
+            if (cut) break
+            for (id in stops) if (id == batch[i]) stopped = true
+            if (stopped) {
+                cut = true
+                break
+            }
+            generated += 1
+            if (!emit(batch[i]) || generated >= maxTokens) cut = true
+        }
+        if (cut) break
+        current = predicted[a]
+    }
+    Qwen4Decoded(generated, stopped, true, drafted, accepted)
+}
