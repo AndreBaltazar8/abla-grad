@@ -67,7 +67,8 @@ private class GgufMeta(val parts: array<string>, var count: int = 0) {
 
 // One exported tensor: its GGUF name, its byte offset in the parameters, its shape [rows, cols] (rows 1 for a
 // vector), whether it is stored as bf16, and for llama q/k the heads whose rows are reordered (0: none).
-private class ExportTensor(val name: string, val offset: int, val rows: int, val cols: int, val bf16: bool, val permuteHeads: int)
+private class ExportTensor(val name: string, val offset: int, val rows: int, val cols: int, val bf16: bool, val permuteHeads: int,
+    val planes: int = 1)
 
 private fun exportTensors(model: TrainModel, llama: bool): array<ExportTensor> {
     val c = model.config
@@ -87,16 +88,24 @@ private fun exportTensors(model: TrainModel, llama: bool): array<ExportTensor> {
             out.append(ExportTensor(at + "attn_k_norm.weight", p.kNorm, 1, c.headDim, false, 0))
         }
         out.append(ExportTensor(at + "ffn_norm.weight", p.mlpNorm, 1, D, false, 0))
-        out.append(ExportTensor(at + "ffn_gate.weight", p.w1, c.ffn, D, true, 0))
-        out.append(ExportTensor(at + "ffn_up.weight", p.w3, c.ffn, D, true, 0))
-        out.append(ExportTensor(at + "ffn_down.weight", p.w2, D, c.ffn, true, 0))
+        if (c.moe()) {
+            // the router stays f32, as llama.cpp's converter keeps it
+            out.append(ExportTensor(at + "ffn_gate_inp.weight", p.router, c.experts, D, false, 0))
+            out.append(ExportTensor(at + "ffn_gate_exps.weight", p.w1, c.ffn, D, true, 0, c.experts))
+            out.append(ExportTensor(at + "ffn_up_exps.weight", p.w3, c.ffn, D, true, 0, c.experts))
+            out.append(ExportTensor(at + "ffn_down_exps.weight", p.w2, D, c.ffn, true, 0, c.experts))
+        } else {
+            out.append(ExportTensor(at + "ffn_gate.weight", p.w1, c.ffn, D, true, 0))
+            out.append(ExportTensor(at + "ffn_up.weight", p.w3, c.ffn, D, true, 0))
+            out.append(ExportTensor(at + "ffn_down.weight", p.w2, D, c.ffn, true, 0))
+        }
     }
     out.append(ExportTensor("output_norm.weight", model.finalNorm, 1, D, false, 0))
     if (!c.tied()) out.append(ExportTensor("output.weight", model.wout, c.vocab, D, true, 0))
     out
 }
 
-private fun exportBytes(t: ExportTensor): int = t.rows * t.cols * (if (t.bf16) 2 else 4)
+private fun exportBytes(t: ExportTensor): int = t.planes * t.rows * t.cols * (if (t.bf16) 2 else 4)
 
 private fun readJson(path: string): Json? {
     val read = Path(path).readTextResult()
@@ -148,7 +157,7 @@ private fun exportTokenizer(var meta: GgufMeta, dir: string, vocab: int, model: 
         merges.append(if (merge.isArray()) merge.at(0).asString() + " " + merge.at(1).asString() else merge.asString())
     }
     meta.str("tokenizer.ggml.model", "gpt2")
-    meta.str("tokenizer.ggml.pre", if (model == "qwen3") "qwen2" else "llama-bpe")
+    meta.str("tokenizer.ggml.pre", if (model == "llama") "llama-bpe" else "qwen2")
     meta.strings("tokenizer.ggml.tokens", tokens)
     meta.ints("tokenizer.ggml.token_type", types)
     meta.strings("tokenizer.ggml.merges", merges)
@@ -156,7 +165,7 @@ private fun exportTokenizer(var meta: GgufMeta, dir: string, vocab: int, model: 
     val eos = config.get("eos_token_id")
     if (eos.isNumber()) meta.u32("tokenizer.ggml.eos_token_id", eos.asInt())
     else if (eos.isArray() && eos.size() > 0) meta.u32("tokenizer.ggml.eos_token_id", eos.at(0).asInt())
-    if (model == "qwen3" && config.has("bos_token_id")) meta.u32("tokenizer.ggml.padding_token_id", config.getInt("bos_token_id"))
+    if (model != "llama" && config.has("bos_token_id")) meta.u32("tokenizer.ggml.padding_token_id", config.getInt("bos_token_id"))
     val tokenizerConfig = readJson(dir + "/tokenizer_config.json")
     if (tokenizerConfig != null) {
         meta.boolean("tokenizer.ggml.add_bos_token", tokenizerConfig.get("add_bos_token").asBoolean())
@@ -177,7 +186,8 @@ trusted fun TrainModel.exportGguf(var backend: Backend, path: string, hfDir: str
         exportError = "cannot read $hfDir/config.json"
         return false
     }
-    val model = config.getString("model_type")
+    val hfModel = config.getString("model_type")
+    val model = if (hfModel == "qwen3_moe") "qwen3moe" else hfModel
     val llama = model == "llama"
     var meta = GgufMeta([])
     meta.str("general.architecture", model)
@@ -187,7 +197,12 @@ trusted fun TrainModel.exportGguf(var backend: Backend, path: string, hfDir: str
     meta.u32("$model.block_count", c.layers)
     meta.u32("$model.context_length", if (config.has("max_position_embeddings")) config.getInt("max_position_embeddings") else 4096)
     meta.u32("$model.embedding_length", c.dim)
-    meta.u32("$model.feed_forward_length", c.ffn)
+    meta.u32("$model.feed_forward_length", if (c.moe()) config.getInt("intermediate_size") else c.ffn)
+    if (c.moe()) {
+        meta.u32("$model.expert_count", c.experts)
+        meta.u32("$model.expert_used_count", c.topK)
+        meta.u32("$model.expert_feed_forward_length", c.ffn)
+    }
     meta.u32("$model.attention.head_count", c.heads)
     meta.u32("$model.attention.head_count_kv", c.kvHeads)
     meta.u32("$model.attention.key_length", c.headDim)
@@ -208,9 +223,10 @@ trusted fun TrainModel.exportGguf(var backend: Backend, path: string, hfDir: str
     var dataAt = 0
     for (t in tensors) {
         head.append(ggufStr(t.name))
-        head.append(le(if (t.rows == 1) 1 else 2, 4))
+        head.append(le(if (t.planes > 1) 3 else if (t.rows == 1) 1 else 2, 4))
         head.append(le(t.cols, 8))
-        if (t.rows != 1) head.append(le(t.rows, 8))
+        if (t.rows != 1 || t.planes > 1) head.append(le(t.rows, 8))
+        if (t.planes > 1) head.append(le(t.planes, 8))
         head.append(le(if (t.bf16) 30 else 0, 4))
         head.append(le(dataAt, 8))
         dataAt = (dataAt + exportBytes(t) + 31) / 32 * 32
@@ -242,7 +258,7 @@ trusted fun TrainModel.exportGguf(var backend: Backend, path: string, hfDir: str
     for (t in tensors) {
         if (!ok) break
         val bytes = exportBytes(t)
-        val count = t.rows * t.cols
+        val count = t.planes * t.rows * t.cols
         if (t.bf16) {
             ok = backend.launch("train_f32_to_bf16_copy", kernelArgs().pointer(this.params, t.offset).pointer(stage).u64(count), [count]) &&
                 backend.download(stage, 0, base, bytes)
