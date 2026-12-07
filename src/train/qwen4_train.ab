@@ -995,3 +995,10 @@ private fun Q4TrainModel.pleBwd(var backend: Backend, l: int): bool {
     ok && this.n1(backend, "q4t_scatter_rows", kernelArgs().pointer(this.scr, s.de).pointer(this.scr, s.pleRowIds).pointer(this.gradLayer, p.table - o)
         .u32(N).u32(c.pleHeads).u32(c.pleHeadDim), N * c.pleDim)
 }
+
+// Writes the trained model as a checkpoint like `src` (the one it was loaded from) into `out`.
+fun Q4TrainModel.save(var backend: Backend, src: string, out: string, mapper: FileMapper): bool {
+    if (hfSaveLike(backend, src, out, mapper, this.params, this.slots)) return true
+    q4Error = hfLastError()
+    false
+}

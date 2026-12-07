@@ -13,6 +13,7 @@ import "abla/unsafe/memory/raw"
 import "../backend/backend.ab"
 import "../gguf/mapping.ab"
 import "llama_train.ab"
+import "files.ab"
 
 private var hfError = ""
 fun hfLastError(): string = hfError
@@ -249,4 +250,92 @@ fun hfReadI64(dir: string, mapper: FileMapper, name: string): array<int>? {
     }
     hfError = "the checkpoint has no I64 tensor $name"
     null
+}
+
+// Writes the checkpoint in `src` to `out` with the parameters' current values: every safetensors shard keeps its header
+// (names, dtypes, shapes, offsets); a tensor a slot covers gets the slot's values (rounded to bf16 for a BF16 tensor),
+// any other tensor its original bytes; the directory's other files are copied. False (see hfLastError) on failure.
+trusted fun hfSaveLike(var backend: Backend, src: string, out: string, mapper: FileMapper, params: DeviceBuffer, slots: array<HfSlot>): bool {
+    hfError = ""
+    if (!Path(out).createDirectories()) {
+        hfError = "cannot create $out"
+        return false
+    }
+    val shards = hfShards(src)
+    for (entry in Path(src).entries()) {
+        val name = entry.name()
+        if (!shards.contains(name)) entry.copyTo(Path(out + "/" + name))
+    }
+    val byName: Map<string, int> = Map()
+    for (i in 0 until slots.size) byName.set(slots[i].name, i)
+    var largest = 0
+    for (slot in slots) if (slot.count > largest) largest = slot.count
+    val staging = backend.allocate(largest * 2)
+    if (staging == null) hfError = "cannot allocate a ${largest * 2}-byte staging buffer"
+    val stage = move(staging) ?? return false
+    val host = nativeByteBuffer(largest * 4)
+    val at = nativePointerAddress(host.address)
+    for (file in shards) {
+        val mapping = mapper.map(src + "/" + file, 8)
+        if (mapping.address == 0) {
+            hfError = "cannot map $src/$file (${mapping.failed})"
+            return false
+        }
+        val tensors: array<HfTensor> = []
+        var ok = hfShardTensors(mapping.address, mapping.size, tensors)
+        val created = trainFileCreate(out + "/" + file)
+        if (created == null) {
+            hfError = "cannot create $out/$file"
+            mapper.unmap(mapping.address, mapping.size)
+            return false
+        }
+        val f = created
+        val dataStart = mapping.address + 8 + hfU64At(mapping.address)
+        // the header verbatim, then the data region in file order
+        ok = ok && f.write(mapping.address, dataStart - mapping.address)
+        var written = dataStart
+        // the tensors by data offset (an insertion sort: shards hold at most a few thousand)
+        val order: array<int> = []
+        for (i in 0 until tensors.size) {
+            order.append(i)
+            var j = order.size - 1
+            while (j > 0 && tensors[order[j - 1]].address > tensors[order[j]].address) {
+                val swap = order[j - 1]
+                order[j - 1] = order[j]
+                order[j] = swap
+                j = j - 1
+            }
+        }
+        for (i in order) {
+            if (!ok) break
+            val t = tensors[i]
+            // any gap before the tensor, as it was
+            if (t.address > written) ok = f.write(written, t.address - written)
+            val width = if (t.dtype == "BF16") 2 else if (t.dtype == "F32") 4 else 8
+            val index = byName.get(t.name)
+            if (index == null) {
+                ok = ok && f.write(t.address, t.count * width)
+            } else {
+                val slot = slots[index]
+                if (t.dtype == "BF16") {
+                    ok = ok && backend.launch("train_f32_to_bf16_copy", kernelArgs().pointer(params, slot.offset).pointer(stage).u64(slot.count),
+                        [slot.count]) && backend.download(stage, 0, at, slot.count * 2) && f.write(at, slot.count * 2)
+                } else if (t.dtype == "F32") {
+                    ok = ok && backend.download(params, slot.offset, at, slot.count * 4) && f.write(at, slot.count * 4)
+                } else {
+                    ok = false
+                    hfError = "${t.name}: a trained tensor of dtype ${t.dtype}"
+                }
+            }
+            written = t.address + t.count * width
+        }
+        if (ok && mapping.address + mapping.size > written) ok = f.write(written, mapping.address + mapping.size - written)
+        f.close()
+        mapper.unmap(mapping.address, mapping.size)
+        if (!ok) {
+            if (hfError == "") hfError = "writing $out/$file failed"
+            return false
+        }
+    }
+    true
 }
