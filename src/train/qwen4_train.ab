@@ -24,7 +24,12 @@ class Q4Config(val vocab: int, val dim: int, val layers: int, val heads: int, va
     val base: f32, val eps: f32, val attention: array<bool>, val experts: int, val topK: int, val ffn: int, val sharedFfn: int,
     val hc: int, val lowRank: int, val tied: bool, val batch: int, val seq: int,
     // Gated DeltaNet: key and value heads, their sizes, the conv width
-    val linKeyHeads: int, val linValueHeads: int, val linKeyDim: int, val linValueDim: int, val convK: int)
+    val linKeyHeads: int, val linValueHeads: int, val linKeyDim: int, val linValueDim: int, val convK: int,
+    // PLE: the layer (-1: none), the n-gram size, the embedding width, its heads (ngram - 1 times heads_per_ngram) of
+    // pleHeadDim, the conv width, each head's vocabulary and first table row, the table's rows and shards, the EOS id;
+    // the hash multipliers come from the checkpoint at load
+    val pleLayer: int, val ngram: int, val pleDim: int, val pleHeads: int, val pleHeadDim: int, val pleConvK: int, val pleVocab: array<int>,
+    val pleOffsets: array<int>, val pleRows: int, val pleParts: int, val eos: int, val pleMultipliers: array<int>)
 
 // the DeltaNet's chunk for saving the recurrent state in the forward
 val Q4_GDN_CHUNK = 64
@@ -67,10 +72,33 @@ fun q4TrainConfig(dir: string, batch: int, seq: int): Q4Config? {
         q4Error = "DeltaNet heads of more than 128 are not supported"
         return null
     }
-    if (c.get("ple_layer_ids").size() > 0) {
-        q4Error = "PLE layers are not trained yet"
+    val pleIds = c.get("ple_layer_ids")
+    if (pleIds.size() > 1) {
+        q4Error = "more than one PLE layer is not supported"
         return null
     }
+    val pleLayer = if (pleIds.size() == 1) pleIds.at(0).asInt() - 1 else -1
+    val ngram = c.getInt("ngram_size")
+    val pleHeads = (ngram - 1) * c.getInt("heads_per_ngram")
+    val pleDim = if (pleLayer >= 0) c.getInt("ple_embed_dim") else 0
+    val pleVocab: array<int> = []
+    val pleOffsets: array<int> = []
+    var pleTotal = 0
+    if (pleLayer >= 0) {
+        // head h's vocabulary is the (h + 1)-th prime from ngram_vocab_size_base (the one PLE layer has index 0)
+        var prime = c.getInt("ngram_vocab_size_base") - 1
+        for (h in 0 until pleHeads) {
+            prime = prime + 1
+            while (!q4IsPrime(prime)) prime = prime + 1
+            pleVocab.append(prime)
+            pleOffsets.append(pleTotal)
+            pleTotal = pleTotal + prime
+        }
+    }
+    val divisor = c.getInt("make_ngram_vocab_size_divisible_by")
+    val pleRows = (pleTotal + divisor - 1) / divisor * divisor
+    val eosJson = c.get("eos_token_id")
+    val eos = if (eosJson.isArray()) eosJson.at(0).asInt() else eosJson.asInt()
     val rope = c.get("rope_parameters")
     val headDim = c.getInt("head_dim")
     val partial = if (rope.has("partial_rotary_factor")) q4Number(rope.get("partial_rotary_factor")) else 1.0
@@ -84,7 +112,44 @@ fun q4TrainConfig(dir: string, batch: int, seq: int): Q4Config? {
         attention, c.getInt("num_experts"), c.getInt("num_experts_per_tok"), c.getInt("moe_intermediate_size"),
         c.getInt("shared_expert_intermediate_size"), c.getInt("hc_count"), c.getInt("hc_lowrank"), c.get("tie_word_embeddings").asBoolean(),
         batch, seq, c.getInt("linear_num_key_heads"), c.getInt("linear_num_value_heads"), c.getInt("linear_key_head_dim"),
-        c.getInt("linear_value_head_dim"), c.getInt("linear_conv_kernel_dim"))
+        c.getInt("linear_value_head_dim"), c.getInt("linear_conv_kernel_dim"), pleLayer, ngram, pleDim, pleHeads,
+        if (pleHeads > 0) pleDim / pleHeads else 0, c.getInt("ple_conv_kernel_size"), pleVocab, pleOffsets, pleRows, c.getInt("split_ngram_parts"),
+        eos, [])
+}
+
+private fun q4IsPrime(value: int): bool {
+    if (value < 2) return false
+    if (value % 2 == 0) return value == 2
+    var d = 3
+    while (d * d <= value) {
+        if (value % d == 0) return false
+        d = d + 2
+    }
+    true
+}
+
+// The PLE table rows of every token of a sequence (`tokens`, its start the start of the context): per token pleHeads
+// rows, as transformers' Qwen4ExpTextNGramEmbedding (an EOS or the sequence start cuts the context, EOS standing in).
+fun q4PleRows(c: Q4Config, tokens: array<int>, var out: array<int>): void {
+    for (p in 0 until tokens.size) {
+        val ctx: array<int> = [tokens[p]]
+        var cut = false
+        for (sh in 1 until c.ngram) {
+            val t = if (cut || p - sh < 0) -1 else tokens[p - sh]
+            cut = cut || t < 0 || t == c.eos
+            ctx.append(if (cut) c.eos else t)
+        }
+        val per = c.pleHeads / (c.ngram - 1)
+        for (n in 2..c.ngram) {
+            // ids * multipliers stay below 2^63 (multipliers are below 2^63 / vocab)
+            var mixed = ctx[0] * c.pleMultipliers[0]
+            for (j in 1 until n) mixed = mixed ^ (ctx[j] * c.pleMultipliers[j])
+            for (g in 0 until per) {
+                val h = (n - 2) * per + g
+                out.append(mixed % c.pleVocab[h] + c.pleOffsets[h])
+            }
+        }
+    }
 }
 
 // ---- parameters: named tensors at byte offsets in one buffer; each layer's tensors contiguous
@@ -118,9 +183,12 @@ class Q4MoeParams(val router: int, val w1: int, val w3: int, val w2: int, val s1
 // Gated DeltaNet: in_proj_qkv, _z, _b, _a, the conv, A_log, dt_bias, the gated norm, out_proj
 class Q4LinParams(val qkv: int, val z: int, val b: int, val a: int, val conv: int, val aLog: int, val dt: int, val norm: int, val out: int)
 
+// PLE: the n-gram table, key and value projections, the key, query and conv norms, the conv (all -1 without PLE)
+class Q4PleParams(val table: int, val key: int, val value: int, val normKey: int, val normQuery: int, val normConv: int, val conv: int)
+
 // a layer's weights: attention (attn) or Gated DeltaNet (lin); the other's offsets are -1
-class Q4LayerParams(val start: int, val bytes: int, val isAttn: bool, val attnMix: Q4Mixer, val attn: Q4AttnParams, val lin: Q4LinParams,
-    val mlpMix: Q4Mixer, val moe: Q4MoeParams)
+class Q4LayerParams(val start: int, val bytes: int, val isAttn: bool, val ple: Q4PleParams, val attnMix: Q4Mixer, val attn: Q4AttnParams,
+    val lin: Q4LinParams, val mlpMix: Q4Mixer, val moe: Q4MoeParams)
 
 private fun addMixer(var r: Q4Registry, name: string, hf: string, c: Q4Config, inject: bool): Q4Mixer {
     val HD = c.hcDim()
@@ -144,7 +212,10 @@ class Q4LayerActs(val ra: int, val rb: int, val a: Q4MixActs, val b: Q4MixActs,
     val hg: int, val yg: int, val sh1: int, val sh3: int, val shg: int, val shOut: int, val sGate: int, val outB: int,
     // Gated DeltaNet
     val qkv: int, val z: int, val bb: int, val aa: int, val pre: int, val yc: int, val qn: int, val kn: int, val rqn: int, val rkn: int,
-    val beta: int, val gg: int, val lo: int, val rg: int, val yo: int, val states: int)
+    val beta: int, val gg: int, val lo: int, val rg: int, val yo: int, val states: int,
+    // PLE
+    val e: int, val pkey: int, val pkeyN: int, val rpk: int, val pvalue: int, val pqN: int, val rpq: int, val graw: int, val gv: int, val gvn: int,
+    val rpc: int, val cpre: int, val cy: int)
 
 class Q4Scratch(val dR: int, val dxn: int, val du: int, val ds: int, val dlo: int, val dinj: int, val dv: int, val dmixed: int, val dout: int,
     val da: int, val dO: int, val dgate: int, val doh: int, val dp: int, val dqh: int, val dkFull: int, val dvFull: int, val dkh: int,
@@ -153,7 +224,9 @@ class Q4Scratch(val dR: int, val dxn: int, val du: int, val ds: int, val dlo: in
     val dsh1: int, val dsh3: int, val dsg: int, val x: int, val dlogits: int, val loss: int, val tokens: int, val targets: int,
     // Gated DeltaNet
     val dyo: int, val dlo: int, val dz: int, val dqv: int, val dkv: int, val dqn: int, val dkn: int, val dbeta: int, val dgg: int, val db: int,
-    val dla: int, val dyc: int, val dpre: int, val dqkv: int, val work: int)
+    val dla: int, val dyc: int, val dpre: int, val dqkv: int, val work: int,
+    // PLE: the batch's table rows (u32), then gradients
+    val pleRowIds: int, val dgv: int, val dcpre: int, val dgvn: int, val dpvalue: int, val dpkeyN: int, val dpqN: int, val dpkey: int, val de: int)
 
 private class Q4Cursor(var at: int = 0) {
     fun take(floats: int): int {
@@ -214,6 +287,7 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
     val H = c.heads
     val KV = c.kvHeads
     val hd = c.headDim
+    val P = c.pleHeads
     val E = c.experts
     val F = c.ffn
     val Fs = c.sharedFfn
@@ -224,6 +298,24 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
     for (l in 0 until c.layers) {
         val start = r.at
         val at = "model.layers.$l."
+        var ple = Q4PleParams(-1, -1, -1, -1, -1, -1, -1)
+        if (l == c.pleLayer) {
+            val pp = at + "ple."
+            // the table as transformers saves it: split_ngram_parts chunks of ceil(rows / parts) rows
+            val table = r.at
+            val per = (c.pleRows + c.pleParts - 1) / c.pleParts
+            var row = 0
+            var part = 0
+            while (row < c.pleRows) {
+                val n = if (c.pleRows - row < per) c.pleRows - row else per
+                r.add("$l.ple_table.$part", n * c.pleHeadDim, pp + "ple_embedding.ngram_embedding.shard_$part.weight")
+                row = row + n
+                part = part + 1
+            }
+            ple = Q4PleParams(table, r.add("$l.ple_key", HD * c.pleDim, pp + "key_proj.weight"), r.add("$l.ple_value", D * c.pleDim, pp + "value_proj.weight"),
+                r.add("$l.ple_norm_key", HD, pp + "norm_key.weight"), r.add("$l.ple_norm_query", HD, pp + "norm_query.weight"),
+                r.add("$l.ple_norm_conv", HD, pp + "norm_conv.weight"), r.add("$l.ple_conv", HD * c.pleConvK, pp + "conv1d.weight"))
+        }
         val attnMix = addMixer(r, "$l.attn_hc", at + "attn_hyper_connection", c, true)
         var attn = Q4AttnParams(-1, -1, -1, -1, -1, -1)
         var lin = Q4LinParams(-1, -1, -1, -1, -1, -1, -1, -1, -1)
@@ -247,7 +339,7 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
             r.add("$l.s2", D * Fs, mp + "shared_expert.down_proj.weight"), r.add("$l.s_gate", D, mp + "shared_expert_gate.weight"))
         val bytes = r.at - start
         if (bytes > largestLayer) largestLayer = bytes
-        layers.append(Q4LayerParams(start, bytes, c.attention[l], attnMix, attn, lin, mlpMix, moe))
+        layers.append(Q4LayerParams(start, bytes, c.attention[l], ple, attnMix, attn, lin, mlpMix, moe))
     }
     val tailStart = r.at
     val finalMix = addMixer(r, "final", "model.hyper_connection_mixer", c, false)
@@ -269,7 +361,9 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
         a.take(N * c.convDim()), a.take(N * c.linValue()), a.take(N * c.linValueHeads), a.take(N * c.linValueHeads), a.take(N * c.convDim()),
         a.take(N * c.convDim()), a.take(N * c.linKey()), a.take(N * c.linKey()), a.take(N * c.linKeyHeads), a.take(N * c.linKeyHeads),
         a.take(N * c.linValueHeads), a.take(N * c.linValueHeads), a.take(N * c.linValue()), a.take(N * c.linValueHeads), a.take(N * c.linValue()),
-        a.take(c.batch * c.linValueHeads * c.chunks() * c.linKeyDim * c.linValueDim))
+        a.take(c.batch * c.linValueHeads * c.chunks() * c.linKeyDim * c.linValueDim),
+        a.take(N * c.pleDim), a.take(N * HD), a.take(N * HD), a.take(N * c.hc), a.take(N * D), a.take(N * HD), a.take(N * c.hc), a.take(N * c.hc),
+        a.take(N * HD), a.take(N * HD), a.take(N * c.hc), a.take(N * HD), a.take(N * HD))
     val fmix = mixActs(a, c)
     val logits = a.take(N * c.vocab)
     var k = Q4Cursor()
@@ -284,7 +378,8 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
         k.take(N * c.linValue()), k.take(N * c.linValue()), k.take(N * c.linValue()), k.take(N * c.linValueHeads * c.linKeyDim),
         k.take(N * c.linValueHeads * c.linKeyDim), k.take(N * c.linKey()), k.take(N * c.linKey()), k.take(N * c.linValueHeads),
         k.take(N * c.linValueHeads), k.take(N * c.linValueHeads), k.take(N * c.linValueHeads), k.take(N * c.convDim()), k.take(N * c.convDim()),
-        k.take(N * c.convDim()), k.take(c.batch * c.linValueHeads * Q4_GDN_CHUNK * c.linKeyDim * c.linValueDim))
+        k.take(N * c.convDim()), k.take(c.batch * c.linValueHeads * Q4_GDN_CHUNK * c.linKeyDim * c.linValueDim),
+        k.take(N * P), k.take(N * HD), k.take(N * HD), k.take(N * HD), k.take(N * D), k.take(N * HD), k.take(N * HD), k.take(N * HD), k.take(N * c.pleDim))
 
     val params = allocateBuffer(backend, bytes, "parameters", { message -> q4Error = message }) ?? return null
     val gradEmbed = allocateBuffer(backend, c.vocab * D * 4, "embedding gradients", { message -> q4Error = message }) ?? return null
@@ -295,6 +390,7 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
     val act = allocateBuffer(backend, a.at, "activations", { message -> q4Error = message }) ?? return null
     val scr = allocateBuffer(backend, k.at, "backward scratch", { message -> q4Error = message }) ?? return null
     var hostBytes = N * 8 + 16
+    if (hostBytes < N * P * 4) hostBytes = N * P * 4
     if (hostBytes < c.vocab * 4) hostBytes = c.vocab * 4
     if (hostBytes < E * 4) hostBytes = E * 4
     var model = Q4TrainModel(c, TrainOps(tensorCores), bytes / 4, embed, layers, tailStart, finalMix, head, r.slots, rin, rfinal, la, fmix,
@@ -306,9 +402,20 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
 
 // Fills the parameters from the checkpoint in `dir`.
 fun Q4TrainModel.load(var backend: Backend, dir: string, mapper: FileMapper): bool {
-    if (hfLoadSlots(backend, dir, mapper, this.params, this.slots)) return true
-    q4Error = hfLastError()
-    false
+    if (!hfLoadSlots(backend, dir, mapper, this.params, this.slots)) {
+        q4Error = hfLastError()
+        return false
+    }
+    val c = this.config
+    if (c.pleLayer >= 0) {
+        val multipliers = hfReadI64(dir, mapper, "model.layers.${c.pleLayer}.ple.ple_embedding.layer_multipliers")
+        if (multipliers == null || multipliers.size < c.ngram) {
+            q4Error = "no PLE hash multipliers: ${hfLastError()}"
+            return false
+        }
+        for (m in multipliers) c.pleMultipliers.append(m)
+    }
+    true
 }
 
 // ---- helpers
@@ -598,9 +705,11 @@ private fun Q4TrainModel.layerFwd(var backend: Backend, l: int): bool {
     val c = this.config
     val lp = this.layers[l]
     val a = this.la
-    val res = this.rin[l]
+    val res = if (lp.ple.table >= 0) a.ra else this.rin[l]
     val next = if (l + 1 < c.layers) this.rin[l + 1] else this.rfinal
-    var ok = this.mixFwd(backend, res, lp.attnMix, a.a)
+    var ok = true
+    if (lp.ple.table >= 0) ok = this.pleFwd(backend, l)
+    ok = ok && this.mixFwd(backend, res, lp.attnMix, a.a)
     ok = ok && (if (lp.isAttn) this.attnFwd(backend, l) else this.linFwd(backend, l))
     ok = ok && this.combine(backend, res, a.a.inj, a.outA, a.rb)
     ok = ok && this.mixFwd(backend, a.rb, lp.mlpMix, a.b)
@@ -618,7 +727,8 @@ private fun Q4TrainModel.layerBwd(var backend: Backend, l: int): bool {
     ok = ok && this.mixBwd(backend, a.rb, lp.mlpMix, a.b, this.gradLayer, lp.start)
     ok = ok && this.combineBwd(backend, a.a.inj, a.outA)
     ok = ok && (if (lp.isAttn) this.attnBwd(backend, l) else this.linBwd(backend, l))
-    ok = ok && this.mixBwd(backend, this.rin[l], lp.attnMix, a.a, this.gradLayer, lp.start)
+    ok = ok && this.mixBwd(backend, if (lp.ple.table >= 0) a.ra else this.rin[l], lp.attnMix, a.a, this.gradLayer, lp.start)
+    if (lp.ple.table >= 0) ok = ok && this.pleBwd(backend, l)
     ok && this.adamw(backend, lp.start, this.gradLayer, 0, lp.bytes / 4)
 }
 
@@ -678,7 +788,17 @@ private trusted fun Q4TrainModel.uploadBatch(var backend: Backend, inputs: array
         ablaUnsafeStoreU32(nativePointerFromAddress(base + i * 4), inputs[i])
         ablaUnsafeStoreU32(nativePointerFromAddress(base + N * 4 + i * 4), if (targets.size > i) targets[i] else 0)
     }
-    backend.upload(this.scr, this.s.tokens, base, N * 4) && backend.upload(this.scr, this.s.targets, base + N * 4, N * 4)
+    if (!backend.upload(this.scr, this.s.tokens, base, N * 4) || !backend.upload(this.scr, this.s.targets, base + N * 4, N * 4)) return false
+    val c = this.config
+    if (c.pleLayer < 0) return true
+    val rows: array<int> = []
+    for (b in 0 until c.batch) {
+        val seq: array<int> = []
+        for (t in 0 until c.seq) seq.append(inputs[b * c.seq + t])
+        q4PleRows(c, seq, rows)
+    }
+    for (i in 0 until rows.size) ablaUnsafeStoreU32(nativePointerFromAddress(base + i * 4), rows[i])
+    backend.upload(this.scr, this.s.pleRowIds, base, rows.size * 4)
 }
 
 // One step of forward, backward and AdamW on `inputs` -> `targets`; the mean loss, or negative on failure.
@@ -727,7 +847,7 @@ private fun Q4TrainModel.linFwd(var backend: Backend, l: int): bool {
     ok = ok && this.ops.linear(backend, this.act, x, this.params, p.b, this.act, a.bb, N, D, Hv, false)
     ok = ok && this.ops.linear(backend, this.act, x, this.params, p.a, this.act, a.aa, N, D, Hv, false)
     ok = ok && this.n1(backend, "q4t_conv_fwd", kernelArgs().pointer(this.act, a.qkv).pointer(this.params, p.conv).pointer(this.act, a.pre)
-        .pointer(this.act, a.yc).u32(N).u32(c.seq).u32(C).u32(c.convK), N * C)
+        .pointer(this.act, a.yc).u32(N).u32(c.seq).u32(C).u32(c.convK).u32(1), N * C)
     ok = ok && backend.launch("q4t_l2norm_fwd", kernelArgs().pointer(this.act, a.yc).pointer(this.act, a.qn).pointer(this.act, a.rqn)
         .u32(Hk).u32(dk).u32(C).f32(f64ToF32(1.0 / sqrt(f64FromInt(dk)))), [N * Hk])
     ok = ok && backend.launch("q4t_l2norm_fwd", kernelArgs().pointer(this.act, a.yc + Kd * 4).pointer(this.act, a.kn).pointer(this.act, a.rkn)
@@ -784,11 +904,72 @@ private fun Q4TrainModel.linBwd(var backend: Backend, l: int): bool {
     ok = ok && this.n1(backend, "q4t_silu_bwd", kernelArgs().pointer(this.scr, s.dyc).pointer(this.act, a.pre).pointer(this.scr, s.dpre)
         .u64(N * C).f32(1.0), N * C)
     ok = ok && this.n1(backend, "q4t_conv_bwd_x", kernelArgs().pointer(this.scr, s.dpre).pointer(this.params, p.conv).pointer(this.scr, s.dqkv)
-        .u32(N).u32(c.seq).u32(C).u32(c.convK), N * C)
+        .u32(N).u32(c.seq).u32(C).u32(c.convK).u32(1), N * C)
     ok = ok && backend.launch("q4t_conv_bwd_w", kernelArgs().pointer(this.scr, s.dpre).pointer(this.act, a.qkv).pointer(this.gradLayer, p.conv - o)
-        .u32(N).u32(c.seq).u32(C).u32(c.convK), [C])
+        .u32(N).u32(c.seq).u32(C).u32(c.convK).u32(1), [C])
     ok = ok && this.ops.linearBack(backend, this.scr, s.dqkv, this.act, x, this.params, p.qkv, this.gradLayer, p.qkv - o, this.scr, s.dmixed, N, D, C, false)
     ok = ok && this.ops.linearBack(backend, this.scr, s.dz, this.act, x, this.params, p.z, this.gradLayer, p.z - o, this.scr, s.dmixed, N, D, Vd, true)
     ok = ok && this.ops.linearBack(backend, this.scr, s.db, this.act, x, this.params, p.b, this.gradLayer, p.b - o, this.scr, s.dmixed, N, D, Hv, true)
     ok && this.ops.linearBack(backend, this.scr, s.dla, this.act, x, this.params, p.a, this.gradLayer, p.a - o, this.scr, s.dmixed, N, D, Hv, true)
+}
+
+// ---- PLE: rin[l] plus the gated n-gram values and their short conv, into ra
+
+private fun Q4TrainModel.pleFwd(var backend: Backend, l: int): bool {
+    val c = this.config
+    val N = c.rows()
+    val D = c.dim
+    val HD = c.hcDim()
+    val p = this.layers[l].ple
+    val a = this.la
+    val s = this.s
+    var ok = this.n1(backend, "q4t_gather_rows", kernelArgs().pointer(this.params, p.table).pointer(this.scr, s.pleRowIds).pointer(this.act, a.e)
+        .u32(N).u32(c.pleHeads).u32(c.pleHeadDim), N * c.pleDim)
+    ok = ok && this.ops.linear(backend, this.act, a.e, this.params, p.key, this.act, a.pkey, N, c.pleDim, HD, false)
+    ok = ok && trainNormFwd(backend, this.act, a.pkey, this.params, p.normKey, this.act, a.pkeyN, this.act, a.rpk, N * c.hc, D, c.eps, c.hc, 1.0)
+    ok = ok && this.ops.linear(backend, this.act, a.e, this.params, p.value, this.act, a.pvalue, N, c.pleDim, D, false)
+    ok = ok && trainNormFwd(backend, this.act, this.rin[l], this.params, p.normQuery, this.act, a.pqN, this.act, a.rpq, N * c.hc, D, c.eps, c.hc, 1.0)
+    ok = ok && backend.launch("q4t_ple_gate_fwd", kernelArgs().pointer(this.act, a.pkeyN).pointer(this.act, a.pqN).pointer(this.act, a.pvalue)
+        .pointer(this.act, a.graw).pointer(this.act, a.gv).u32(c.hc).u32(D), [N])
+    ok = ok && trainNormFwd(backend, this.act, a.gv, this.params, p.normConv, this.act, a.gvn, this.act, a.rpc, N * c.hc, D, c.eps, c.hc, 1.0)
+    ok = ok && this.n1(backend, "q4t_conv_fwd", kernelArgs().pointer(this.act, a.gvn).pointer(this.params, p.conv).pointer(this.act, a.cpre)
+        .pointer(this.act, a.cy).u32(N).u32(c.seq).u32(HD).u32(c.pleConvK).u32(c.ngram), N * HD)
+    ok && this.n1(backend, "q4t_add3", kernelArgs().pointer(this.act, this.rin[l]).pointer(this.act, a.gv).pointer(this.act, a.cy)
+        .pointer(this.act, a.ra).u64(N * HD), N * HD)
+}
+
+// from s.dR (the gradient at ra) to s.dR at rin[l], with the PLE weights' gradients
+private fun Q4TrainModel.pleBwd(var backend: Backend, l: int): bool {
+    val c = this.config
+    val N = c.rows()
+    val D = c.dim
+    val HD = c.hcDim()
+    val lp = this.layers[l]
+    val p = lp.ple
+    val o = lp.start
+    val a = this.la
+    val s = this.s
+    var ok = this.n1(backend, "q4t_silu_bwd", kernelArgs().pointer(this.scr, s.dR).pointer(this.act, a.cpre).pointer(this.scr, s.dcpre)
+        .u64(N * HD).f32(1.0), N * HD)
+    ok = ok && this.n1(backend, "q4t_conv_bwd_x", kernelArgs().pointer(this.scr, s.dcpre).pointer(this.params, p.conv).pointer(this.scr, s.dgvn)
+        .u32(N).u32(c.seq).u32(HD).u32(c.pleConvK).u32(c.ngram), N * HD)
+    ok = ok && backend.launch("q4t_conv_bwd_w", kernelArgs().pointer(this.scr, s.dcpre).pointer(this.act, a.gvn).pointer(this.gradLayer, p.conv - o)
+        .u32(N).u32(c.seq).u32(HD).u32(c.pleConvK).u32(c.ngram), [HD])
+    ok = ok && trainCopy(backend, this.scr, s.dR, this.scr, s.dgv, N * HD)
+    ok = ok && trainNormBwd(backend, this.scr, s.dgvn, this.act, a.gv, this.params, p.normConv, this.act, a.rpc, this.scr, s.dgv, this.gradLayer,
+        p.normConv - o, N * c.hc, D, c.hc, 1.0)
+    ok = ok && backend.launch("q4t_ple_gate_bwd", kernelArgs().pointer(this.scr, s.dgv).pointer(this.act, a.pkeyN).pointer(this.act, a.pqN)
+        .pointer(this.act, a.pvalue).pointer(this.act, a.graw).pointer(this.scr, s.dpvalue).pointer(this.scr, s.dpkeyN).pointer(this.scr, s.dpqN)
+        .u32(c.hc).u32(D), [N])
+    ok = ok && trainNormBwd(backend, this.scr, s.dpqN, this.act, this.rin[l], this.params, p.normQuery, this.act, a.rpq, this.scr, s.dR, this.gradLayer,
+        p.normQuery - o, N * c.hc, D, c.hc, 1.0)
+    ok = ok && trainFill(backend, this.scr, s.dpkey, N * HD)
+    ok = ok && trainNormBwd(backend, this.scr, s.dpkeyN, this.act, a.pkey, this.params, p.normKey, this.act, a.rpk, this.scr, s.dpkey, this.gradLayer,
+        p.normKey - o, N * c.hc, D, c.hc, 1.0)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dpkey, this.act, a.e, this.params, p.key, this.gradLayer, p.key - o, this.scr, s.de, N,
+        c.pleDim, HD, false)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dpvalue, this.act, a.e, this.params, p.value, this.gradLayer, p.value - o, this.scr, s.de, N,
+        c.pleDim, D, true)
+    ok && this.n1(backend, "q4t_scatter_rows", kernelArgs().pointer(this.scr, s.de).pointer(this.scr, s.pleRowIds).pointer(this.gradLayer, p.table - o)
+        .u32(N).u32(c.pleHeads).u32(c.pleHeadDim), N * c.pleDim)
 }

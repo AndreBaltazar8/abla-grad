@@ -91,7 +91,7 @@ private fun hfShardTensors(address: int, size: int, var out: array<HfTensor>): b
         val begin = offsets.at(0).asInt()
         val end = offsets.at(1).asInt()
         val dtype = info.getString("dtype")
-        val width = if (dtype == "BF16") 2 else if (dtype == "F32") 4 else 0
+        val width = if (dtype == "BF16") 2 else if (dtype == "F32") 4 else if (dtype == "I64") 8 else 0
         if (width == 0 || end - begin != count * width || data + end > address + size) {
             hfError = "tensor $name: dtype $dtype, $count values in ${end - begin} bytes is not usable"
             return false
@@ -219,4 +219,34 @@ private fun hfUploadTensors(var backend: Backend, params: DeviceBuffer, slots: a
         }
     }
     true
+}
+
+private trusted fun hfLoadI64(address: int): int = ablaUnsafeLoadI64(nativePointerFromAddress(address))
+
+// The values of the I64 tensor `name` of the checkpoint in `dir` (a buffer such as Qwen4's PLE hash multipliers), or
+// null (see hfLastError).
+fun hfReadI64(dir: string, mapper: FileMapper, name: string): array<int>? {
+    hfError = ""
+    for (file in hfShards(dir)) {
+        val mapping = mapper.map(dir + "/" + file, 8)
+        if (mapping.address == 0) {
+            hfError = "cannot map $dir/$file (${mapping.failed})"
+            return null
+        }
+        val tensors: array<HfTensor> = []
+        val values: array<int> = []
+        var found = false
+        if (hfShardTensors(mapping.address, mapping.size, tensors)) {
+            for (t in tensors) {
+                if (t.name == name && t.dtype == "I64") {
+                    for (i in 0 until t.count) values.append(hfLoadI64(t.address + i * 8))
+                    found = true
+                }
+            }
+        }
+        mapper.unmap(mapping.address, mapping.size)
+        if (found) return values
+    }
+    hfError = "the checkpoint has no I64 tensor $name"
+    null
 }

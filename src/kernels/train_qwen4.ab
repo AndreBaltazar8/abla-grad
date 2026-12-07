@@ -170,43 +170,50 @@ extern "C" __global__ void q4t_shared_bwd(const float *dout, const float *sg, co
 //   S = S * exp(g_t); kv = S^T k_t; delta = (v_t - kv) beta_t; S += k_t delta^T; o_t = S^T q_t.
 
 // pre = the causal conv of x (rows of C channels, sequences of T rows), y = silu(pre)
-extern "C" __global__ void q4t_conv_fwd(const float *x, const float *w, float *pre, float *y, unsigned N, unsigned T, unsigned C, unsigned K) {
+// (dilation dil: tap j reads x[t - (K - 1 - j) dil]; the PLE conv dilates by the n-gram size)
+extern "C" __global__ void q4t_conv_fwd(const float *x, const float *w, float *pre, float *y, unsigned N, unsigned T, unsigned C, unsigned K,
+    unsigned dil) {
     const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (unsigned long long)N * C) return;
     const unsigned long long n = i / C;
     const unsigned c = i % C, t = n % T;
     float sum = 0.0f;
     for (unsigned j = 0; j < K; ++j) {
-        if (t + j + 1 < K) continue;
-        sum += w[c * K + j] * x[(n + j + 1 - K) * C + c];
+        const unsigned back = (K - 1 - j) * dil;
+        if (t < back) continue;
+        sum += w[c * K + j] * x[(n - back) * C + c];
     }
     pre[i] = sum;
     y[i] = sum * q4t_sigmoid(sum);
 }
 
 // dx[n, c] = sum_j w[c, j] dpre[n + K - 1 - j, c] within the sequence
-extern "C" __global__ void q4t_conv_bwd_x(const float *dpre, const float *w, float *dx, unsigned N, unsigned T, unsigned C, unsigned K) {
+extern "C" __global__ void q4t_conv_bwd_x(const float *dpre, const float *w, float *dx, unsigned N, unsigned T, unsigned C, unsigned K,
+    unsigned dil) {
     const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (unsigned long long)N * C) return;
     const unsigned long long n = i / C;
     const unsigned c = i % C, t = n % T;
     float sum = 0.0f;
     for (unsigned j = 0; j < K; ++j) {
-        if (t + K - 1 - j >= T) continue;
-        sum += w[c * K + j] * dpre[(n + K - 1 - j) * C + c];
+        const unsigned ahead = (K - 1 - j) * dil;
+        if (t + ahead >= T) continue;
+        sum += w[c * K + j] * dpre[(n + ahead) * C + c];
     }
     dx[i] = sum;
 }
 
 // dw[c, j] += sum_n dpre[n, c] x[n - K + 1 + j, c], a block per channel
-extern "C" __global__ void q4t_conv_bwd_w(const float *dpre, const float *x, float *dw, unsigned N, unsigned T, unsigned C, unsigned K) {
+extern "C" __global__ void q4t_conv_bwd_w(const float *dpre, const float *x, float *dw, unsigned N, unsigned T, unsigned C, unsigned K,
+    unsigned dil) {
     __shared__ float scratch[33];
     const unsigned c = blockIdx.x;
     for (unsigned j = 0; j < K; ++j) {
+        const unsigned back = (K - 1 - j) * dil;
         float sum = 0.0f;
         for (unsigned n = threadIdx.x; n < N; n += blockDim.x) {
-            if ((n % T) + j + 1 < K) continue;
-            sum += dpre[(unsigned long long)n * C + c] * x[(unsigned long long)(n + j + 1 - K) * C + c];
+            if ((n % T) < back) continue;
+            sum += dpre[(unsigned long long)n * C + c] * x[(unsigned long long)(n - back) * C + c];
         }
         sum = q4t_block_sum(sum, scratch);
         if (threadIdx.x == 0) dw[c * K + j] += sum;
@@ -457,5 +464,77 @@ extern "C" __global__ void q4t_gnorm_bwd(const float *dy, const float *o, const 
         const float dn = dy[base + i] * zi * q4t_sigmoid(zi) * w[i];
         dO[base + i] = r * (dn - o[base + i] * r * mean);
     }
+}
+// ---- PLE: the n-gram rows of each token (heads of them, hdp values each) gathered into e [N, heads * hdp]; the
+// backward adds each row's gradient into its table row
+extern "C" __global__ void q4t_gather_rows(const float *table, const unsigned *ids, float *out, unsigned N, unsigned heads, unsigned hdp) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * heads * hdp) return;
+    const unsigned long long th = i / hdp;
+    out[i] = table[(unsigned long long)ids[th] * hdp + i % hdp];
+}
+
+extern "C" __global__ void q4t_scatter_rows(const float *dout, const unsigned *ids, float *dtable, unsigned N, unsigned heads, unsigned hdp) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * heads * hdp) return;
+    const unsigned long long th = i / hdp;
+    atomicAdd(dtable + (unsigned long long)ids[th] * hdp + i % hdp, dout[i]);
+}
+
+// the PLE gate, a block per token: g_c = keyN[t, c] . qN[t, c] / sqrt(D) (kept in graw), s_c = sign(g) sqrt(max(|g|, 1e-6)),
+// gv[t, c] = sigmoid(s_c) value[t]
+extern "C" __global__ void q4t_ple_gate_fwd(const float *keyN, const float *qN, const float *value, float *graw, float *gv, unsigned hc,
+    unsigned D) {
+    __shared__ float scratch[33];
+    const unsigned long long t = blockIdx.x;
+    for (unsigned c = 0; c < hc; ++c) {
+        const unsigned long long row = (t * hc + c) * D;
+        float dot = 0.0f;
+        for (unsigned d = threadIdx.x; d < D; d += blockDim.x) dot += keyN[row + d] * qN[row + d];
+        const float g = q4t_block_sum(dot, scratch) / sqrtf(float(D));
+        const float sgn = g > 0.0f ? 1.0f : (g < 0.0f ? -1.0f : 0.0f);
+        const float sg = q4t_sigmoid(sgn * sqrtf(fmaxf(fabsf(g), 1e-6f)));
+        if (threadIdx.x == 0) graw[t * hc + c] = g;
+        for (unsigned d = threadIdx.x; d < D; d += blockDim.x) gv[row + d] = sg * value[t * D + d];
+    }
+}
+
+extern "C" __global__ void q4t_ple_gate_bwd(const float *dgv, const float *keyN, const float *qN, const float *value, const float *graw,
+    float *dvalue, float *dkeyN, float *dqN, unsigned hc, unsigned D) {
+    __shared__ float scratch[33];
+    __shared__ float sgs[64];
+    const unsigned long long t = blockIdx.x;
+    for (unsigned c = threadIdx.x; c < hc; c += blockDim.x) {
+        const float g = graw[t * hc + c];
+        const float sgn = g > 0.0f ? 1.0f : (g < 0.0f ? -1.0f : 0.0f);
+        sgs[c] = q4t_sigmoid(sgn * sqrtf(fmaxf(fabsf(g), 1e-6f)));
+    }
+    __syncthreads();
+    for (unsigned d = threadIdx.x; d < D; d += blockDim.x) {
+        float sum = 0.0f;
+        for (unsigned c = 0; c < hc; ++c) sum += dgv[(t * hc + c) * D + d] * sgs[c];
+        dvalue[t * D + d] = sum;
+    }
+    for (unsigned c = 0; c < hc; ++c) {
+        const unsigned long long row = (t * hc + c) * D;
+        float dot = 0.0f;
+        for (unsigned d = threadIdx.x; d < D; d += blockDim.x) dot += dgv[row + d] * value[t * D + d];
+        dot = q4t_block_sum(dot, scratch);
+        const float g = graw[t * hc + c], sg = sgs[c];
+        const float ds = dot * sg * (1.0f - sg);
+        // d/dg of sign(g) sqrt(|g|) is 1 / (2 sqrt(|g|)); the clamp below 1e-6 has none
+        const float dg = fabsf(g) > 1e-6f ? ds * 0.5f / sqrtf(fabsf(g)) : 0.0f;
+        const float coef = dg / sqrtf(float(D));
+        for (unsigned d = threadIdx.x; d < D; d += blockDim.x) {
+            dkeyN[row + d] = coef * qN[row + d];
+            dqN[row + d] = coef * keyN[row + d];
+        }
+    }
+}
+
+// out = a + b + c
+extern "C" __global__ void q4t_add3(const float *a, const float *b, const float *c, float *out, unsigned long long n) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = a[i] + b[i] + c[i];
 }
 """
