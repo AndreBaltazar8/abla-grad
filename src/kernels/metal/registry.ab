@@ -27,7 +27,8 @@ import "tail.ab"
 
 // One launch's size: gridX x gridY threadgroups of `threads` threads, with `dynamicSharedBytes` of dynamic threadgroup
 // memory.
-class MetalKernelGeometry(val gridX: int, val gridY: int, val threads: int, val dynamicSharedBytes: int = 0)
+class MetalKernelGeometry(val gridX: int, val gridY: int, val threads: int,
+    val dynamicSharedBytes: int = 0)
 
 class MetalKernelSpec(
     // The launch name, as in the CUDA registry.
@@ -48,19 +49,24 @@ class MetalKernelSpec(
 )
 
 fun metalKernel(name: string, argumentKinds: array<int>, validate: (KernelArgs, array<int>) -> bool,
-    geometry: (array<int>) -> MetalKernelGeometry, problemDimensions: int = 1, nullablePointer: int = -1,
+    geometry: (array<int>) -> MetalKernelGeometry, problemDimensions: int = 1,
+    nullablePointer: int = -1,
     elementBytes: array<int> = []): MetalKernelSpec =
-    MetalKernelSpec(name, "metal_$name", argumentKinds, validate, geometry, problemDimensions, nullablePointer, elementBytes)
+    MetalKernelSpec(name, "metal_$name", argumentKinds, validate, geometry, problemDimensions,
+        nullablePointer, elementBytes)
 
 // ---- geometry ----
 
 // ceil(problem[0] / itemsPerGroup) groups of `threads` (by problem[1] for a 2D problem).
-fun metalGroups(problem: array<int>, itemsPerGroup: int, threads: int, dynamicSharedBytes: int = 0): MetalKernelGeometry =
-    MetalKernelGeometry((problem[0] + itemsPerGroup - 1) / itemsPerGroup, if (problem.size == 2) problem[1] else 1, threads,
+fun metalGroups(problem: array<int>, itemsPerGroup: int, threads: int,
+    dynamicSharedBytes: int = 0): MetalKernelGeometry =
+    MetalKernelGeometry((problem[0] + itemsPerGroup - 1) / itemsPerGroup,
+        if (problem.size == 2) problem[1] else 1, threads,
         dynamicSharedBytes)
 
 // One thread an element, 256 to a group.
-fun metalElementwiseGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 256, 256)
+fun metalElementwiseGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 256,
+    256)
 
 // Four elements a thread, 256 threads to a group.
 fun metalQuadGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 1024, 256)
@@ -75,7 +81,8 @@ fun metalGroupGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(p
 fun metalRequantGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 4, 128)
 
 // A single group of 1024 threads.
-fun metalSingleGroupGeometry(problem: array<int>): MetalKernelGeometry = MetalKernelGeometry(1, 1, 1024)
+fun metalSingleGroupGeometry(problem: array<int>): MetalKernelGeometry = MetalKernelGeometry(1, 1,
+    1024)
 
 // One thread a u32 word of a problem of 16-byte vectors: 64 vectors (256 threads) to a group.
 fun metalWordGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 64, 256)
@@ -84,24 +91,29 @@ fun metalWordGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(pr
 fun metalNarrowGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 128, 128)
 
 // One thread.
-fun metalSingleThreadGeometry(problem: array<int>): MetalKernelGeometry = MetalKernelGeometry(1, 1, 1)
+fun metalSingleThreadGeometry(problem: array<int>): MetalKernelGeometry = MetalKernelGeometry(1, 1,
+    1)
 
 // ---- validators (the CUDA registry's, by argument position) ----
 
 fun metalCountIsLast3(args: KernelArgs, problem: array<int>): bool = args.words[3] == problem[0]
 
 // A matvec (w, x, y, rows, cols): a problem of `rows` rows, a row of at least one column.
-fun metalMatvecShape(args: KernelArgs, problem: array<int>): bool = args.words[3] == problem[0] && args.words[4] > 0
+fun metalMatvecShape(args: KernelArgs,
+    problem: array<int>): bool = args.words[3] == problem[0] && args.words[4] > 0
 
 // A matvec of rows in whole blocks of `elements` columns.
 fun metalBlockMatvecShape(args: KernelArgs, problem: array<int>, elements: int): bool =
     metalMatvecShape(args, problem) && args.words[4] % elements == 0
 
-fun metalQ8MatvecShape(args: KernelArgs, problem: array<int>): bool = metalBlockMatvecShape(args, problem, 32)
+fun metalQ8MatvecShape(args: KernelArgs, problem: array<int>): bool = metalBlockMatvecShape(args,
+    problem, 32)
 
-fun metalKMatvecShape(args: KernelArgs, problem: array<int>): bool = metalBlockMatvecShape(args, problem, 256)
+fun metalKMatvecShape(args: KernelArgs, problem: array<int>): bool = metalBlockMatvecShape(args,
+    problem, 256)
 
-fun metalNvfp4MatvecShape(args: KernelArgs, problem: array<int>): bool = metalBlockMatvecShape(args, problem, 64)
+fun metalNvfp4MatvecShape(args: KernelArgs, problem: array<int>): bool = metalBlockMatvecShape(args,
+    problem, 64)
 
 // An indexed matvec (w, x, y, rows, cols, ids, nUsed, expertStride, xStride, scales) over a problem of rows x nUsed:
 // rows in whole blocks of `elements` columns (`bytes` bytes), each expert's `rows` rows inside its stride, and each
@@ -113,19 +125,25 @@ fun metalIndexedShape(args: KernelArgs, problem: array<int>, elements: int, byte
     val rowBytes = cols / elements * bytes
     val stride = args.words[7]
     val xStride = args.words[8]
-    stride > 0 && (elements != 64 || (stride % 4 == 0 && args.words[0] % 4 == 0)) && problem[0] <= stride / rowBytes &&
+    stride > 0 && (elements != 64 || (stride % 4 == 0 && args.words[0] % 4 == 0)) && problem[0] <=
+        stride / rowBytes &&
         (xStride == 0 || xStride >= cols)
 }
 
-fun metalQ8IndexedShape(args: KernelArgs, problem: array<int>): bool = metalIndexedShape(args, problem, 32, 34)
+fun metalQ8IndexedShape(args: KernelArgs, problem: array<int>): bool = metalIndexedShape(args,
+    problem, 32, 34)
 
-fun metalQ4KIndexedShape(args: KernelArgs, problem: array<int>): bool = metalIndexedShape(args, problem, 256, 144)
+fun metalQ4KIndexedShape(args: KernelArgs, problem: array<int>): bool = metalIndexedShape(args,
+    problem, 256, 144)
 
-fun metalQ5KIndexedShape(args: KernelArgs, problem: array<int>): bool = metalIndexedShape(args, problem, 256, 176)
+fun metalQ5KIndexedShape(args: KernelArgs, problem: array<int>): bool = metalIndexedShape(args,
+    problem, 256, 176)
 
-fun metalQ6KIndexedShape(args: KernelArgs, problem: array<int>): bool = metalIndexedShape(args, problem, 256, 210)
+fun metalQ6KIndexedShape(args: KernelArgs, problem: array<int>): bool = metalIndexedShape(args,
+    problem, 256, 210)
 
-fun metalNvfp4IndexedShape(args: KernelArgs, problem: array<int>): bool = metalIndexedShape(args, problem, 64, 36)
+fun metalNvfp4IndexedShape(args: KernelArgs, problem: array<int>): bool = metalIndexedShape(args,
+    problem, 64, 36)
 
 // A gather (table, row, out, cols) of a row in whole blocks of 32 (Q8_0) or 256 (K-quant) columns.
 fun metalQ8GatherShape(args: KernelArgs, problem: array<int>): bool =
@@ -147,12 +165,14 @@ fun metalRopeShape(args: KernelArgs, problem: array<int>): bool {
     val ropeDim = args.words[4]
     val pairs = ropeDim / 2
     ropeDim > 0 && ropeDim % 2 == 0 && ropeDim <= args.words[3] && problem[0] % pairs == 0 &&
-        problem[0] / pairs == args.words[2] && metalPositiveFinite(args.words[6]) && args.words[7] <= 1
+        problem[0] / pairs == args.words[2] && metalPositiveFinite(args.words[6]) &&
+        args.words[7] <= 1
 }
 
 // kv_store (k, v, kCache, vCache, pos, nKvHead, dim, maxCtx) and kv_store_step (k, v, kCache, vCache, step, nKvHead,
 // dim, maxCtx): a problem of nKvHead x dim elements.
-fun metalKvStoreShape(args: KernelArgs, problem: array<int>): bool = args.words[5] * args.words[6] == problem[0]
+fun metalKvStoreShape(args: KernelArgs,
+    problem: array<int>): bool = args.words[5] * args.words[6] == problem[0]
 
 // kv_store_q8, kv_store_step_q8: heads of whole q8 blocks besides, so a block's 32 elements are one SIMD group's.
 fun metalQ8KvStoreShape(args: KernelArgs, problem: array<int>): bool =
@@ -168,13 +188,15 @@ fun metalAttentionHeads(nHead: int, nKvHead: int, dim: int, problem: array<int>)
 
 // attention_decode (q, k, v, out, nHead, nKvHead, dim, first, last, maxCtx, scale): the heads, first <= last < maxCtx.
 fun metalAttentionShape(args: KernelArgs, problem: array<int>): bool =
-    metalAttentionHeads(args.words[4], args.words[5], args.words[6], problem) && args.words[7] <= args.words[8] &&
+    metalAttentionHeads(args.words[4], args.words[5], args.words[6],
+        problem) && args.words[7] <= args.words[8] &&
         args.words[8] < args.words[9]
 
 // attention_decode_rel (q, k, v, table, out, nHead, nKvHead, dim, first, last, pos, extent, maxCtx, scale): the heads,
 // first <= last < maxCtx and last <= pos.
 fun metalRelativeAttentionShape(args: KernelArgs, problem: array<int>): bool =
-    metalAttentionHeads(args.words[5], args.words[6], args.words[7], problem) && args.words[8] <= args.words[9] &&
+    metalAttentionHeads(args.words[5], args.words[6], args.words[7],
+        problem) && args.words[8] <= args.words[9] &&
         args.words[9] < args.words[12] && args.words[9] <= args.words[10]
 
 // attention_decode_rel_step (q, k, v, table, out, step, nHead, nKvHead, dim, window, extent, maxCtx, scale): the heads
@@ -192,35 +214,41 @@ fun metalAttentionSplitShape(args: KernelArgs, problem: array<int>): bool {
 
 // attention_rel_split_step_ring_f16_128: heads of 128 with three query heads a KV head besides.
 fun metalAttentionSplitGqa3Shape(args: KernelArgs, problem: array<int>): bool =
-    args.words[8] == 128 && args.words[6] == 3 * args.words[7] && metalAttentionSplitShape(args, problem)
+    args.words[8] == 128 && args.words[6] == 3 * args.words[7] && metalAttentionSplitShape(args,
+        problem)
 
 // attention_rel_grouped_step (the split arguments): three query heads a KV head, heads of 128, no window, 1 to 64
 // splits, a problem of kvHeads x splits groups.
 fun metalAttentionGroupedShape(args: KernelArgs, problem: array<int>): bool {
     val splits = args.words[13]
-    args.words[6] == 3 * args.words[7] && args.words[8] == 128 && args.words[9] == 0 && splits > 0 &&
+    args.words[6] == 3 * args.words[7] && args.words[8] == 128 && args.words[9] == 0 && splits >
+        0 &&
         splits <= 64 && problem[0] == args.words[7] * splits
 }
 
 // attention_rel_merge (part, out, nHead, dim, nSplit) and attention_rel_merge_gated (part, out, gate, nHead, dim,
 // nSplit) with nHead at argument `at`: a problem of nHead heads, 1 <= dim <= 256, 1 to 64 splits.
 fun metalAttentionMergeShapeAt(args: KernelArgs, problem: array<int>, at: int): bool =
-    args.words[at] == problem[0] && args.words[at + 1] > 0 && args.words[at + 1] <= 256 && args.words[at + 2] > 0 &&
+    args.words[at] == problem[0] && args.words[at + 1] > 0 && args.words[at + 1] <= 256 &&
+    args.words[at + 2] > 0 &&
         args.words[at + 2] <= 64
 
-fun metalAttentionMergeShape(args: KernelArgs, problem: array<int>): bool = metalAttentionMergeShapeAt(args, problem, 2)
+fun metalAttentionMergeShape(args: KernelArgs,
+    problem: array<int>): bool = metalAttentionMergeShapeAt(args, problem, 2)
 
 fun metalAttentionMergeGatedShape(args: KernelArgs, problem: array<int>): bool =
     metalAttentionMergeShapeAt(args, problem, 3)
 
 // argmax (x, n, out): one launch over at least one element.
-fun metalArgmaxShape(args: KernelArgs, problem: array<int>): bool = problem[0] == 1 && args.words[1] > 0
+fun metalArgmaxShape(args: KernelArgs,
+    problem: array<int>): bool = problem[0] == 1 && args.words[1] > 0
 
 // step_advance, step_record (step): one launch.
 fun metalOneLaunch(args: KernelArgs, problem: array<int>): bool = problem[0] == 1
 
 // requant_q8_to_q6k (src, dst, rows, blocks): a problem of rows x blocks Q6_K blocks.
-fun metalRequantShape(args: KernelArgs, problem: array<int>): bool = problem[0] == args.words[2] * args.words[3]
+fun metalRequantShape(args: KernelArgs,
+    problem: array<int>): bool = problem[0] == args.words[2] * args.words[3]
 
 fun metalCountIsLast2(args: KernelArgs, problem: array<int>): bool = args.words[2] == problem[0]
 
@@ -251,10 +279,12 @@ fun metalTapStoreShape(args: KernelArgs, problem: array<int>): bool =
     args.words[3] == problem[0] && args.words[4] < args.words[5]
 
 // l2clip (x, scale, y, rows, dim, t): a problem of rows rows, a row of at least one element.
-fun metalL2ClipShape(args: KernelArgs, problem: array<int>): bool = args.words[3] == problem[0] && args.words[4] > 0
+fun metalL2ClipShape(args: KernelArgs,
+    problem: array<int>): bool = args.words[3] == problem[0] && args.words[4] > 0
 
 // situ (gateUp, out, nUsed, nFf, beta, lb): a problem of nUsed x nFf outputs.
-fun metalSituShape(args: KernelArgs, problem: array<int>): bool = args.words[2] * args.words[3] == problem[0]
+fun metalSituShape(args: KernelArgs,
+    problem: array<int>): bool = args.words[2] * args.words[3] == problem[0]
 
 // conv_step (x, history, w, dyn, out, channels, nConv, heads, outScale): a problem of channels channels, 2 to 64 taps,
 // heads dividing the channels.
@@ -267,7 +297,8 @@ fun metalConvStepResidualShape(args: KernelArgs, problem: array<int>): bool =
     args.words[5] == problem[0] && args.words[6] >= 2 && args.words[6] <= 64
 
 // moe_combine (expertOut, weights, out, rows, nUsed): a problem of rows rows, at least one expert.
-fun metalMoeCombineShape(args: KernelArgs, problem: array<int>): bool = args.words[3] == problem[0] && args.words[4] > 0
+fun metalMoeCombineShape(args: KernelArgs,
+    problem: array<int>): bool = args.words[3] == problem[0] && args.words[4] > 0
 
 // moe_combine_conv_residual (expertOut, weights, history, w, out, residual, rows, nUsed, nConv, outScale): a problem
 // of rows rows, at least one expert, 2 to 64 taps.
@@ -284,10 +315,12 @@ fun metalMoeRouteShape(args: KernelArgs, problem: array<int>): bool {
 
 // rel_table (relBias, r, sinks, table, nRel, extent, nHead): a problem of (extent + 1) x nHead entries.
 fun metalRelTableShape(args: KernelArgs, problem: array<int>): bool =
-    args.words[4] > 0 && args.words[5] > 0 && args.words[6] > 0 && (args.words[5] + 1) * args.words[6] == problem[0]
+    args.words[4] > 0 && args.words[5] > 0 && args.words[6] > 0 && (args.words[5] + 1) *
+    args.words[6] == problem[0]
 
 // abla_fuse_inkling_gate_up_situ (gateUp, x, ids, scales, out): its $fuse definition's problem, 1152 rows x 8 slots.
-fun metalGateUpSituShape(args: KernelArgs, problem: array<int>): bool = problem[0] == 1152 && problem[1] == 8
+fun metalGateUpSituShape(args: KernelArgs,
+    problem: array<int>): bool = problem[0] == 1152 && problem[1] == 8
 
 // abla_fuse_controller_norm_down (cur, message, weights, gate): its $fuse definition's problem, 64 rows.
 fun metalControllerNormDownShape(args: KernelArgs, problem: array<int>): bool = problem[0] == 64
@@ -301,10 +334,12 @@ fun metalCopyRowsShape(args: KernelArgs, problem: array<int>): bool =
 // depth_mix_batch (bank, bankStride, nBank, cur, curStride, queries, nQuery, out, outStride, n, eps, tokens): a problem
 // of nQuery x tokens, at most 64 states, a state of at least one element.
 fun metalDepthMixBatchShape(args: KernelArgs, problem: array<int>): bool =
-    args.words[6] == problem[0] && args.words[11] == problem[1] && args.words[2] + 1 <= 64 && args.words[9] > 0
+    args.words[6] == problem[0] && args.words[11] == problem[1] && args.words[2] + 1 <= 64 &&
+    args.words[9] > 0
 
 // ctrl_in_rows (cur, curStride, msg, msgStride, ctrlIn, n, eps): a problem of tokens, rows of at least one element.
-fun metalCtrlInRowsShape(args: KernelArgs, problem: array<int>): bool = args.words[5] > 0 && problem[0] > 0
+fun metalCtrlInRowsShape(args: KernelArgs,
+    problem: array<int>): bool = args.words[5] > 0 && problem[0] > 0
 
 // control_mix_rows (cur, curStride, msg, msgStride, gain, forget, out, n): a problem of n x tokens.
 fun metalControlMixRowsShape(args: KernelArgs, problem: array<int>): bool =
@@ -331,13 +366,16 @@ fun metalScaleTauRowsShape(args: KernelArgs, problem: array<int>): bool =
 // rel_table_rows (relBias, r, sinks, table, nRel, extent, count): a problem of 1 to extent + 1 entries x count rows,
 // nRel a multiple of 4 up to 32, relBias and r 16-byte aligned.
 fun metalRelTableRowsShape(args: KernelArgs, problem: array<int>): bool =
-    problem[0] >= 1 && problem[0] <= args.words[5] + 1 && args.words[6] == problem[1] && args.words[4] > 0 &&
-        args.words[4] % 4 == 0 && args.words[4] <= 32 && args.words[0] % 16 == 0 && args.words[1] % 16 == 0
+    problem[0] >= 1 && problem[0] <= args.words[5] + 1 && args.words[6] == problem[1] &&
+    args.words[4] > 0 &&
+        args.words[4] % 4 == 0 && args.words[4] <= 32 && args.words[0] % 16 == 0 && args.words[1] %
+        16 == 0
 
 // conv_seq (x, history, w, dyn, out, channels, nConv, heads, outScale, tokens): a problem of channels x tokens, 2 to
 // 64 taps, heads dividing the channels.
 fun metalConvSeqShape(args: KernelArgs, problem: array<int>): bool =
-    args.words[5] == problem[0] && args.words[9] == problem[1] && args.words[6] >= 2 && args.words[6] <= 64 &&
+    args.words[5] == problem[0] && args.words[9] == problem[1] && args.words[6] >= 2 &&
+    args.words[6] <= 64 &&
         args.words[7] > 0 && args.words[5] % args.words[7] == 0
 
 // conv_history (x, history, channels, nConv, tokens): a problem of channels, 2 to 64 taps.
@@ -351,17 +389,20 @@ fun metalGatherRowsQ8Shape(args: KernelArgs, problem: array<int>): bool =
 // checkpoint_window (cache, snapshot, first, live, window, slots, vectorsPerRow, heads, restore): 1 <= live <= window
 // <= slots, a problem of heads x live x vectorsPerRow vectors.
 fun metalCheckpointWindowShape(args: KernelArgs, problem: array<int>): bool =
-    args.words[3] > 0 && args.words[3] <= args.words[4] && args.words[4] <= args.words[5] && args.words[6] > 0 &&
+    args.words[3] > 0 && args.words[3] <= args.words[4] && args.words[4] <= args.words[5] &&
+    args.words[6] > 0 &&
         args.words[7] > 0 && problem[0] == args.words[3] * args.words[6] * args.words[7]
 
 // quantize_rows_i8 (x, qx, sx, rows, cols): a problem of cols / 4 words x rows, cols a multiple of 64, the three
 // buffers 4-byte aligned.
 fun metalQuantizeRowsI8Shape(args: KernelArgs, problem: array<int>): bool =
-    args.words[3] == problem[1] && args.words[4] > 0 && args.words[4] % 64 == 0 && args.words[4] / 4 == problem[0] &&
+    args.words[3] == problem[1] && args.words[4] > 0 && args.words[4] % 64 == 0 && args.words[4] /
+    4 == problem[0] &&
         args.words[0] % 4 == 0 && args.words[1] % 4 == 0 && args.words[2] % 4 == 0
 
 // sum_slices (y, n, slices): a problem of n, at least one slice.
-fun metalSumSlicesShape(args: KernelArgs, problem: array<int>): bool = args.words[1] == problem[0] && args.words[2] > 0
+fun metalSumSlicesShape(args: KernelArgs,
+    problem: array<int>): bool = args.words[1] == problem[0] && args.words[2] > 0
 
 // matmul_<t>_exact_split (w, x, y, rows, cols, tokens, split): whole k steps of 32 in each slice, a
 // problem of rows x the 16-token tiles of every slice.
@@ -371,7 +412,8 @@ fun metalExactSplitShape(args: KernelArgs, problem: array<int>): bool =
         problem[1] == (args.words[5] + 15) / 16 * args.words[6]
 
 // 16 rows by 16 tokens a threadgroup of 256 threads.
-fun metalExactSplitGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 16, 256)
+fun metalExactSplitGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 16,
+    256)
 
 // moe_route_batch (logits, bias, nExpert, k, ids, weights, normEps, weightScale, tokens): a problem of tokens, 1 to
 // 256 experts, k 1 to 64.
@@ -382,7 +424,8 @@ fun metalMoeRouteBatchShape(args: KernelArgs, problem: array<int>): bool =
 // moe_sort (ids, nPairs, k, nExpert, tileSize, sortedToken, slotOfPair, plan): one group, at least one pair, 1 to 256
 // experts, a tile of at least one token.
 fun metalMoeSortShape(args: KernelArgs, problem: array<int>): bool =
-    problem[0] == 1 && args.words[1] > 0 && args.words[2] > 0 && args.words[3] > 0 && args.words[3] <= 256 &&
+    problem[0] == 1 && args.words[1] > 0 && args.words[2] > 0 && args.words[3] > 0 &&
+    args.words[3] <= 256 &&
         args.words[4] > 0
 
 // moe_combine_batch (down, slotOfPair, weights, out, rows, k, tokens): a problem of rows x tokens.
@@ -391,103 +434,156 @@ fun metalMoeCombineBatchShape(args: KernelArgs, problem: array<int>): bool =
 
 // ---- the registry ----
 
-private val metalArgsBinary = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
+private val metalArgsBinary = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32]
 private val metalArgsMatvec =
     [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32]
-private val metalArgsIndexed = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
-    KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U64, KERNEL_ARG_U32, KERNEL_ARG_POINTER]
-private val metalArgsGather = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
-private val metalArgsGatherStep = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
+private val metalArgsIndexed = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32,
+    KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U64, KERNEL_ARG_U32,
+    KERNEL_ARG_POINTER]
+private val metalArgsGather = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32]
+private val metalArgsGatherStep = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32]
 private val metalArgsStep = [KERNEL_ARG_POINTER]
-private val metalArgsRmsnorm = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_F32]
-private val metalArgsRope = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+private val metalArgsRmsnorm = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_F32]
+private val metalArgsRope = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_U32,
     KERNEL_ARG_U32, KERNEL_ARG_F32, KERNEL_ARG_U32]
-private val metalArgsKvStore = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+private val metalArgsKvStore = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER,
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
-private val metalArgsKvStoreStep = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+private val metalArgsKvStoreStep = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER,
     KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
-private val metalArgsAttention = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
-    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32]
-private val metalArgsRelativeAttention = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
-    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+private val metalArgsAttention = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_F32]
+private val metalArgsRelativeAttention = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_U32,
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32]
-private val metalArgsRelativeAttentionStep = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
-    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+private val metalArgsRelativeAttentionStep = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_U32,
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32]
 private val metalArgsAttentionSplit = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
-    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_U32,
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32, KERNEL_ARG_U32]
 private val metalArgsAttentionMerge =
     [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
 private val metalArgsAttentionMergeGated =
-    [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
+    [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+        KERNEL_ARG_U32]
 private val metalArgsArgmax = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER]
-private val metalArgsRequant = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32]
+private val metalArgsRequant = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_U32]
 private val metalArgsCopy = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
 private val metalArgsInPlace = [KERNEL_ARG_POINTER, KERNEL_ARG_F32, KERNEL_ARG_U32]
 private val metalArgsSitu =
-    [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32, KERNEL_ARG_F32]
-private val metalArgsControlMix = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32,
+        KERNEL_ARG_F32]
+private val metalArgsControlMix = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER,
     KERNEL_ARG_POINTER, KERNEL_ARG_U32]
-private val metalArgsRmsnormThree = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+private val metalArgsRmsnormThree = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER,
     KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_F32]
-private val metalArgsControllerMix = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
-    KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32]
-private val metalArgsDepthMix = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+private val metalArgsControllerMix = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_U32]
+private val metalArgsDepthMix = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER,
     KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_F32]
-private val metalArgsTapStore = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+private val metalArgsTapStore = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32,
     KERNEL_ARG_U32, KERNEL_ARG_U32]
-private val metalArgsScaleTau = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_F32, KERNEL_ARG_F32, KERNEL_ARG_U32]
-private val metalArgsL2Clip = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+private val metalArgsScaleTau = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_F32,
+    KERNEL_ARG_F32, KERNEL_ARG_U32]
+private val metalArgsL2Clip = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32,
     KERNEL_ARG_U32, KERNEL_ARG_F32]
-private val metalArgsConvStep = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+private val metalArgsConvStep = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER,
     KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32]
 private val metalArgsConvStepResidual = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
     KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32]
 private val metalArgsMoeCombine =
     [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32]
-private val metalArgsCombineConv = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
-    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32]
-private val metalArgsMoeRoute = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+private val metalArgsCombineConv = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_F32]
+private val metalArgsMoeRoute = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_U32,
     KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_F32, KERNEL_ARG_F32]
-private val metalArgsRelTable = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+private val metalArgsRelTable = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER,
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
 private val metalArgsGateUpSitu =
-    [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER]
-private val metalArgsControllerNormDown = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER]
-private val metalArgsCopyRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+        KERNEL_ARG_POINTER]
+private val metalArgsControllerNormDown = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER]
+private val metalArgsCopyRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_U32,
     KERNEL_ARG_U32]
-private val metalArgsDepthMixBatch = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_POINTER,
-    KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+private val metalArgsDepthMixBatch = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_U32,
     KERNEL_ARG_F32, KERNEL_ARG_U32]
-private val metalArgsCtrlInRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+private val metalArgsCtrlInRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32,
     KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_F32]
-private val metalArgsControlMixRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+private val metalArgsControlMixRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32,
     KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
-private val metalArgsRmsnormThreeRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_POINTER,
-    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32]
-private val metalArgsTapRows = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+private val metalArgsRmsnormThreeRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_F32]
+private val metalArgsTapRows = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32,
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
-private val metalArgsL2ClipRows = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+private val metalArgsL2ClipRows = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32,
     KERNEL_ARG_U32, KERNEL_ARG_F32, KERNEL_ARG_U32]
-private val metalArgsScaleTauRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+private val metalArgsScaleTauRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32,
     KERNEL_ARG_F32, KERNEL_ARG_U32]
-private val metalArgsConvSeq = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
-    KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32, KERNEL_ARG_U32]
-private val metalArgsConvHistory = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+private val metalArgsConvSeq = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32,
     KERNEL_ARG_U32]
-private val metalArgsGatherRows = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+private val metalArgsConvHistory = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_U32,
     KERNEL_ARG_U32]
-private val metalArgsCheckpointWindow = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+private val metalArgsGatherRows = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32,
+    KERNEL_ARG_U32]
+private val metalArgsCheckpointWindow = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_U32,
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
-private val metalArgsQuantizeRows = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+private val metalArgsQuantizeRows = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32,
     KERNEL_ARG_U32]
 private val metalArgsSumSlices = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32]
-private val metalArgsMoeRouteBatch = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+private val metalArgsMoeRouteBatch = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_U32,
     KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_F32, KERNEL_ARG_F32, KERNEL_ARG_U32]
-private val metalArgsMoeSort = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+private val metalArgsMoeSort = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_U32,
     KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER]
-private val metalArgsMoeCombineBatch = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+private val metalArgsMoeCombineBatch = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER,
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
 private val metalArgsMatmulExactSplit = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
@@ -511,56 +607,81 @@ val metalKernelSpecs = [
     metalKernel(metalSituKernel, metalArgsSitu, metalSituShape, metalQuadGeometry),
     metalKernel(metalControlMixKernel, metalArgsControlMix, metalCountIsLast5, metalQuadGeometry),
     // norm.ab
-    metalKernel(metalRmsnormKernel, metalArgsRmsnorm, metalRmsnormShape, metalGroupGeometry, nullablePointer = 1),
-    metalKernel(metalRmsnormThreeKernel, metalArgsRmsnormThree, metalRmsnormThreeShape, metalGroupGeometry),
-    metalKernel(metalL2ClipKernel, metalArgsL2Clip, metalL2ClipShape, metalRowGeometry, nullablePointer = 1),
+    metalKernel(metalRmsnormKernel, metalArgsRmsnorm, metalRmsnormShape, metalGroupGeometry,
+        nullablePointer = 1),
+    metalKernel(metalRmsnormThreeKernel, metalArgsRmsnormThree, metalRmsnormThreeShape,
+        metalGroupGeometry),
+    metalKernel(metalL2ClipKernel, metalArgsL2Clip, metalL2ClipShape, metalRowGeometry,
+        nullablePointer = 1),
     // controller.ab
-    metalKernel(metalControllerGainForgetMixKernel, metalArgsControllerMix, metalControllerMixShape, metalRowGeometry),
+    metalKernel(metalControllerGainForgetMixKernel, metalArgsControllerMix, metalControllerMixShape,
+        metalRowGeometry),
     metalKernel(metalDepthMixKernel, metalArgsDepthMix, metalDepthMixShape, metalGroupGeometry),
     // tail.ab
-    metalKernel(metalMoeCombineKernel, metalArgsMoeCombine, metalMoeCombineShape, metalQuadGeometry),
-    metalKernel(metalConvStepKernel, metalArgsConvStep, metalConvStepShape, metalElementwiseGeometry,
+    metalKernel(metalMoeCombineKernel, metalArgsMoeCombine, metalMoeCombineShape,
+        metalQuadGeometry),
+    metalKernel(metalConvStepKernel, metalArgsConvStep, metalConvStepShape,
+        metalElementwiseGeometry,
         nullablePointer = 3),
     metalKernel(metalConvStepResidualKernel, metalArgsConvStepResidual, metalConvStepResidualShape,
         metalElementwiseGeometry),
     metalKernel(metalMoeCombineConvResidualKernel, metalArgsCombineConv, metalCombineConvShape,
         metalElementwiseGeometry),
     // route.ab
-    metalKernel(metalMoeRouteKernel, metalArgsMoeRoute, metalMoeRouteShape, metalGroupGeometry, nullablePointer = 1),
-    metalKernel(metalRelTableKernel, metalArgsRelTable, metalRelTableShape, metalElementwiseGeometry),
+    metalKernel(metalMoeRouteKernel, metalArgsMoeRoute, metalMoeRouteShape, metalGroupGeometry,
+        nullablePointer = 1),
+    metalKernel(metalRelTableKernel, metalArgsRelTable, metalRelTableShape,
+        metalElementwiseGeometry),
     // rope.ab
-    metalKernel(metalRopeKernel, metalArgsRope, metalRopeShape, metalElementwiseGeometry, nullablePointer = 1),
+    metalKernel(metalRopeKernel, metalArgsRope, metalRopeShape, metalElementwiseGeometry,
+        nullablePointer = 1),
     // kv_cache.ab
     metalKernel(metalKvStoreKernel, metalArgsKvStore, metalKvStoreShape, metalElementwiseGeometry),
-    metalKernel(metalKvStoreRingKernel, metalArgsKvStore, metalKvStoreShape, metalElementwiseGeometry),
-    metalKernel(metalKvStoreF16Kernel, metalArgsKvStore, metalKvStoreShape, metalElementwiseGeometry,
+    metalKernel(metalKvStoreRingKernel, metalArgsKvStore, metalKvStoreShape,
+        metalElementwiseGeometry),
+    metalKernel(metalKvStoreF16Kernel, metalArgsKvStore, metalKvStoreShape,
+        metalElementwiseGeometry,
         elementBytes = metalKvHalves),
-    metalKernel(metalKvStoreRingF16Kernel, metalArgsKvStore, metalKvStoreShape, metalElementwiseGeometry,
+    metalKernel(metalKvStoreRingF16Kernel, metalArgsKvStore, metalKvStoreShape,
+        metalElementwiseGeometry,
         elementBytes = metalKvHalves),
-    metalKernel(metalKvStoreQ8Kernel, metalArgsKvStore, metalQ8KvStoreShape, metalElementwiseGeometry,
+    metalKernel(metalKvStoreQ8Kernel, metalArgsKvStore, metalQ8KvStoreShape,
+        metalElementwiseGeometry,
         elementBytes = metalKvBytes),
-    metalKernel(metalKvStoreStepKernel, metalArgsKvStoreStep, metalKvStoreShape, metalElementwiseGeometry),
-    metalKernel(metalKvStoreStepRingKernel, metalArgsKvStoreStep, metalKvStoreShape, metalElementwiseGeometry),
-    metalKernel(metalKvStoreStepF16Kernel, metalArgsKvStoreStep, metalKvStoreShape, metalElementwiseGeometry,
+    metalKernel(metalKvStoreStepKernel, metalArgsKvStoreStep, metalKvStoreShape,
+        metalElementwiseGeometry),
+    metalKernel(metalKvStoreStepRingKernel, metalArgsKvStoreStep, metalKvStoreShape,
+        metalElementwiseGeometry),
+    metalKernel(metalKvStoreStepF16Kernel, metalArgsKvStoreStep, metalKvStoreShape,
+        metalElementwiseGeometry,
         elementBytes = metalKvHalves),
-    metalKernel(metalKvStoreStepRingF16Kernel, metalArgsKvStoreStep, metalKvStoreShape, metalElementwiseGeometry,
+    metalKernel(metalKvStoreStepRingF16Kernel, metalArgsKvStoreStep, metalKvStoreShape,
+        metalElementwiseGeometry,
         elementBytes = metalKvHalves),
-    metalKernel(metalKvStoreStepQ8Kernel, metalArgsKvStoreStep, metalQ8KvStoreShape, metalElementwiseGeometry,
+    metalKernel(metalKvStoreStepQ8Kernel, metalArgsKvStoreStep, metalQ8KvStoreShape,
+        metalElementwiseGeometry,
         elementBytes = metalKvBytes),
     // attention.ab
-    metalKernel(metalAttentionDecodeKernel, metalArgsAttention, metalAttentionShape, metalGroupGeometry,
+    metalKernel(metalAttentionDecodeKernel, metalArgsAttention, metalAttentionShape,
+        metalGroupGeometry,
         elementBytes = metalAttentionBytes),
-    metalKernel(metalAttentionDecodeRelKernel, metalArgsRelativeAttention, metalRelativeAttentionShape,
+    metalKernel(metalAttentionDecodeRelKernel, metalArgsRelativeAttention,
+        metalRelativeAttentionShape,
         metalGroupGeometry, elementBytes = metalAttentionBytes),
-    metalKernel(metalAttentionDecodeRelRingKernel, metalArgsRelativeAttention, metalRelativeAttentionShape,
+    metalKernel(metalAttentionDecodeRelRingKernel, metalArgsRelativeAttention,
+        metalRelativeAttentionShape,
         metalGroupGeometry, elementBytes = metalAttentionBytes),
-    metalKernel(metalAttentionDecodeRelF16Kernel, metalArgsRelativeAttention, metalRelativeAttentionShape,
+    metalKernel(metalAttentionDecodeRelF16Kernel, metalArgsRelativeAttention,
+        metalRelativeAttentionShape,
         metalGroupGeometry, elementBytes = metalAttentionBytes),
-    metalKernel(metalAttentionDecodeRelQ8Kernel, metalArgsRelativeAttention, metalRelativeAttentionShape,
+    metalKernel(metalAttentionDecodeRelQ8Kernel, metalArgsRelativeAttention,
+        metalRelativeAttentionShape,
         metalGroupGeometry, elementBytes = metalAttentionBytes),
-    metalKernel(metalAttentionDecodeRelRingF16Kernel, metalArgsRelativeAttention, metalRelativeAttentionShape,
+    metalKernel(metalAttentionDecodeRelRingF16Kernel, metalArgsRelativeAttention,
+        metalRelativeAttentionShape,
         metalGroupGeometry, elementBytes = metalAttentionBytes),
-    metalKernel(metalAttentionDecodeRelStepKernel, metalArgsRelativeAttentionStep, metalRelativeAttentionStepShape,
+    metalKernel(metalAttentionDecodeRelStepKernel, metalArgsRelativeAttentionStep,
+        metalRelativeAttentionStepShape,
         metalGroupGeometry, elementBytes = metalAttentionBytes),
     metalKernel(metalAttentionDecodeRelStepRingKernel, metalArgsRelativeAttentionStep,
         metalRelativeAttentionStepShape, metalGroupGeometry, elementBytes = metalAttentionBytes),
@@ -571,26 +692,34 @@ val metalKernelSpecs = [
     metalKernel(metalAttentionDecodeRelStepRingF16Kernel, metalArgsRelativeAttentionStep,
         metalRelativeAttentionStepShape, metalGroupGeometry, elementBytes = metalAttentionBytes),
     // attention_split.ab
-    metalKernel(metalAttentionSplitKernel, metalArgsAttentionSplit, metalAttentionSplitShape, metalGroupGeometry,
+    metalKernel(metalAttentionSplitKernel, metalArgsAttentionSplit, metalAttentionSplitShape,
+        metalGroupGeometry,
         elementBytes = metalAttentionBytes),
-    metalKernel(metalAttentionSplitRingKernel, metalArgsAttentionSplit, metalAttentionSplitShape, metalGroupGeometry,
+    metalKernel(metalAttentionSplitRingKernel, metalArgsAttentionSplit, metalAttentionSplitShape,
+        metalGroupGeometry,
         elementBytes = metalAttentionBytes),
-    metalKernel(metalAttentionSplitF16Kernel, metalArgsAttentionSplit, metalAttentionSplitShape, metalGroupGeometry,
+    metalKernel(metalAttentionSplitF16Kernel, metalArgsAttentionSplit, metalAttentionSplitShape,
+        metalGroupGeometry,
         elementBytes = metalAttentionBytes),
-    metalKernel(metalAttentionSplitQ8Kernel, metalArgsAttentionSplit, metalAttentionSplitShape, metalGroupGeometry,
+    metalKernel(metalAttentionSplitQ8Kernel, metalArgsAttentionSplit, metalAttentionSplitShape,
+        metalGroupGeometry,
         elementBytes = metalAttentionBytes),
     metalKernel(metalAttentionSplitRingF16Kernel, metalArgsAttentionSplit, metalAttentionSplitShape,
         metalGroupGeometry, elementBytes = metalAttentionBytes),
-    metalKernel(metalAttentionSplitRingF16Gqa3Kernel, metalArgsAttentionSplit, metalAttentionSplitGqa3Shape,
+    metalKernel(metalAttentionSplitRingF16Gqa3Kernel, metalArgsAttentionSplit,
+        metalAttentionSplitGqa3Shape,
         metalGroupGeometry, elementBytes = metalAttentionBytes),
-    metalKernel(metalAttentionGroupedKernel, metalArgsAttentionSplit, metalAttentionGroupedShape, metalGroupGeometry,
+    metalKernel(metalAttentionGroupedKernel, metalArgsAttentionSplit, metalAttentionGroupedShape,
+        metalGroupGeometry,
         elementBytes = metalAttentionBytes),
     metalKernel(metalAttentionGroupedF16Kernel, metalArgsAttentionSplit, metalAttentionGroupedShape,
         metalGroupGeometry, elementBytes = metalAttentionBytes),
     metalKernel(metalAttentionGroupedQ8Kernel, metalArgsAttentionSplit, metalAttentionGroupedShape,
         metalGroupGeometry, elementBytes = metalAttentionBytes),
-    metalKernel(metalAttentionMergeKernel, metalArgsAttentionMerge, metalAttentionMergeShape, metalGroupGeometry),
-    metalKernel(metalAttentionMergeGatedKernel, metalArgsAttentionMergeGated, metalAttentionMergeGatedShape,
+    metalKernel(metalAttentionMergeKernel, metalArgsAttentionMerge, metalAttentionMergeShape,
+        metalGroupGeometry),
+    metalKernel(metalAttentionMergeGatedKernel, metalArgsAttentionMergeGated,
+        metalAttentionMergeGatedShape,
         metalGroupGeometry),
     // argmax.ab
     metalKernel(metalArgmaxKernel, metalArgsArgmax, metalArgmaxShape, metalSingleGroupGeometry),
@@ -599,25 +728,32 @@ val metalKernelSpecs = [
     metalKernel(metalStepRecordKernel, metalArgsStep, metalOneLaunch, metalSingleThreadGeometry),
     metalKernel(metalScaleTauKernel, metalArgsScaleTau, metalCountIsLast4, metalQuadGeometry),
     metalKernel(metalTapStoreStepKernel, metalArgsTapStore, metalTapStoreShape, metalQuadGeometry),
-    metalKernel(metalTapStoreStepTapRingKernel, metalArgsTapStore, metalTapStoreShape, metalQuadGeometry),
+    metalKernel(metalTapStoreStepTapRingKernel, metalArgsTapStore, metalTapStoreShape,
+        metalQuadGeometry),
     // requant.ab
-    metalKernel(metalRequantQ8ToQ6KKernel, metalArgsRequant, metalRequantShape, metalRequantGeometry,
+    metalKernel(metalRequantQ8ToQ6KKernel, metalArgsRequant, metalRequantShape,
+        metalRequantGeometry,
         elementBytes = metalBytesFirstTwo),
     // matvec.ab
     metalKernel(metalMatvecF32Kernel, metalArgsMatvec, metalMatvecShape, metalRowGeometry),
     metalKernel(metalMatvecBf16Kernel, metalArgsMatvec, metalMatvecShape, metalRowGeometry,
         elementBytes = metalBytesFirst),
-    metalKernel(metalGatherRowF32Kernel, metalArgsGather, metalCountIsLast3, metalElementwiseGeometry),
-    metalKernel(metalGatherRowBf16Kernel, metalArgsGather, metalCountIsLast3, metalElementwiseGeometry,
+    metalKernel(metalGatherRowF32Kernel, metalArgsGather, metalCountIsLast3,
+        metalElementwiseGeometry),
+    metalKernel(metalGatherRowBf16Kernel, metalArgsGather, metalCountIsLast3,
+        metalElementwiseGeometry,
         elementBytes = metalBytesFirst),
     // matvec_q8_0.ab
     metalKernel(metalMatvecQ8Kernel, metalArgsMatvec, metalQ8MatvecShape, metalRowGeometry,
         elementBytes = metalBytesFirst),
-    metalKernel(metalGatherRowQ8Kernel, metalArgsGather, metalQ8GatherShape, metalElementwiseGeometry,
+    metalKernel(metalGatherRowQ8Kernel, metalArgsGather, metalQ8GatherShape,
+        metalElementwiseGeometry,
         elementBytes = metalBytesFirst),
-    metalKernel(metalGatherRowQ8StepKernel, metalArgsGatherStep, metalQ8GatherShape, metalElementwiseGeometry,
+    metalKernel(metalGatherRowQ8StepKernel, metalArgsGatherStep, metalQ8GatherShape,
+        metalElementwiseGeometry,
         elementBytes = metalBytesFirst),
-    metalKernel(metalMatvecQ8IndexedKernel, metalArgsIndexed, metalQ8IndexedShape, metalRowGeometry, 2, 9,
+    metalKernel(metalMatvecQ8IndexedKernel, metalArgsIndexed, metalQ8IndexedShape, metalRowGeometry,
+        2, 9,
         metalBytesFirst),
     // matvec_k.ab
     metalKernel(metalMatvecQ4KKernel, metalArgsMatvec, metalKMatvecShape, metalRowGeometry,
@@ -626,65 +762,86 @@ val metalKernelSpecs = [
         elementBytes = metalBytesFirst),
     metalKernel(metalMatvecQ6KKernel, metalArgsMatvec, metalKMatvecShape, metalRowGeometry,
         elementBytes = metalBytesFirst),
-    metalKernel(metalMatvecQ4KIndexedKernel, metalArgsIndexed, metalQ4KIndexedShape, metalRowGeometry, 2, 9,
+    metalKernel(metalMatvecQ4KIndexedKernel, metalArgsIndexed, metalQ4KIndexedShape,
+        metalRowGeometry, 2, 9,
         metalBytesFirst),
-    metalKernel(metalMatvecQ5KIndexedKernel, metalArgsIndexed, metalQ5KIndexedShape, metalRowGeometry, 2, 9,
+    metalKernel(metalMatvecQ5KIndexedKernel, metalArgsIndexed, metalQ5KIndexedShape,
+        metalRowGeometry, 2, 9,
         metalBytesFirst),
-    metalKernel(metalMatvecQ6KIndexedKernel, metalArgsIndexed, metalQ6KIndexedShape, metalRowGeometry, 2, 9,
+    metalKernel(metalMatvecQ6KIndexedKernel, metalArgsIndexed, metalQ6KIndexedShape,
+        metalRowGeometry, 2, 9,
         metalBytesFirst),
-    metalKernel(metalGatherRowQ4KKernel, metalArgsGather, metalKGatherShape, metalElementwiseGeometry,
+    metalKernel(metalGatherRowQ4KKernel, metalArgsGather, metalKGatherShape,
+        metalElementwiseGeometry,
         elementBytes = metalBytesFirst),
-    metalKernel(metalGatherRowQ6KKernel, metalArgsGather, metalKGatherShape, metalElementwiseGeometry,
+    metalKernel(metalGatherRowQ6KKernel, metalArgsGather, metalKGatherShape,
+        metalElementwiseGeometry,
         elementBytes = metalBytesFirst),
     // matvec_nvfp4.ab
     metalKernel(metalMatvecNvfp4Kernel, metalArgsMatvec, metalNvfp4MatvecShape, metalRowGeometry,
         elementBytes = metalBytesFirst),
-    metalKernel(metalMatvecNvfp4IndexedKernel, metalArgsIndexed, metalNvfp4IndexedShape, metalRowGeometry, 2, 9,
+    metalKernel(metalMatvecNvfp4IndexedKernel, metalArgsIndexed, metalNvfp4IndexedShape,
+        metalRowGeometry, 2, 9,
         metalBytesFirst),
     // fused.ab
-    metalKernel(metalGateUpSituKernel, metalArgsGateUpSitu, metalGateUpSituShape, metalRowGeometry, 2, 3,
+    metalKernel(metalGateUpSituKernel, metalArgsGateUpSitu, metalGateUpSituShape, metalRowGeometry,
+        2, 3,
         metalBytesFirst),
-    metalKernel(metalControllerNormDownKernel, metalArgsControllerNormDown, metalControllerNormDownShape,
+    metalKernel(metalControllerNormDownKernel, metalArgsControllerNormDown,
+        metalControllerNormDownShape,
         metalRowGeometry),
     // prefill: elementwise.ab
     metalKernel(metalCopyRowsKernel, metalArgsCopyRows, metalCopyRowsShape, metalQuadGeometry, 2),
-    metalKernel(metalControlMixRowsKernel, metalArgsControlMixRows, metalControlMixRowsShape, metalQuadGeometry, 2),
+    metalKernel(metalControlMixRowsKernel, metalArgsControlMixRows, metalControlMixRowsShape,
+        metalQuadGeometry, 2),
     metalKernel(metalSumSlicesKernel, metalArgsSumSlices, metalSumSlicesShape, metalQuadGeometry),
     // prefill: norm.ab
-    metalKernel(metalRmsnormThreeRowsKernel, metalArgsRmsnormThreeRows, metalRmsnormThreeRowsShape, metalGroupGeometry,
+    metalKernel(metalRmsnormThreeRowsKernel, metalArgsRmsnormThreeRows, metalRmsnormThreeRowsShape,
+        metalGroupGeometry,
         2),
-    metalKernel(metalCtrlInRowsKernel, metalArgsCtrlInRows, metalCtrlInRowsShape, metalGroupGeometry),
+    metalKernel(metalCtrlInRowsKernel, metalArgsCtrlInRows, metalCtrlInRowsShape,
+        metalGroupGeometry),
     metalKernel(metalL2ClipRowsKernel, metalArgsL2ClipRows, metalL2ClipRowsShape, metalRowGeometry,
         nullablePointer = 1),
     // prefill: controller.ab
-    metalKernel(metalDepthMixBatchKernel, metalArgsDepthMixBatch, metalDepthMixBatchShape, metalGroupGeometry, 2),
+    metalKernel(metalDepthMixBatchKernel, metalArgsDepthMixBatch, metalDepthMixBatchShape,
+        metalGroupGeometry, 2),
     // prefill: step.ab
-    metalKernel(metalScaleTauRowsKernel, metalArgsScaleTauRows, metalScaleTauRowsShape, metalQuadGeometry, 2),
+    metalKernel(metalScaleTauRowsKernel, metalArgsScaleTauRows, metalScaleTauRowsShape,
+        metalQuadGeometry, 2),
     metalKernel(metalTapRowsKernel, metalArgsTapRows, metalTapRowsShape, metalQuadGeometry, 2),
-    metalKernel(metalTapRowsTapRingKernel, metalArgsTapRows, metalTapRowsShape, metalQuadGeometry, 2),
+    metalKernel(metalTapRowsTapRingKernel, metalArgsTapRows, metalTapRowsShape, metalQuadGeometry,
+        2),
     // prefill: route.ab
-    metalKernel(metalRelTableRowsKernel, metalArgsRelTable, metalRelTableRowsShape, metalElementwiseGeometry, 2),
+    metalKernel(metalRelTableRowsKernel, metalArgsRelTable, metalRelTableRowsShape,
+        metalElementwiseGeometry, 2),
     // prefill: tail.ab
-    metalKernel(metalConvSeqKernel, metalArgsConvSeq, metalConvSeqShape, metalElementwiseGeometry, 2, 3),
-    metalKernel(metalConvHistoryKernel, metalArgsConvHistory, metalConvHistoryShape, metalElementwiseGeometry),
+    metalKernel(metalConvSeqKernel, metalArgsConvSeq, metalConvSeqShape, metalElementwiseGeometry,
+        2, 3),
+    metalKernel(metalConvHistoryKernel, metalArgsConvHistory, metalConvHistoryShape,
+        metalElementwiseGeometry),
     // prefill: matvec_q8_0.ab
-    metalKernel(metalGatherRowsQ8Kernel, metalArgsGatherRows, metalGatherRowsQ8Shape, metalElementwiseGeometry, 2,
+    metalKernel(metalGatherRowsQ8Kernel, metalArgsGatherRows, metalGatherRowsQ8Shape,
+        metalElementwiseGeometry, 2,
         elementBytes = metalBytesFirst),
     // prefill: kv_cache.ab
     metalKernel(metalCheckpointWindowKernel, metalArgsCheckpointWindow, metalCheckpointWindowShape,
         metalWordGeometry),
     // prefill: quantize.ab
-    metalKernel(metalQuantizeRowsI8Kernel, metalArgsQuantizeRows, metalQuantizeRowsI8Shape, metalNarrowGeometry, 2),
+    metalKernel(metalQuantizeRowsI8Kernel, metalArgsQuantizeRows, metalQuantizeRowsI8Shape,
+        metalNarrowGeometry, 2),
     // prefill: matmul_exact.ab
     metalKernel(metalMatmulF32ExactSplitKernel, metalArgsMatmulExactSplit, metalExactSplitShape,
         metalExactSplitGeometry, 2, elementBytes = metalBytesFirst),
     metalKernel(metalMatmulBf16ExactSplitKernel, metalArgsMatmulExactSplit, metalExactSplitShape,
         metalExactSplitGeometry, 2, elementBytes = metalBytesFirst),
     // prefill: moe.ab
-    metalKernel(metalMoeRouteBatchKernel, metalArgsMoeRouteBatch, metalMoeRouteBatchShape, metalRowGeometry,
+    metalKernel(metalMoeRouteBatchKernel, metalArgsMoeRouteBatch, metalMoeRouteBatchShape,
+        metalRowGeometry,
         nullablePointer = 1),
     metalKernel(metalMoeSortKernel, metalArgsMoeSort, metalMoeSortShape, metalSingleGroupGeometry),
-    metalKernel(metalMoeCombineBatchKernel, metalArgsMoeCombineBatch, metalMoeCombineBatchShape, metalQuadGeometry, 2)
+    metalKernel(metalMoeCombineBatchKernel, metalArgsMoeCombineBatch, metalMoeCombineBatchShape,
+        metalQuadGeometry, 2)
 ]
 
 // Tile-intrinsic kernels (src/kernels/metal/tile/) need the ablac branch's tile intrinsics, which the installed ablac
@@ -736,7 +893,8 @@ fun metalLaunchShape(spec: MetalKernelSpec, args: KernelArgs, problem: array<int
 
 // A launch size both targets accept: Metal's 1024 threads a threadgroup and CUDA's grid limits.
 fun metalGeometryFits(geometry: MetalKernelGeometry): bool =
-    geometry.gridX >= 1 && geometry.gridX <= 2147483647 && geometry.gridY >= 1 && geometry.gridY <= 65535 &&
+    geometry.gridX >= 1 && geometry.gridX <= 2147483647 && geometry.gridY >= 1 && geometry.gridY <=
+    65535 &&
         geometry.threads >= 1 && geometry.threads <= 1024 && geometry.dynamicSharedBytes >= 0
 
 // The kernel's parameter words in its order: a pointer becomes its address and its element count (elementBytes), a
@@ -747,22 +905,28 @@ fun metalKernelWords(spec: MetalKernelSpec, args: KernelArgs): array<int> {
     for (index in 0 until args.words.size) {
         words.append(args.words[index])
         if (spec.argumentKinds[index] == KERNEL_ARG_POINTER) {
-            val element = if (index < spec.elementBytes.size && spec.elementBytes[index] > 0) spec.elementBytes[index] else 4
-            words.append(if (args.kinds[index] == KERNEL_ARG_POINTER) args.extents[index] / element else 0)
+            val element = if (index < spec.elementBytes.size && spec.elementBytes[index] >
+                0) spec.elementBytes[index] else 4
+            words.append(if (args.kinds[index] == KERNEL_ARG_POINTER) args.extents[index] /
+                element else 0)
         }
     }
     words
 }
 
 // A launch looked up and checked: its spec and size, or null ones with `error` naming the kernel and the set.
-class MetalLaunchCheck(val spec: MetalKernelSpec?, val geometry: MetalKernelGeometry?, val error: string)
+class MetalLaunchCheck(val spec: MetalKernelSpec?, val geometry: MetalKernelGeometry?,
+    val error: string)
 
 fun metalLaunchCheck(kernel: string, args: KernelArgs, problem: array<int>): MetalLaunchCheck {
-    val spec = metalKernelSpec(kernel) ?? return MetalLaunchCheck(null, null, metalMissingKernelMessage(kernel))
+    val spec = metalKernelSpec(kernel) ?? return MetalLaunchCheck(null, null,
+        metalMissingKernelMessage(kernel))
     if (!metalLaunchShape(spec, args, problem))
-        return MetalLaunchCheck(null, null, "invalid launch shape or arguments for kernel $kernel of the metal kernel set")
+        return MetalLaunchCheck(null, null,
+            "invalid launch shape or arguments for kernel $kernel of the metal kernel set")
     val geometry = spec.geometry(problem)
     if (!metalGeometryFits(geometry))
-        return MetalLaunchCheck(null, null, "kernel $kernel of the metal kernel set has no valid launch size for this problem")
+        return MetalLaunchCheck(null, null,
+            "kernel $kernel of the metal kernel set has no valid launch size for this problem")
     MetalLaunchCheck(spec, geometry, "")
 }
