@@ -66,6 +66,146 @@ extern "C" __global__ void __launch_bounds__(256) train_sgemm(const float *A, co
     }
 }
 
+// ---- the same product on tensor cores: f32 operands rounded to bf16 as they are staged, f32 accumulation
+// (mma.m16n8k16). 128x128 output tiles, 32-deep k slices double-buffered in shared memory, 8 warps of 64x32 each.
+// Each operand tile keeps its global layout in shared memory: k-contiguous as [128][32 + 8] (ldmatrix), otherwise
+// [32][128 + 8] (ldmatrix.trans); both paddings leave the 8 rows of an ldmatrix on distinct banks.
+static __device__ __forceinline__ unsigned train_pack_bf16(float lo, float hi) {
+    unsigned r;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+}
+
+// M[r][c..c+3] of a rows x cols row-major matrix, zero outside it
+static __device__ __forceinline__ float4 train_load4(const float *M, unsigned ld, unsigned r, unsigned c, unsigned rows, unsigned cols,
+    bool vec) {
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (r >= rows) return v;
+    const float *p = M + (unsigned long long)r * ld + c;
+    if (vec && c + 3 < cols) return *reinterpret_cast<const float4 *>(p);
+    if (c < cols) v.x = p[0];
+    if (c + 1 < cols) v.y = p[1];
+    if (c + 2 < cols) v.z = p[2];
+    if (c + 3 < cols) v.w = p[3];
+    return v;
+}
+
+// item i (of 1024) of an operand tile: its (row, column) in the global matrix and its place in shared memory
+static __device__ __forceinline__ void train_tile_item(unsigned i, bool kContig, unsigned outer0, unsigned k0, unsigned &gr, unsigned &gc,
+    unsigned &at) {
+    if (kContig) {
+        const unsigned r = i / 8, c = (i % 8) * 4;
+        gr = outer0 + r;
+        gc = k0 + c;
+        at = r * 40 + c;
+    } else {
+        const unsigned r = i / 32, c = (i % 32) * 4;
+        gr = k0 + r;
+        gc = outer0 + c;
+        at = r * 136 + c;
+    }
+}
+
+#define TRAIN_LDSM_X4(trans, addr, r0, r1, r2, r3) \
+    if (trans) asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" \
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr)); \
+    else asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" \
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr))
+
+extern "C" __global__ void __launch_bounds__(256) train_hgemm(const float *A, const float *B, float *C,
+    unsigned M, unsigned N, unsigned K, unsigned lda, unsigned ldb, unsigned ldc, unsigned transA, unsigned transB,
+    unsigned long long sA, unsigned long long sB, unsigned long long sC, float alpha, float beta, unsigned mTiles,
+    unsigned aDiv, unsigned bDiv) {
+    __shared__ __align__(16) unsigned short smA[2][5120];
+    __shared__ __align__(16) unsigned short smB[2][5120];
+    const unsigned batch = blockIdx.y / mTiles, m0 = (blockIdx.y % mTiles) * 128, n0 = blockIdx.x * 128;
+    A += (batch / aDiv) * sA;
+    B += (batch / bDiv) * sB;
+    C += batch * sC;
+    const bool aK = !transA, bK = transB;
+    const bool vecA = (reinterpret_cast<unsigned long long>(A) & 15) == 0 && lda % 4 == 0;
+    const bool vecB = (reinterpret_cast<unsigned long long>(B) & 15) == 0 && ldb % 4 == 0;
+    const unsigned aRows = aK ? M : K, aCols = aK ? K : M, bRows = bK ? N : K, bCols = bK ? K : N;
+    const unsigned tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = lane / 4, t = lane % 4;
+    const unsigned wm = (warp / 4) * 64, wn = (warp % 4) * 32;
+    float acc[4][4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) acc[i][j][r] = 0.0f;
+    float4 ra[4], rb[4];
+    const unsigned tiles = (K + 31) / 32;
+    #define TRAIN_FETCH(k0) \
+        _Pragma("unroll") for (int q = 0; q < 4; ++q) { \
+            unsigned gr, gc, at; \
+            train_tile_item(tid + q * 256, aK, m0, k0, gr, gc, at); \
+            ra[q] = train_load4(A, lda, gr, gc, aRows, aCols, vecA); \
+            train_tile_item(tid + q * 256, bK, n0, k0, gr, gc, at); \
+            rb[q] = train_load4(B, ldb, gr, gc, bRows, bCols, vecB); \
+        }
+    #define TRAIN_STAGE(stage) \
+        _Pragma("unroll") for (int q = 0; q < 4; ++q) { \
+            unsigned gr, gc, at; \
+            train_tile_item(tid + q * 256, aK, 0, 0, gr, gc, at); \
+            *reinterpret_cast<uint2 *>(&smA[stage][at]) = make_uint2(train_pack_bf16(ra[q].x, ra[q].y), train_pack_bf16(ra[q].z, ra[q].w)); \
+            train_tile_item(tid + q * 256, bK, 0, 0, gr, gc, at); \
+            *reinterpret_cast<uint2 *>(&smB[stage][at]) = make_uint2(train_pack_bf16(rb[q].x, rb[q].y), train_pack_bf16(rb[q].z, rb[q].w)); \
+        }
+    TRAIN_FETCH(0)
+    TRAIN_STAGE(0)
+    __syncthreads();
+    const unsigned q8 = lane / 8, r8 = lane % 8;
+    for (unsigned kt = 0; kt < tiles; ++kt) {
+        const unsigned cur = kt & 1;
+        if (kt + 1 < tiles) { TRAIN_FETCH((kt + 1) * 32) }
+        const unsigned baseA = static_cast<unsigned>(__cvta_generic_to_shared(&smA[cur][0]));
+        const unsigned baseB = static_cast<unsigned>(__cvta_generic_to_shared(&smB[cur][0]));
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const unsigned kb = ks * 16;
+            unsigned af[4][4], bf[4][2];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const unsigned mBase = wm + i * 16;
+                const unsigned at = aK ? (mBase + (q8 % 2) * 8 + r8) * 40 + kb + (q8 / 2) * 8
+                                       : (kb + (q8 / 2) * 8 + r8) * 136 + mBase + (q8 % 2) * 8;
+                TRAIN_LDSM_X4(!aK, baseA + at * 2, af[i][0], af[i][1], af[i][2], af[i][3]);
+            }
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const unsigned nBase = wn + p * 16;
+                const unsigned at = bK ? (nBase + (q8 / 2) * 8 + r8) * 40 + kb + (q8 % 2) * 8
+                                       : (kb + (q8 % 2) * 8 + r8) * 136 + nBase + (q8 / 2) * 8;
+                TRAIN_LDSM_X4(!bK, baseB + at * 2, bf[2 * p][0], bf[2 * p][1], bf[2 * p + 1][0], bf[2 * p + 1][1]);
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(acc[i][j][0]), "+f"(acc[i][j][1]), "+f"(acc[i][j][2]), "+f"(acc[i][j][3])
+                        : "r"(af[i][0]), "r"(af[i][1]), "r"(af[i][2]), "r"(af[i][3]), "r"(bf[j][0]), "r"(bf[j][1]));
+        }
+        if (kt + 1 < tiles) { TRAIN_STAGE(cur ^ 1) }
+        __syncthreads();
+    }
+    #undef TRAIN_FETCH
+    #undef TRAIN_STAGE
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const unsigned gm = m0 + wm + i * 16 + g + (r >= 2 ? 8 : 0), gn = n0 + wn + j * 8 + t * 2 + (r & 1);
+                if (gm >= M || gn >= N) continue;
+                float *c = C + (unsigned long long)gm * ldc + gn;
+                *c = beta == 0.0f ? alpha * acc[i][j][r] : alpha * acc[i][j][r] + beta * *c;
+            }
+}
+
 static __device__ __forceinline__ float train_block_sum(float v, float *scratch) {
     for (unsigned width = 16; width; width /= 2) v += __shfl_down_sync(0xffffffffu, v, width);
     const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;

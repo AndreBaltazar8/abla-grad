@@ -71,6 +71,8 @@ resource class TrainModel(
     val actBuffer: DeviceBuffer,
     val scratch: DeviceBuffer,
     val host: NativeByteBuffer,
+    // matrix products on tensor cores with bf16 operands (f32 accumulation) instead of exact f32
+    val tensorCores: bool,
     var step: int = 0
 )
 
@@ -84,7 +86,7 @@ private fun trainFail(message: string): TrainModel? {
 
 // Allocates the model for `config` with the parameters at `address` (the f32 tensors of tools/train_ref.py's file, in
 // its order); gradients and moments start at zero.
-fun trainModelCreate(var backend: Backend, config: TrainConfig, address: int, bytes: int): TrainModel? {
+fun trainModelCreate(var backend: Backend, config: TrainConfig, address: int, bytes: int, tensorCores: bool = false): TrainModel? {
     val D = config.dim
     val F = config.ffn
     val QD = config.qDim()
@@ -158,7 +160,7 @@ fun trainModelCreate(var backend: Backend, config: TrainConfig, address: int, by
     if (!backend.upload(params, 0, address, bytes)) return trainFail("uploading the parameters failed")
     val hostBytes = if (N * 8 + 16 > config.vocab * 4) N * 8 + 16 else config.vocab * 4
     var model = TrainModel(config, bytes / 4, wte, layers, finalNorm, wout, acts, xfinal, fn, rf, logits, s, move(params),
-        move(grads), move(m), move(v), move(actBuffer), move(scratch), nativeByteBuffer(hostBytes))
+        move(grads), move(m), move(v), move(actBuffer), move(scratch), nativeByteBuffer(hostBytes), tensorCores)
     if (!model.fill(backend, model.m, 0, bytes / 4) || !model.fill(backend, model.v, 0, bytes / 4)) return trainFail("clearing the moments failed")
     model
 }
@@ -176,8 +178,9 @@ private fun TrainModel.copy(var backend: Backend, src: DeviceBuffer, srcOffset: 
 private fun TrainModel.gemm(var backend: Backend, a: DeviceBuffer, aOffset: int, b: DeviceBuffer, bOffset: int, c: DeviceBuffer, cOffset: int,
     M: int, N: int, K: int, lda: int, ldb: int, ldc: int, transA: bool, transB: bool, alpha: f32, beta: f32,
     batches: int = 1, sA: int = 0, sB: int = 0, sC: int = 0, aDiv: int = 1, bDiv: int = 1): bool {
-    val mTiles = (M + 63) / 64
-    backend.launch("train_sgemm",
+    val tile = if (this.tensorCores) 128 else 64
+    val mTiles = (M + tile - 1) / tile
+    backend.launch(if (this.tensorCores) "train_hgemm" else "train_sgemm",
         kernelArgs().pointer(a, aOffset).pointer(b, bOffset).pointer(c, cOffset).u32(M).u32(N).u32(K).u32(lda).u32(ldb).u32(ldc)
             .u32(if (transA) 1 else 0).u32(if (transB) 1 else 0).u64(sA).u64(sB).u64(sC).f32(alpha).f32(beta).u32(mTiles).u32(aDiv).u32(bDiv),
         [N, mTiles * batches])

@@ -895,6 +895,9 @@ private fun trainGemmShape(args: KernelArgs, problem: array<int>): bool =
 private val cudaTrainKernels = [
     CudaKernelSpec("train_sgemm", kernelTrain, 64, 256, [trP, trP, trP, trU, trU, trU, trU, trU, trU, trU, trU, trW, trW, trW, trF, trF, trU, trU, trU],
         trainGemmShape, 2),
+    CudaKernelSpec("train_hgemm", kernelTrain, 128, 256, [trP, trP, trP, trU, trU, trU, trU, trU, trU, trU, trU, trW, trW, trW, trF, trF, trU, trU, trU],
+        { args: KernelArgs, problem: array<int> -> args.words[4] == problem[0] && args.words[16] == (args.words[3] + 127) / 128 &&
+            problem[1] % args.words[16] == 0 && args.words[5] > 0 && args.words[17] > 0 && args.words[18] > 0 }, 2),
     CudaKernelSpec("train_group_sum", kernelTrain, 256, 256, [trP, trP, trW, trU, trW], trainCountAt(4)),
     CudaKernelSpec("train_fill", kernelTrain, 256, 256, [trP, trF, trW], trainCountAt(2)),
     CudaKernelSpec("train_copy", kernelTrain, 256, 256, [trP, trP, trW], trainCountAt(2)),
