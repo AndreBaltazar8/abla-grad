@@ -15,10 +15,10 @@ import "files.ab"
 
 val TRAIN_QK_NORM = 1
 val TRAIN_TIED = 2
-val TRAIN_HEADER_BYTES = 48
+val TRAIN_HEADER_BYTES = 56
 
 class TrainConfig(val vocab: int, val dim: int, val layers: int, val heads: int, val kvHeads: int, val headDim: int, val ffn: int,
-    val flags: int, val base: f32, val eps: f32, val batch: int, val seq: int)
+    val flags: int, val base: f32, val eps: f32, val batch: int, val seq: int, val experts: int = 0, val topK: int = 0)
 
 fun TrainConfig.rows(): int = this.batch * this.seq
 fun TrainConfig.qDim(): int = this.heads * this.headDim
@@ -26,6 +26,10 @@ fun TrainConfig.kvDim(): int = this.kvHeads * this.headDim
 fun TrainConfig.group(): int = this.heads / this.kvHeads
 fun TrainConfig.qkNorm(): bool = this.flags % 2 == 1
 fun TrainConfig.tied(): bool = this.flags / 2 % 2 == 1
+// MLPs are mixtures of `experts` SwiGLU experts of width ffn, topK of them a token
+fun TrainConfig.moe(): bool = this.experts > 0
+// the rows the MLP's projections run over: one a token, or one a token and chosen expert
+fun TrainConfig.mlpRows(): int = if (this.moe()) this.rows() * this.topK else this.rows()
 
 // tensorCores: matrix products with bf16 operands (f32 accumulation); recompute: rerun each layer's forward in the
 // backward instead of keeping its activations; bf16Moments: AdamW's moments stored as bf16.
@@ -34,7 +38,15 @@ class TrainOptions(val tensorCores: bool = false, val recompute: bool = false, v
 // Byte offsets of one layer's parameters (in the parameter and moment buffers); qNorm and kNorm are -1 without q/k
 // norms. A layer's tensors are contiguous from attnNorm for `bytes`.
 class TrainLayerParams(val attnNorm: int, val wq: int, val wk: int, val wv: int, val wo: int, val qNorm: int, val kNorm: int,
-    val mlpNorm: int, val w1: int, val w3: int, val w2: int, val bytes: int)
+    val mlpNorm: int, val router: int, val w1: int, val w3: int, val w2: int, val bytes: int)
+
+// An MoE layer's routing: the router's probabilities rp [N, E], each token's chosen experts and weights topIdx, topW
+// [N, K], each assignment's row pos [N, K] in the expert-grouped rows, the experts' row counts and first rows (cnt,
+// offs [E]), the grouped inputs xg and outputs yg [N * K, D] (all -1 in a dense layer).
+class TrainMoeActs(val rp: int, val topIdx: int, val topW: int, val pos: int, val cnt: int, val offs: int, val xg: int, val yg: int)
+
+// MoE backward scratch: grouped output and input gradients, the weights' and the router logits' gradients.
+class TrainMoeScratch(val dyg: int, val dxg: int, val dtopW: int, val dlog: int)
 
 // One layer's activations: the normed inputs (an, mn) and their 1/rms (r1, r2); q and k before their per-head norms
 // (qraw, kraw) and those norms' 1/rms (rq, rk); q and k rotated and v, head-major [batch, heads, seq, headDim]; the
@@ -69,6 +81,10 @@ resource class TrainModel(
     val xfinal: int,
     // one set of layer activations with recompute, else one per layer
     val acts: array<TrainLayerActs>,
+    val moeActs: array<TrainMoeActs>,
+    val ms: TrainMoeScratch,
+    // each MoE layer's expert row counts in its last forward, on the host
+    val expertCounts: array<array<int>>,
     // the final norm's output and 1/rms, the logits
     val fn: int,
     val rf: int,
@@ -106,7 +122,8 @@ fun TrainConfig.parameters(): int = trainParameterBytes(this) / 4
 // The parameters `config` has, in bytes of f32, in the weight file's order.
 fun trainParameterBytes(config: TrainConfig): int {
     val D = config.dim
-    var perLayer = 2 * D + (2 * config.qDim() + 2 * config.kvDim() + 3 * config.ffn) * D
+    val mlp = if (config.moe()) config.experts * D * (1 + 3 * config.ffn) else 3 * config.ffn * D
+    var perLayer = 2 * D + (2 * config.qDim() + 2 * config.kvDim()) * D + mlp
     if (config.qkNorm()) perLayer = perLayer + 2 * config.headDim
     (config.vocab * D * (if (config.tied()) 1 else 2) + config.layers * perLayer + D) * 4
 }
@@ -138,12 +155,14 @@ fun trainModelCreate(var backend: Backend, config: TrainConfig, options: TrainOp
             at = at + 2 * config.headDim * 4
         }
         val mlpNorm = at
-        val w1 = mlpNorm + D * 4
-        val w3 = w1 + F * D * 4
-        val w2 = w3 + F * D * 4
-        at = w2 + D * F * 4
+        val E = if (config.moe()) config.experts else 1
+        val router = if (config.moe()) mlpNorm + D * 4 else -1
+        val w1 = if (config.moe()) router + E * D * 4 else mlpNorm + D * 4
+        val w3 = w1 + E * F * D * 4
+        val w2 = w3 + E * F * D * 4
+        at = w2 + E * D * F * 4
         layerBytes = at - attnNorm
-        layers.append(TrainLayerParams(attnNorm, wq, wk, wv, wo, qNorm, kNorm, mlpNorm, w1, w3, w2, layerBytes))
+        layers.append(TrainLayerParams(attnNorm, wq, wk, wv, wo, qNorm, kNorm, mlpNorm, router, w1, w3, w2, layerBytes))
     }
     val finalNorm = at
     at = finalNorm + D * 4
@@ -163,8 +182,17 @@ fun trainModelCreate(var backend: Backend, config: TrainConfig, options: TrainOp
     val xin: array<int> = []
     for (l in 0 until config.layers) xin.append(a.take(N * D))
     val xfinal = a.take(N * D)
+    val MR = config.mlpRows()
     val acts: array<TrainLayerActs> = []
+    val moeActs: array<TrainMoeActs> = []
     for (l in 0 until (if (options.recompute) 1 else config.layers)) {
+        if (config.moe()) {
+            val E = config.experts
+            val NK = N * config.topK
+            moeActs.append(TrainMoeActs(a.take(N * E), a.take(NK), a.take(NK), a.take(NK), a.take(E), a.take(E), a.take(NK * D), a.take(NK * D)))
+        } else {
+            moeActs.append(TrainMoeActs(-1, -1, -1, -1, -1, -1, -1, -1))
+        }
         val an = a.take(N * D)
         val r1 = a.take(N)
         val qraw = if (config.qkNorm()) a.take(N * QD) else -1
@@ -172,7 +200,7 @@ fun trainModelCreate(var backend: Backend, config: TrainConfig, options: TrainOp
         val kraw = if (config.qkNorm()) a.take(N * KD) else -1
         val rk = if (config.qkNorm()) a.take(N * KV) else -1
         acts.append(TrainLayerActs(an, r1, qraw, rq, kraw, rk, a.take(N * QD), a.take(N * KD), a.take(N * KD), a.take(att), a.take(N * QD),
-            a.take(N * D), a.take(N * D), a.take(N), a.take(N * F), a.take(N * F), a.take(N * F)))
+            a.take(N * D), a.take(N * D), a.take(N), a.take(MR * F), a.take(MR * F), a.take(MR * F)))
     }
     val fn = a.take(N * D)
     val rf = a.take(N)
@@ -180,7 +208,12 @@ fun trainModelCreate(var backend: Backend, config: TrainConfig, options: TrainOp
     var c = TrainCursor()
     val s = TrainScratch(c.take(N * D), c.take(N * D), c.take(N * QD), c.take(N * KD), c.take(N * KD), c.take(N * QD), c.take(N * KD),
         c.take(N * QD), c.take(N * QD), c.take(N * QD), c.take(N * KD), c.take(N * KD), c.take(N * QD), c.take(N * QD), c.take(att),
-        c.take(N * F), c.take(N * F), c.take(N * F), c.take(N * config.vocab), c.take(N), c.take(N), c.take(N), c.at)
+        c.take(MR * F), c.take(MR * F), c.take(MR * F), c.take(N * config.vocab), c.take(N), c.take(N), c.take(N), c.at)
+    val ms = if (config.moe()) TrainMoeScratch(c.take(MR * D), c.take(MR * D), c.take(MR), c.take(N * config.experts))
+        else TrainMoeScratch(-1, -1, -1, -1)
+    val scratchBytes = c.at
+    val counts: array<array<int>> = []
+    for (l in 0 until config.layers) counts.append([])
 
     val momentBytes = if (options.bf16Moments) bytes / 2 else bytes
     val params = allocateBuffer(backend, bytes, "parameters", { message -> trainError = message }) ?? return null
@@ -190,9 +223,11 @@ fun trainModelCreate(var backend: Backend, config: TrainConfig, options: TrainOp
     val m = allocateBuffer(backend, momentBytes, "first moments", { message -> trainError = message }) ?? return null
     val v = allocateBuffer(backend, momentBytes, "second moments", { message -> trainError = message }) ?? return null
     val actBuffer = allocateBuffer(backend, a.at, "activations", { message -> trainError = message }) ?? return null
-    val scratch = allocateBuffer(backend, s.total, "backward scratch", { message -> trainError = message }) ?? return null
-    val hostBytes = if (N * 8 + 16 > config.vocab * 4) N * 8 + 16 else config.vocab * 4
-    var model = TrainModel(config, options, bytes / 4, wte, layers, finalNorm, wout, xin, xfinal, acts, fn, rf, logits, s, move(params),
+    val scratch = allocateBuffer(backend, scratchBytes, "backward scratch", { message -> trainError = message }) ?? return null
+    var hostBytes = if (N * 8 + 16 > config.vocab * 4) N * 8 + 16 else config.vocab * 4
+    if (hostBytes < config.experts * 8) hostBytes = config.experts * 8
+    var model = TrainModel(config, options, bytes / 4, wte, layers, finalNorm, wout, xin, xfinal, acts, moeActs, ms, counts, fn, rf, logits, s,
+        move(params),
         move(gradEmbed), move(gradTail), move(gradLayer), move(m), move(v), move(actBuffer), move(scratch), nativeByteBuffer(hostBytes))
     // bf16 zero is all-zero bits too, so clearing momentBytes / 4 floats clears either kind
     if (!model.fill(backend, model.m, 0, momentBytes / 4) || !model.fill(backend, model.v, 0, momentBytes / 4)) {
@@ -348,6 +383,7 @@ trusted fun TrainModel.logitsAt(var backend: Backend, inputs: array<int>, row: i
 }
 
 private fun TrainModel.actsOf(l: int): TrainLayerActs = if (this.options.recompute) this.acts[0] else this.acts[l]
+private fun TrainModel.moeOf(l: int): TrainMoeActs = if (this.options.recompute) this.moeActs[0] else this.moeActs[l]
 
 private fun TrainModel.forward(var backend: Backend): bool {
     val c = this.config
@@ -413,6 +449,7 @@ private fun TrainModel.forwardLayer(var backend: Backend, l: int): bool {
     ok = ok && this.linear(backend, this.actBuffer, a.ao, p.wo, this.actBuffer, a.xmid, N, QD, D, true)
     // next = xmid + (silu(mn W1^T) * (mn W3^T)) W2^T
     ok = ok && this.normFwd(backend, a.xmid, p.mlpNorm, this.actBuffer, a.mn, a.r2, N, D)
+    if (c.moe()) return ok && this.forwardMoe(backend, l, next)
     ok = ok && this.linear(backend, this.actBuffer, a.mn, p.w1, this.actBuffer, a.h1, N, D, F, false)
     ok = ok && this.linear(backend, this.actBuffer, a.mn, p.w3, this.actBuffer, a.h3, N, D, F, false)
     ok = ok && backend.launch("train_swiglu_fwd",
@@ -471,13 +508,16 @@ private fun TrainModel.backwardLayer(var backend: Backend, l: int): bool {
     val a = this.actsOf(l)
     val o = p.attnNorm
     var ok = this.fill(backend, this.gradLayer, 0, p.bytes / 4)
+    if (c.moe()) ok = ok && this.backwardMoe(backend, l)
     // MLP: dg = dx W2, dW2 += dx^T g; SwiGLU; dn = dh1 W1 + dh3 W3 (and their weight gradients); the norm adds into dx
-    ok = ok && this.linearBack(backend, this.scratch, s.dx, this.actBuffer, a.g, p.w2, this.gradLayer, p.w2 - o, this.scratch, s.dg, N, F, D, false)
-    ok = ok && backend.launch("train_swiglu_bwd",
-        kernelArgs().pointer(this.scratch, s.dg).pointer(this.actBuffer, a.h1).pointer(this.actBuffer, a.h3).pointer(this.scratch, s.dh1)
-            .pointer(this.scratch, s.dh3).u64(N * F), [N * F])
-    ok = ok && this.linearBack(backend, this.scratch, s.dh1, this.actBuffer, a.mn, p.w1, this.gradLayer, p.w1 - o, this.scratch, s.dn, N, D, F, false)
-    ok = ok && this.linearBack(backend, this.scratch, s.dh3, this.actBuffer, a.mn, p.w3, this.gradLayer, p.w3 - o, this.scratch, s.dn, N, D, F, true)
+    if (!c.moe()) {
+        ok = ok && this.linearBack(backend, this.scratch, s.dx, this.actBuffer, a.g, p.w2, this.gradLayer, p.w2 - o, this.scratch, s.dg, N, F, D, false)
+        ok = ok && backend.launch("train_swiglu_bwd",
+            kernelArgs().pointer(this.scratch, s.dg).pointer(this.actBuffer, a.h1).pointer(this.actBuffer, a.h3).pointer(this.scratch, s.dh1)
+                .pointer(this.scratch, s.dh3).u64(N * F), [N * F])
+        ok = ok && this.linearBack(backend, this.scratch, s.dh1, this.actBuffer, a.mn, p.w1, this.gradLayer, p.w1 - o, this.scratch, s.dn, N, D, F, false)
+        ok = ok && this.linearBack(backend, this.scratch, s.dh3, this.actBuffer, a.mn, p.w3, this.gradLayer, p.w3 - o, this.scratch, s.dn, N, D, F, true)
+    }
     ok = ok && this.normBwd(backend, this.scratch, s.dn, a.xmid, p.mlpNorm, this.gradLayer, p.mlpNorm - o, a.r2, this.scratch, s.dx, N, D)
     // attention output: dao = dx Wo, dWo += dx^T ao; to head-major dO
     ok = ok && this.linearBack(backend, this.scratch, s.dx, this.actBuffer, a.ao, p.wo, this.gradLayer, p.wo - o, this.scratch, s.dao, N, QD, D, false)
@@ -536,10 +576,12 @@ trusted fun TrainModel.save(var backend: Backend, path: string): bool {
     val header = nativeByteBuffer(TRAIN_HEADER_BYTES)
     val base = nativePointerAddress(header.address)
     storeU32(base, 0x52544241)
-    val fields = [2, c.vocab, c.dim, c.layers, c.heads, c.kvHeads, c.headDim, c.ffn, c.flags]
+    val fields = [3, c.vocab, c.dim, c.layers, c.heads, c.kvHeads, c.headDim, c.ffn, c.flags]
     for (i in 0 until fields.size) storeU32(base + 4 + i * 4, fields[i])
     storeU32(base + 40, f32ToBits(c.base))
     storeU32(base + 44, f32ToBits(c.eps))
+    storeU32(base + 48, c.experts)
+    storeU32(base + 52, c.topK)
     var ok = file.write(base, TRAIN_HEADER_BYTES)
     // the parameters in 64 MiB pieces
     val chunk = 67108864
@@ -554,4 +596,107 @@ trusted fun TrainModel.save(var backend: Backend, path: string): bool {
     file.close()
     if (!ok) trainError = "writing $path failed"
     ok
+}
+
+// ---- mixture-of-experts MLP
+
+// Routes the normed tokens (a.mn) to their experts, runs each expert over its rows, and adds the weighted outputs to
+// the residual into `next`; the expert row counts come back to the host for the per-expert products.
+private trusted fun TrainModel.forwardMoe(var backend: Backend, l: int, next: int): bool {
+    val c = this.config
+    val N = c.rows()
+    val D = c.dim
+    val F = c.ffn
+    val E = c.experts
+    val K = c.topK
+    val p = this.layers[l]
+    val a = this.actsOf(l)
+    val m = this.moeOf(l)
+    var ok = this.linear(backend, this.actBuffer, a.mn, p.router, this.actBuffer, m.rp, N, D, E, false)
+    ok = ok && backend.launch("train_moe_route", kernelArgs().pointer(this.actBuffer, m.rp).pointer(this.actBuffer, m.topIdx)
+        .pointer(this.actBuffer, m.topW).u32(N).u32(E).u32(K), [N])
+    ok = ok && backend.launch("train_moe_assign", kernelArgs().pointer(this.actBuffer, m.topIdx).pointer(this.actBuffer, m.cnt)
+        .pointer(this.actBuffer, m.offs).pointer(this.actBuffer, m.pos).u32(N).u32(E).u32(K), [1])
+    ok = ok && backend.launch("train_moe_gather", kernelArgs().pointer(this.actBuffer, a.mn).pointer(this.actBuffer, m.pos)
+        .pointer(this.actBuffer, m.xg).u32(N).u32(K).u32(D), [N * K * D])
+    val base = nativePointerAddress(this.host.address)
+    ok = ok && backend.download(this.actBuffer, m.cnt, base, E * 4)
+    if (!ok) return false
+    val counts: array<int> = []
+    for (e in 0 until E) counts.append(ablaUnsafeLoadU32(nativePointerFromAddress(base + e * 4)))
+    this.expertCounts[l] = counts
+    var row = 0
+    for (e in 0 until E) {
+        val n = counts[e]
+        if (n > 0) {
+            ok = ok && this.linear(backend, this.actBuffer, m.xg + row * D * 4, p.w1 + e * F * D * 4, this.actBuffer, a.h1 + row * F * 4, n, D, F, false)
+            ok = ok && this.linear(backend, this.actBuffer, m.xg + row * D * 4, p.w3 + e * F * D * 4, this.actBuffer, a.h3 + row * F * 4, n, D, F, false)
+        }
+        row = row + n
+    }
+    ok = ok && backend.launch("train_swiglu_fwd",
+        kernelArgs().pointer(this.actBuffer, a.h1).pointer(this.actBuffer, a.h3).pointer(this.actBuffer, a.g).u64(N * K * F), [N * K * F])
+    row = 0
+    for (e in 0 until E) {
+        val n = counts[e]
+        if (n > 0) {
+            ok = ok && this.linear(backend, this.actBuffer, a.g + row * F * 4, p.w2 + e * D * F * 4, this.actBuffer, m.yg + row * D * 4, n, F, D, false)
+        }
+        row = row + n
+    }
+    ok = ok && this.copy(backend, this.actBuffer, a.xmid, this.actBuffer, next, N * D)
+    ok && backend.launch("train_moe_combine", kernelArgs().pointer(this.actBuffer, m.yg).pointer(this.actBuffer, m.topW)
+        .pointer(this.actBuffer, m.pos).pointer(this.actBuffer, next).u32(N).u32(K).u32(D), [N * D])
+}
+
+// The MoE MLP's backward from dx (the gradient at the layer's output) to dn (at the normed input), with the experts'
+// and the router's weight gradients.
+private fun TrainModel.backwardMoe(var backend: Backend, l: int): bool {
+    val c = this.config
+    val N = c.rows()
+    val D = c.dim
+    val F = c.ffn
+    val E = c.experts
+    val K = c.topK
+    val p = this.layers[l]
+    val a = this.actsOf(l)
+    val m = this.moeOf(l)
+    val s = this.s
+    val ms = this.ms
+    val o = p.attnNorm
+    val counts = this.expertCounts[l]
+    var ok = backend.launch("train_moe_combine_bwd", kernelArgs().pointer(this.scratch, s.dx).pointer(this.actBuffer, m.yg)
+        .pointer(this.actBuffer, m.topW).pointer(this.actBuffer, m.pos).pointer(this.scratch, ms.dyg).pointer(this.scratch, ms.dtopW).u32(K).u32(D), [N])
+    var row = 0
+    for (e in 0 until E) {
+        val n = counts[e]
+        if (n > 0) {
+            val w2 = p.w2 + e * D * F * 4
+            ok = ok && this.linearBack(backend, this.scratch, ms.dyg + row * D * 4, this.actBuffer, a.g + row * F * 4, w2, this.gradLayer, w2 - o,
+                this.scratch, s.dg + row * F * 4, n, F, D, false)
+        }
+        row = row + n
+    }
+    ok = ok && backend.launch("train_swiglu_bwd",
+        kernelArgs().pointer(this.scratch, s.dg).pointer(this.actBuffer, a.h1).pointer(this.actBuffer, a.h3).pointer(this.scratch, s.dh1)
+            .pointer(this.scratch, s.dh3).u64(N * K * F), [N * K * F])
+    row = 0
+    for (e in 0 until E) {
+        val n = counts[e]
+        if (n > 0) {
+            val w1 = p.w1 + e * F * D * 4
+            val w3 = p.w3 + e * F * D * 4
+            ok = ok && this.linearBack(backend, this.scratch, s.dh1 + row * F * 4, this.actBuffer, m.xg + row * D * 4, w1, this.gradLayer, w1 - o,
+                this.scratch, ms.dxg + row * D * 4, n, D, F, false)
+            ok = ok && this.linearBack(backend, this.scratch, s.dh3 + row * F * 4, this.actBuffer, m.xg + row * D * 4, w3, this.gradLayer, w3 - o,
+                this.scratch, ms.dxg + row * D * 4, n, D, F, true)
+        }
+        row = row + n
+    }
+    ok = ok && backend.launch("train_moe_scatter", kernelArgs().pointer(this.scratch, ms.dxg).pointer(this.actBuffer, m.pos)
+        .pointer(this.scratch, s.dn).u32(N).u32(K).u32(D), [N * D])
+    ok = ok && backend.launch("train_moe_route_bwd", kernelArgs().pointer(this.actBuffer, m.rp).pointer(this.actBuffer, m.topIdx)
+        .pointer(this.actBuffer, m.topW).pointer(this.scratch, ms.dtopW).pointer(this.scratch, ms.dlog).u32(N).u32(E).u32(K), [N])
+    ok && this.linearBack(backend, this.scratch, ms.dlog, this.actBuffer, a.mn, p.router, this.gradLayer, p.router - o, this.scratch, s.dn,
+        N, D, E, true)
 }

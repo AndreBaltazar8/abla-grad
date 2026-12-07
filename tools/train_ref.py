@@ -4,10 +4,11 @@
 #   python3 train_ref.py hf CHECKPOINT_DIR TOKENS.u32 --steps N ...   the same from a Hugging Face Llama/Qwen3 checkpoint
 #   python3 train_ref.py tokenize TOKENIZER.json TEXT OUT.u32         token ids as little-endian u32 (--tokens data)
 # Run inside tools/train-oracle.nix. The weight file and the batch order are the contract with src/train/llama_train.ab:
-#   header: b"ABTR", u32 version 2, u32 vocab, dim, layers, heads, kv_heads, head_dim, ffn, flags (1: q/k RMSNorm per
-#   head as Qwen3, 2: output tied to wte), f32 rope base, f32 norm eps; then f32 tensors: wte [V,D]; per layer
-#   attn_norm [D], wq [H*hd,D], wk, wv [KV*hd,D], wo [D,H*hd], (q_norm, k_norm [hd]), mlp_norm [D], w1, w3 [F,D],
-#   w2 [D,F]; final_norm [D], (wout [V,D] unless tied). Tokens are the data file's bytes (vocab 256); batch b of step s starts at byte
+#   header: b"ABTR", u32 version 3, u32 vocab, dim, layers, heads, kv_heads, head_dim, ffn, flags (1: q/k RMSNorm per
+#   head as Qwen3, 2: output tied to wte), f32 rope base, f32 norm eps, u32 experts, top_k; then f32 tensors: wte [V,D];
+#   per layer attn_norm [D], wq [H*hd,D], wk, wv [KV*hd,D], wo [D,H*hd], (q_norm, k_norm [hd]), mlp_norm [D], then
+#   w1, w3 [F,D], w2 [D,F], or with experts router [E,D], w1, w3 [E,F,D], w2 [E,D,F]; final_norm [D], (wout [V,D]
+#   unless tied). An MoE layer routes each token to the top_k of softmax(router x), weights renormalized to sum 1. Tokens are the data file's bytes (vocab 256); batch b of step s starts at byte
 #   ((s * B + b) * T) % (len - T - 1), inputs T bytes from there and targets the next T.
 import argparse
 import struct
@@ -20,7 +21,7 @@ import torch.nn.functional as F
 MAGIC = b"ABTR"
 
 
-HEADER = "<9I2f"
+HEADER = "<9I2f2I"
 HEADER_BYTES = 4 + struct.calcsize(HEADER)
 
 
@@ -30,7 +31,7 @@ def names(cfg):
         out += [f"{l}.attn_norm", f"{l}.wq", f"{l}.wk", f"{l}.wv", f"{l}.wo"]
         if cfg["flags"] & 1:
             out += [f"{l}.q_norm", f"{l}.k_norm"]
-        out += [f"{l}.mlp_norm", f"{l}.w1", f"{l}.w3", f"{l}.w2"]
+        out += [f"{l}.mlp_norm"] + ([f"{l}.router"] if cfg.get("experts", 0) else []) + [f"{l}.w1", f"{l}.w3", f"{l}.w2"]
     return out + ["final_norm"] + ([] if cfg["flags"] & 2 else ["wout"])
 
 
@@ -41,13 +42,17 @@ def shapes(cfg):
         s.update({f"{l}.attn_norm": (D,), f"{l}.wq": (H * hd, D), f"{l}.wk": (KV * hd, D), f"{l}.wv": (KV * hd, D),
                   f"{l}.wo": (D, H * hd), f"{l}.q_norm": (hd,), f"{l}.k_norm": (hd,),
                   f"{l}.mlp_norm": (D,), f"{l}.w1": (Fd, D), f"{l}.w3": (Fd, D), f"{l}.w2": (D, Fd)})
+        E = cfg.get("experts", 0)
+        if E:
+            s.update({f"{l}.router": (E, D), f"{l}.w1": (E, Fd, D), f"{l}.w3": (E, Fd, D), f"{l}.w2": (E, D, Fd)})
     return s
 
 
 def write(path, cfg, params):
     with open(path, "wb") as f:
-        f.write(MAGIC + struct.pack(HEADER, 2, cfg["vocab"], cfg["dim"], cfg["layers"], cfg["heads"], cfg["kv_heads"],
-                                    cfg["head_dim"], cfg["ffn"], cfg["flags"], cfg["base"], cfg["eps"]))
+        f.write(MAGIC + struct.pack(HEADER, 3, cfg["vocab"], cfg["dim"], cfg["layers"], cfg["heads"], cfg["kv_heads"],
+                                    cfg["head_dim"], cfg["ffn"], cfg["flags"], cfg["base"], cfg["eps"], cfg.get("experts", 0),
+                                    cfg.get("top_k", 0)))
         for n in names(cfg):
             f.write(params[n].detach().contiguous().numpy().astype("<f4").tobytes())
 
@@ -55,9 +60,9 @@ def write(path, cfg, params):
 def read(path):
     data = open(path, "rb").read()
     assert data[:4] == MAGIC
-    version, V, D, L, H, KV, hd, Fd, flags, base, eps = struct.unpack(HEADER, data[4:HEADER_BYTES])
-    assert version == 2
-    cfg = dict(vocab=V, dim=D, layers=L, heads=H, kv_heads=KV, head_dim=hd, ffn=Fd, flags=flags, base=base, eps=eps)
+    version, V, D, L, H, KV, hd, Fd, flags, base, eps, E, K = struct.unpack(HEADER, data[4:HEADER_BYTES])
+    assert version == 3
+    cfg = dict(vocab=V, dim=D, layers=L, heads=H, kv_heads=KV, head_dim=hd, ffn=Fd, flags=flags, base=base, eps=eps, experts=E, top_k=K)
     at, params = HEADER_BYTES, {}
     for n in names(cfg):
         shape = shapes(cfg)[n]
@@ -81,6 +86,21 @@ def rope(x, base):  # x [B, H, T, hd], rotate-half (NeoX) pairs (i, i + hd/2)
     return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
 
 
+def moe(h, p, l, k):
+    probs = (h @ p[f"{l}.router"].T).softmax(-1)
+    top_w, top_i = probs.topk(k, dim=-1)
+    top_w = top_w / top_w.sum(-1, keepdim=True)
+    out = torch.zeros_like(h)
+    for e in range(p[f"{l}.router"].shape[0]):
+        rows, slot = (top_i == e).nonzero(as_tuple=True)
+        if rows.numel() == 0:
+            continue
+        xe = h[rows]
+        ye = (F.silu(xe @ p[f"{l}.w1"][e].T) * (xe @ p[f"{l}.w3"][e].T)) @ p[f"{l}.w2"][e].T
+        out = out.index_add(0, rows, ye * top_w[rows, slot][:, None])
+    return out
+
+
 def forward(cfg, p, idx, targets):
     B, T = idx.shape
     D, H, KV, hd, L = cfg["dim"], cfg["heads"], cfg["kv_heads"], cfg["head_dim"], cfg["layers"]
@@ -99,7 +119,10 @@ def forward(cfg, p, idx, targets):
         a = s.masked_fill(mask, float("-inf")).softmax(-1) @ v
         x = x + a.transpose(1, 2).reshape(B, T, H * hd) @ p[f"{l}.wo"].T
         h = rmsnorm(x, p[f"{l}.mlp_norm"], cfg["eps"])
-        x = x + (F.silu(h @ p[f"{l}.w1"].T) * (h @ p[f"{l}.w3"].T)) @ p[f"{l}.w2"].T
+        if cfg.get("experts", 0):
+            x = x + moe(h.reshape(B * T, D), p, l, cfg["top_k"]).view(B, T, D)
+        else:
+            x = x + (F.silu(h @ p[f"{l}.w1"].T) * (h @ p[f"{l}.w3"].T)) @ p[f"{l}.w2"].T
     logits = rmsnorm(x, p["final_norm"], cfg["eps"]) @ p["wte" if cfg["flags"] & 2 else "wout"].T
     return F.cross_entropy(logits.view(-1, logits.shape[-1]), targets.view(-1))
 
@@ -152,6 +175,8 @@ def main():
     ap.add_argument("--kv-heads", type=int, default=0, help="0: as many as --heads")
     ap.add_argument("--head-dim", type=int, default=0, help="0: dim / heads")
     ap.add_argument("--flags", type=int, default=0, help="1: q/k norm, 2: tied output")
+    ap.add_argument("--experts", type=int, default=0)
+    ap.add_argument("--top-k", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--steps", type=int, default=20)
     ap.add_argument("--batch", type=int, default=4)
@@ -162,7 +187,8 @@ def main():
     torch.manual_seed(a.seed)
     if a.mode == "init":
         cfg = dict(vocab=256, dim=a.dim, layers=a.layers, heads=a.heads, kv_heads=a.kv_heads or a.heads,
-                   head_dim=a.head_dim or a.dim // a.heads, ffn=a.ffn, flags=a.flags, base=10000.0, eps=1e-5)
+                   head_dim=a.head_dim or a.dim // a.heads, ffn=a.ffn, flags=a.flags, base=10000.0, eps=1e-5,
+                   experts=a.experts, top_k=a.top_k)
         params = {}
         for n, shape in shapes(cfg).items():
             params[n] = torch.ones(shape) if len(shape) == 1 else torch.randn(shape) * 0.02

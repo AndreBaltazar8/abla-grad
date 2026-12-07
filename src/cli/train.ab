@@ -94,16 +94,17 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
             println("train: cannot map $initPath (${init.failed})")
             return 1
         }
-        if (u32At(init.address) != 0x52544241 || u32At(init.address + 4) != 2) {
-            println("train: $initPath is not an ABTR version 2 weight file (tools/train_ref.py init)")
+        if (u32At(init.address) != 0x52544241 || u32At(init.address + 4) != 3) {
+            println("train: $initPath is not an ABTR version 3 weight file (tools/train_ref.py init)")
             return 1
         }
         val h = init.address + 8
         configured = TrainConfig(u32At(h), u32At(h + 4), u32At(h + 8), u32At(h + 12), u32At(h + 16), u32At(h + 20), u32At(h + 24),
-            u32At(h + 28), f32At(h + 32), f32At(h + 36), batch, seq)
+            u32At(h + 28), f32At(h + 32), f32At(h + 36), batch, seq, u32At(h + 40), u32At(h + 44))
     }
     val config = configured ?? return 1
-    if ((!tokenFile && config.vocab != 256) || config.kvHeads < 1 || config.heads % config.kvHeads != 0 || config.headDim % 2 != 0) {
+    if ((!tokenFile && config.vocab != 256) || config.kvHeads < 1 || config.heads % config.kvHeads != 0 || config.headDim % 2 != 0 ||
+        (config.moe() && (config.topK < 1 || config.topK > config.experts))) {
         println("train: the configuration is not one this trainer handles (a byte vocabulary for text data, whole k/v groups, even head size)")
         return 1
     }

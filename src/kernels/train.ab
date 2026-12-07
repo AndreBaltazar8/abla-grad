@@ -323,6 +323,133 @@ extern "C" __global__ void train_group_sum(const float *in, float *out, unsigned
     out[i] = sum;
 }
 
+// ---- mixture of experts: each token goes to the top K of softmax(router logits) over E experts, its weights
+// renormalized to sum 1. Assignments are grouped by expert (in token order, so the result is deterministic) into rows
+// of xg, each expert's rows contiguous from offsets[e].
+// probs = softmax(logits) per token, in place; topIdx/topW its K largest (lowest expert first on ties), renormalized
+extern "C" __global__ void train_moe_route(float *probs, unsigned *topIdx, float *topW, unsigned N, unsigned E, unsigned K) {
+    const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= N) return;
+    float *p = probs + (unsigned long long)t * E;
+    float m = p[0];
+    for (unsigned e = 1; e < E; ++e) m = fmaxf(m, p[e]);
+    float sum = 0.0f;
+    for (unsigned e = 0; e < E; ++e) {
+        p[e] = expf(p[e] - m);
+        sum += p[e];
+    }
+    for (unsigned e = 0; e < E; ++e) p[e] /= sum;
+    float total = 0.0f;
+    for (unsigned j = 0; j < K; ++j) {
+        unsigned best = 0xffffffffu;
+        for (unsigned e = 0; e < E; ++e) {
+            bool taken = false;
+            for (unsigned i = 0; i < j; ++i) taken = taken || topIdx[t * K + i] == e;
+            if (!taken && (best == 0xffffffffu || p[e] > p[best])) best = e;
+        }
+        topIdx[t * K + j] = best;
+        topW[t * K + j] = p[best];
+        total += p[best];
+    }
+    for (unsigned j = 0; j < K; ++j) topW[t * K + j] /= total;
+}
+
+// counts[e], offsets[e] and each assignment's row pos[t * K + j]; one block
+extern "C" __global__ void train_moe_assign(const unsigned *topIdx, unsigned *counts, unsigned *offsets, unsigned *pos, unsigned N,
+    unsigned E, unsigned K) {
+    const unsigned total = N * K;
+    for (unsigned e = threadIdx.x; e < E; e += blockDim.x) {
+        unsigned c = 0;
+        for (unsigned i = 0; i < total; ++i) c += topIdx[i] == e;
+        counts[e] = c;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned at = 0;
+        for (unsigned e = 0; e < E; ++e) {
+            offsets[e] = at;
+            at += counts[e];
+        }
+    }
+    __syncthreads();
+    for (unsigned e = threadIdx.x; e < E; e += blockDim.x) {
+        unsigned at = offsets[e];
+        for (unsigned i = 0; i < total; ++i) if (topIdx[i] == e) pos[i] = at++;
+    }
+}
+
+// xg[pos[t * K + j]] = x[t]
+extern "C" __global__ void train_moe_gather(const float *x, const unsigned *pos, float *xg, unsigned N, unsigned K, unsigned D) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * K * D) return;
+    const unsigned long long a = i / D;
+    xg[(unsigned long long)pos[a] * D + i % D] = x[(a / K) * D + i % D];
+}
+
+// out[t] += sum_j topW[t, j] * yg[pos[t, j]]
+extern "C" __global__ void train_moe_combine(const float *yg, const float *topW, const unsigned *pos, float *out, unsigned N, unsigned K,
+    unsigned D) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * D) return;
+    const unsigned t = i / D, d = i % D;
+    float sum = 0.0f;
+    for (unsigned j = 0; j < K; ++j) sum += topW[t * K + j] * yg[(unsigned long long)pos[t * K + j] * D + d];
+    out[i] += sum;
+}
+
+// its backward, a block per token: dyg[pos[t, j]] = topW[t, j] * dout[t]; dtopW[t, j] = dout[t] . yg[pos[t, j]]
+extern "C" __global__ void train_moe_combine_bwd(const float *dout, const float *yg, const float *topW, const unsigned *pos, float *dyg,
+    float *dtopW, unsigned K, unsigned D) {
+    __shared__ float scratch[33];
+    const unsigned t = blockIdx.x;
+    const float *g = dout + (unsigned long long)t * D;
+    for (unsigned j = 0; j < K; ++j) {
+        const unsigned long long row = (unsigned long long)pos[t * K + j] * D;
+        const float w = topW[t * K + j];
+        float dot = 0.0f;
+        for (unsigned d = threadIdx.x; d < D; d += blockDim.x) {
+            dyg[row + d] = w * g[d];
+            dot += g[d] * yg[row + d];
+        }
+        dot = train_block_sum(dot, scratch);
+        if (threadIdx.x == 0) dtopW[t * K + j] = dot;
+    }
+}
+
+// dx[t] = sum_j dxg[pos[t, j]]
+extern "C" __global__ void train_moe_scatter(const float *dxg, const unsigned *pos, float *dx, unsigned N, unsigned K, unsigned D) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * D) return;
+    const unsigned t = i / D, d = i % D;
+    float sum = 0.0f;
+    for (unsigned j = 0; j < K; ++j) sum += dxg[(unsigned long long)pos[t * K + j] * D + d];
+    dx[i] = sum;
+}
+
+// the router's backward to its logits: w_j = p_j / S over the top K, S their sum; then the softmax
+extern "C" __global__ void train_moe_route_bwd(const float *probs, const unsigned *topIdx, const float *topW, const float *dtopW,
+    float *dlogits, unsigned N, unsigned E, unsigned K) {
+    const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= N) return;
+    const float *p = probs + (unsigned long long)t * E;
+    float *dl = dlogits + (unsigned long long)t * E;
+    float S = 0.0f, wdw = 0.0f;
+    for (unsigned j = 0; j < K; ++j) {
+        S += p[topIdx[t * K + j]];
+        wdw += topW[t * K + j] * dtopW[t * K + j];
+    }
+    // dp_e = (dw_e - sum_i w_i dw_i) / S on the top K, 0 elsewhere; dl = p * (dp - sum(p * dp))
+    for (unsigned e = 0; e < E; ++e) dl[e] = 0.0f;
+    float pdp = 0.0f;
+    for (unsigned j = 0; j < K; ++j) {
+        const unsigned e = topIdx[t * K + j];
+        const float dp = (dtopW[t * K + j] - wdw) / S;
+        dl[e] = dp;
+        pdp += p[e] * dp;
+    }
+    for (unsigned e = 0; e < E; ++e) dl[e] = p[e] * (dl[e] - pdp);
+}
+
 // ---- causal softmax in place over each row of T scores (row i keeps columns 0..i), a block per row
 extern "C" __global__ void train_softmax_causal(float *S, unsigned T) {
     __shared__ float scratch[33];
