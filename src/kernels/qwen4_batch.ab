@@ -169,7 +169,8 @@ Q4_MM8(qwen4_mm8_q8r_32, 32)
 Q4_MM8(qwen4_mm8_q8r_128, 128)
 Q4_MM8(qwen4_mm8_q8r_256, 256)
 
-// y[t][row] = W[row] . x[t] for Q4_K or Q6_K W: a warp a row, the row's chunks re-read (from L1) for each token.
+// y[t][row] = W[row] . x[t] for Q4_K or Q6_K W: a warp a row; each block's quants and scales are decoded once for all
+// T tokens, and each token's sum takes the same operations in the same order as q4k_row_dot / q6k_row_dot.
 template <int BITS>
 static __device__ __forceinline__ void q4_mm_k(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols,
     unsigned T, unsigned xStride, unsigned yStride) {
@@ -177,11 +178,82 @@ static __device__ __forceinline__ void q4_mm_k(const unsigned char *w, const flo
     if (row >= rows) return;
     const unsigned blocks = cols / 256;
     const unsigned char *r = w + static_cast<unsigned long long>(row) * blocks * (BITS == 4 ? 144 : 210);
-    for (unsigned t = 0; t < T; ++t) {
-        const float *xt = x + static_cast<unsigned long long>(t) * xStride;
-        float sum = BITS == 4 ? q4k_row_dot(r, xt, blocks, lane) : q6k_row_dot(r, xt, blocks, lane);
-        for (unsigned width = 16; width; width /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, width);
-        if (lane == 0) y[static_cast<unsigned long long>(t) * yStride + row] = sum;
+    float sums[Q4_MAXT];
+    #pragma unroll
+    for (unsigned t = 0; t < Q4_MAXT; ++t) sums[t] = 0.0f;
+    if (BITS == 4) {
+        const unsigned j = lane / 8, l0 = (lane % 8) * 4;
+        for (unsigned b = 0; b < blocks; ++b) {
+            const unsigned char *blk = r + b * 144;
+            const float d = q4_half(blk);
+            const float dmin = q4_half(blk + 2);
+            float sc0, m0, sc1, m1;
+            q4k_scale_min(blk + 4, 2 * j, sc0, m0);
+            q4k_scale_min(blk + 4, 2 * j + 1, sc1, m1);
+            const unsigned q = *reinterpret_cast<const unsigned *>(blk + 16 + j * 32 + l0);
+            const float q0 = float(q & 15u), q1 = float((q >> 8) & 15u), q2 = float((q >> 16) & 15u), q3 = float((q >> 24) & 15u);
+            const float h0 = float((q >> 4) & 15u), h1 = float((q >> 12) & 15u), h2 = float((q >> 20) & 15u), h3 = float((q >> 28) & 15u);
+            #pragma unroll
+            for (unsigned t = 0; t < Q4_MAXT; ++t) {
+                if (t < T) {
+                    const float *xs = x + static_cast<unsigned long long>(t) * xStride;
+                    const float4 xa = *reinterpret_cast<const float4 *>(xs + b * 256 + 64 * j + l0);
+                    const float4 xb = *reinterpret_cast<const float4 *>(xs + b * 256 + 64 * j + 32 + l0);
+                    const float lo = q0 * xa.x + q1 * xa.y + q2 * xa.z + q3 * xa.w;
+                    const float hi = h0 * xb.x + h1 * xb.y + h2 * xb.z + h3 * xb.w;
+                    const float sa = (xa.x + xa.y) + (xa.z + xa.w);
+                    const float sb = (xb.x + xb.y) + (xb.z + xb.w);
+                    sums[t] += d * (sc0 * lo + sc1 * hi) - dmin * (m0 * sa + m1 * sb);
+                }
+            }
+        }
+    } else {
+        const unsigned i = lane % 16, n = i / 8, l0 = (i % 8) * 4, is = l0 / 16;
+        for (unsigned b = lane / 16; b < blocks; b += 2) {
+            const unsigned char *blk = r + static_cast<unsigned long long>(b) * 210;
+            const unsigned a = q6k_u32(blk + n * 64 + l0);
+            const unsigned c = q6k_u32(blk + n * 64 + 32 + l0);
+            const unsigned h = q6k_u32(blk + 128 + n * 32 + l0);
+            const signed char *sc = reinterpret_cast<const signed char *>(blk + 192 + n * 8);
+            float w1[4], w2[4], w3[4], w4[4];
+            #pragma unroll
+            for (unsigned k = 0; k < 4; ++k) {
+                const unsigned ba = (a >> (8 * k)) & 255u, bc = (c >> (8 * k)) & 255u, bh = (h >> (8 * k)) & 255u;
+                w1[k] = float(int((ba & 15u) | ((bh & 3u) << 4)) - 32);
+                w2[k] = float(int((bc & 15u) | (((bh >> 2) & 3u) << 4)) - 32);
+                w3[k] = float(int((ba >> 4) | (((bh >> 4) & 3u) << 4)) - 32);
+                w4[k] = float(int((bc >> 4) | (((bh >> 6) & 3u) << 4)) - 32);
+            }
+            const float dd = q4_half(blk + 208);
+            const float f1 = float(sc[is]), f2 = float(sc[is + 2]), f3 = float(sc[is + 4]), f4 = float(sc[is + 6]);
+            #pragma unroll
+            for (unsigned t = 0; t < Q4_MAXT; ++t) {
+                if (t < T) {
+                    const float *xb = x + static_cast<unsigned long long>(t) * xStride + static_cast<unsigned long long>(b) * 256 + n * 128 + l0;
+                    const float4 x1 = *reinterpret_cast<const float4 *>(xb);
+                    const float4 x2 = *reinterpret_cast<const float4 *>(xb + 32);
+                    const float4 x3 = *reinterpret_cast<const float4 *>(xb + 64);
+                    const float4 x4 = *reinterpret_cast<const float4 *>(xb + 96);
+                    const float v1[4] = {x1.x, x1.y, x1.z, x1.w}, v2[4] = {x2.x, x2.y, x2.z, x2.w};
+                    const float v3[4] = {x3.x, x3.y, x3.z, x3.w}, v4[4] = {x4.x, x4.y, x4.z, x4.w};
+                    float s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+                    #pragma unroll
+                    for (unsigned k = 0; k < 4; ++k) {
+                        s1 = fmaf(w1[k], v1[k], s1);
+                        s2 = fmaf(w2[k], v2[k], s2);
+                        s3 = fmaf(w3[k], v3[k], s3);
+                        s4 = fmaf(w4[k], v4[k], s4);
+                    }
+                    sums[t] += dd * (f1 * s1 + f2 * s2 + f3 * s3 + f4 * s4);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < Q4_MAXT; ++t) {
+        float v = sums[t];
+        for (unsigned width = 16; width; width /= 2) v += __shfl_xor_sync(0xffffffffu, v, width);
+        if (lane == 0 && t < T) y[static_cast<unsigned long long>(t) * yStride + row] = v;
     }
 }
 extern "C" __global__ void qwen4_mm_q4k(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols, unsigned T,

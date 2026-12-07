@@ -251,6 +251,12 @@ private fun buildLayer(plan: Qwen4Plan, pinned: Qwen4Pinned, layer: int, recurre
 // ---- expert offload ----
 
 // ABLA_GRAD_QWEN4_OFFLOAD=N keeps the experts of the last N layers in host memory; unset (-1) sizes it to the free device memory.
+// ABLA_GRAD_QWEN4_KV: the KV cache's value type, f16 (the default, as llama.cpp's), f32 or fp8 (E4M3, for the longest contexts).
+fun qwen4KvType(): string {
+    val value = processEnvironmentOr("ABLA_GRAD_QWEN4_KV", "f16")
+    if (value == "f32" || value == "f16" || value == "fp8") value else ""
+}
+
 fun qwen4ForcedOffload(): int = (processEnvironmentOr("ABLA_GRAD_QWEN4_OFFLOAD", "").parseInt()) ?? -1
 
 // Experts kept in the mapped files and read by the GPU across the bus: each tensor's ref (offset within its buffer)
@@ -533,7 +539,10 @@ resource class Qwen4Model(
     val s: Qwen4Scratch,
     val arena: DeviceBuffer,
     val scratch: DeviceBuffer,
-    // per attention layer [kvHead][maxCtx][headDim] f32
+    // per attention layer [kvHead][maxCtx][headDim], kvBytes a value (4 f32, 2 f16, 1 FP8 E4M3); kvSuffix names the
+    // attention kernels built for that layout
+    val kvBytes: int,
+    val kvSuffix: string,
     val kCache: DeviceBuffer,
     val vCache: DeviceBuffer,
     val idx: Qwen4IdxLayout,
@@ -607,7 +616,17 @@ fun qwen4Load(var backend: Backend, path: string, maxCtx: int, mtpPath: string =
     for (r in config.recurrent) if (!r) nAttnLayers = nAttnLayers + 1
     nAttnLayers = nAttnLayers + cacheLayers
     val convChannelsAll = 2 * config.ssmKHeads * config.ssmHeadDim + config.ssmVHeads * config.ssmHeadDim
-    val extra = 2 * nAttnLayers * config.nHeadKv * maxCtx * config.headDim * 4 + layoutBytes + idxLayoutFor(config, nAttnLayers, maxCtx).total +
+    val kvType = qwen4KvType()
+    if (kvType == "") {
+        qwen4Error = "ABLA_GRAD_QWEN4_KV must be f32, f16 or fp8"
+        return null
+    }
+    val kvElem = if (kvType == "f32") 4 else if (kvType == "f16") 2 else 1
+    if (kvElem != 4 && config.headDim != 256) {
+        qwen4Error = "an f16 or FP8 KV cache needs a head size of 256"
+        return null
+    }
+    val extra = 2 * nAttnLayers * config.nHeadKv * maxCtx * config.headDim * kvElem + layoutBytes + idxLayoutFor(config, nAttnLayers, maxCtx).total +
         (config.nLayer - nAttnLayers) * (convChannelsAll * (config.ssmConv - 1) + config.ssmVHeads * config.ssmHeadDim * config.ssmHeadDim) * 4 +
         config.hc * config.nEmbd * 64 + 419430400 +
         (config.nLayer - nAttnLayers + cacheLayers) * (convChannelsAll * (config.ssmConv - 1) + config.ssmVHeads * config.ssmHeadDim * config.ssmHeadDim) * 4
@@ -662,7 +681,7 @@ fun qwen4Load(var backend: Backend, path: string, maxCtx: int, mtpPath: string =
     for (r in config.recurrent) if (!r) nAttn = nAttn + 1
     val nRecr = config.nLayer - nAttn
     nAttn = nAttn + cacheLayers
-    val kvBytes = nAttn * config.nHeadKv * maxCtx * config.headDim * 4
+    val kvBytes = nAttn * config.nHeadKv * maxCtx * config.headDim * kvElem
     val convChannels = 2 * config.ssmKHeads * config.ssmHeadDim + config.ssmVHeads * config.ssmHeadDim
     val convBytes = nRecr * convChannels * (config.ssmConv - 1) * 4
     val stateBytes = nRecr * config.ssmVHeads * config.ssmHeadDim * config.ssmHeadDim * 4
@@ -689,7 +708,7 @@ fun qwen4Load(var backend: Backend, path: string, maxCtx: int, mtpPath: string =
     var model = Qwen4Model(
         config, move(files), buildLayers(config, plan, pinned), output, ref(plan, "output_hc_norm.weight"), ref(plan, "output_hc_down.weight"),
         ref(plan, "output_hc_up.weight"), embdAddress, embd.info.type, embdRowBytes, pleAddress, pleType, pleRowBytes, maxCtx, layout,
-        move(arena), move(scratch), move(kCache), move(vCache), idx, move(idxCache), move(convHist), move(ssmState), move(pleHist), move(pinnedBuffers), count, move(host), bLayout,
+        move(arena), move(scratch), kvElem, if (kvType == "f32") "" else "_kv$kvType", move(kCache), move(vCache), idx, move(idxCache), move(convHist), move(ssmState), move(pleHist), move(pinnedBuffers), count, move(host), bLayout,
         move(bscratch), move(bhost), mtp, move(ckpt), [], []
     )
     if (!model.reset(backend)) return null
@@ -1074,7 +1093,7 @@ private fun Qwen4Model.attention(var backend: Backend, layer: Qwen4Layer, attnIn
     val c = this.config
     val s = this.s
     val hd = c.headDim
-    val layerBytes = c.nHeadKv * this.maxCtx * hd * 4
+    val layerBytes = c.nHeadKv * this.maxCtx * hd * this.kvBytes
     // q (with its gate), k and v in one launch when they lie back to back
     val wqk = if (layer.wq.type == layer.wk.type && layer.wq.cols == layer.wk.cols && layer.wq.bytes % 256 == 0 &&
         layer.wq.offset + layer.wq.bytes == layer.wk.offset && s.qfull + layer.wq.rows * 4 == s.k)
@@ -1082,13 +1101,17 @@ private fun Qwen4Model.attention(var backend: Backend, layer: Qwen4Layer, attnIn
     var ok = if (wqk != null) this.mvPair(backend, wqk, layer.wv, s.mixed, s.qfull, s.v)
         else this.mv(backend, layer.wq, s.mixed, s.qfull) && this.mvPair(backend, layer.wk, layer.wv, s.mixed, s.k, s.v)
     if (hd == 256 && c.ropeDim % 2 == 0 && c.ropeDim <= hd) {
-        ok = ok && backend.launch("qwen4_attn_prep",
+        ok = ok && backend.launch("qwen4_attn_prep${this.kvSuffix}",
             kernelArgs().pointer(this.scratch, s.qfull).pointer(this.scratch, s.k).pointer(this.scratch, s.v)
                 .pointer(this.arena, layer.qNorm.offset).pointer(this.arena, layer.kNorm.offset).pointer(this.scratch, s.q)
                 .pointer(this.scratch, s.qgate).pointer(this.kCache, attnIndex * layerBytes).pointer(this.vCache, attnIndex * layerBytes)
                 .pointer(this.scratch, s.step).u32(c.nHead).u32(c.nHeadKv).u32(hd).u32(c.ropeDim).f32(c.ropeBase).f32(c.rmsEps)
                 .u32(this.maxCtx), [c.nHead + c.nHeadKv])
     } else {
+        if (this.kvBytes != 4) {
+            qwen4Error = "an f16 or FP8 KV cache needs a head size of 256"
+            return false
+        }
         ok = ok && backend.launch("qwen4_qgate_split",
             kernelArgs().pointer(this.scratch, s.qfull).pointer(this.scratch, s.q).pointer(this.scratch, s.qgate).u32(hd).u32(c.nHead), [hd * c.nHead])
         ok = ok && opRmsNorm(backend, this.scratch, s.q, this.arena, layer.qNorm.offset, this.scratch, s.q, hd, c.rmsEps, c.nHead)
@@ -1105,13 +1128,13 @@ private fun Qwen4Model.attention(var backend: Backend, layer: Qwen4Layer, attnIn
     }
     val scale = f64ToF32(1.0 / sqrt(f64FromInt(hd)))
     if (c.compressRatio == 0) {
-        ok = ok && backend.launch("qwen4_attention_step",
+        ok = ok && backend.launch("qwen4_attention_step${this.kvSuffix}",
             kernelArgs().pointer(this.scratch, s.q).pointer(this.kCache, attnIndex * layerBytes).pointer(this.vCache, attnIndex * layerBytes)
                 .pointer(this.scratch, s.att).pointer(this.scratch, s.step).u32(c.nHead).u32(c.nHeadKv).u32(hd).u32(this.maxCtx)
                 .f32(scale), [c.nHead])
     } else {
         ok = ok && this.select(backend, layer, attnIndex)
-        ok = ok && backend.launch("qwen4_attention_sel",
+        ok = ok && backend.launch("qwen4_attention_sel${this.kvSuffix}",
             kernelArgs().pointer(this.scratch, s.q).pointer(this.kCache, attnIndex * layerBytes).pointer(this.vCache, attnIndex * layerBytes)
                 .pointer(this.scratch, s.att).pointer(this.scratch, s.step).pointer(this.idxCache, this.idx.sel)
                 .u32(c.nHead).u32(c.nHeadKv).u32(hd).u32(this.maxCtx).f32(scale), [c.nHead])
@@ -1429,7 +1452,7 @@ private fun Qwen4Model.attentionB(var backend: Backend, layer: Qwen4Layer, attnI
     val b = this.b
     val hd = c.headDim
     val qDim = c.nHead * hd
-    val layerBytes = c.nHeadKv * this.maxCtx * hd * 4
+    val layerBytes = c.nHeadKv * this.maxCtx * hd * this.kvBytes
     // q (with its gate), k and v of a token side by side in b.qkv
     var ok = this.mmPair(backend, layer.wq, layer.wk, b.mixed, c.nEmbd, b.qkv, b.qkvStride, T)
     ok = ok && this.mm(backend, layer.wv, b.mixed, c.nEmbd, b.qkv + (layer.wq.rows + layer.wk.rows) * 4, b.qkvStride, T)
@@ -1437,7 +1460,7 @@ private fun Qwen4Model.attentionB(var backend: Backend, layer: Qwen4Layer, attnI
         qwen4Error = "the batched attention needs a head size of 256"
         return false
     }
-    ok = ok && backend.launch("qwen4_attn_prep_b",
+    ok = ok && backend.launch("qwen4_attn_prep_b${this.kvSuffix}",
         kernelArgs().pointer(this.bscratch, b.qkv).pointer(this.bscratch, b.qkv + layer.wq.rows * 4)
             .pointer(this.bscratch, b.qkv + (layer.wq.rows + layer.wk.rows) * 4)
             .pointer(this.arena, layer.qNorm.offset).pointer(this.arena, layer.kNorm.offset).pointer(this.bscratch, b.q)
@@ -1449,7 +1472,7 @@ private fun Qwen4Model.attentionB(var backend: Backend, layer: Qwen4Layer, attnI
         ok = ok && this.selectB(backend, layer, attnIndex, T)
         useSel = 1
     }
-    ok = ok && backend.launch("qwen4_attention_sel_b",
+    ok = ok && backend.launch("qwen4_attention_sel_b${this.kvSuffix}",
         kernelArgs().pointer(this.bscratch, b.q).pointer(this.kCache, attnIndex * layerBytes).pointer(this.vCache, attnIndex * layerBytes)
             .pointer(this.bscratch, b.att).pointer(this.bscratch, b.step).pointer(this.bscratch, b.sel)
             .u32(c.nHead).u32(c.nHeadKv).u32(hd).u32(this.maxCtx).f32(f64ToF32(1.0 / sqrt(f64FromInt(hd)))).u32(qDim).u32(b.selStride)

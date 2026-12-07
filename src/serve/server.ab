@@ -23,6 +23,7 @@ import "../model/speculate.ab"
 import "../model/inkling_prefill.ab"
 import "../tokenizer/tokenizer.ab"
 import "../cli/generate.ab"
+import "../cli/sampler.ab"
 import "../cli/chat.ab"
 import "template.ab"
 import "outparse.ab"
@@ -805,16 +806,68 @@ private fun serveQwen4Chat(platform: Platform, var backend: Backend, var model: 
     val prefillDone = monotonicNanoseconds()
     var parser = qwen4OutputParser(markers[0], markers[1], markers[2], tools, request.effort)
     val events: array<ServeEvent> = []
-    var count = 0
-    val decoded = qwen4Decode(model, backend, prefilled.first, maxTokens, stops, drafts, { token ->
-        if (run.firstRaw == 0) run.firstRaw = monotonicNanoseconds()
-        count += 1
-        if ((count & 15) == 0) queue.pump(0)
-        parser.feed(token, tokenizer.decodePiece(token), events)
-        for (event in events) run.handle(event)
-        events.clear()
-        !run.cancel
-    })
+    // the sequence so far (prompt and reply tokens), and where the open tool call began in it
+    val seq: array<int> = []
+    for (token in tokens) seq.append(token)
+    var callAt = -1
+    var repair: string? = null
+    var repairs = 0
+    var generated = 0
+    // temperature > 0 samples (without MTP drafting); otherwise greedy
+    var seed = if (request.seed != 0) request.seed else monotonicNanoseconds() % 2147483646
+    var first = prefilled.first
+    var firstRow = prefilled.row
+    var decoded = Qwen4Decoded(0, false, true, 0, 0)
+    var drafted = 0
+    var accepted = 0
+    while (true) {
+        repair = null
+        val budget = maxTokens - generated
+        if (budget <= 0) break
+        decoded = qwen4Decode(model, backend, first, budget, stops, drafts, { token ->
+            if (run.firstRaw == 0) run.firstRaw = monotonicNanoseconds()
+            if (token == markers[1]) callAt = seq.size
+            seq.append(token)
+            if ((seq.size & 15) == 0) queue.pump(0)
+            parser.feed(token, tokenizer.decodePiece(token), events)
+            for (event in events) {
+                if (repair == null && event.kind == 3 && repairs < 4 && callAt >= 0) {
+                    val fix = qwen4ToolRepair(tools, event.name, event.arguments, parser.call)
+                    if (fix != null) {
+                        repair = fix
+                        continue
+                    }
+                }
+                if (repair == null) run.handle(event)
+            }
+            events.clear()
+            repair == null && !run.cancel
+        }, if (request.temperature > 0.0) request.temperature else 0.0, request.topP, seed, firstRow)
+        seed = seed + 1
+        generated += decoded.generated
+        drafted += decoded.drafted
+        accepted += decoded.accepted
+        val fix = repair
+        if (!decoded.ok || fix == null || run.cancel) break
+        // back up to the call's <tool_call> and force its text up to the missing parameter
+        repairs += 1
+        val resumed: array<int> = []
+        for (i in 0..callAt) resumed.append(seq[i])
+        for (id in tokenizer.encode(fix, false, false)) resumed.append(id)
+        if (context - resumed.size < 16) break
+        val again = qwen4Prefill(model, backend, resumed, false)
+        if (again == null) {
+            decoded = Qwen4Decoded(generated, false, false, drafted, accepted)
+            break
+        }
+        seq.clear()
+        for (token in resumed) seq.append(token)
+        parser.resumeCall(fix)
+        first = again.first
+        firstRow = again.row
+    }
+    if (repairs > 0) eprintln("[serve] completed $repairs tool calls missing a required parameter, id $id")
+    decoded = Qwen4Decoded(generated, decoded.stopped, decoded.ok, drafted, accepted)
     parser.finish(events)
     for (event in events) run.handle(event)
     if (!decoded.ok) {

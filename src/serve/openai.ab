@@ -2,6 +2,7 @@
 // JSON of responses and streaming chunks.
 import "abla/text"
 import "abla/json"
+import "abla/float/text"
 import "template.ab"
 
 class ServeRequest(
@@ -13,7 +14,11 @@ class ServeRequest(
     val maxTokens: int,          // 0 when absent
     val stop: array<string>,
     val effort: string,
-    val toolChoiceNone: bool
+    val toolChoiceNone: bool,
+    // sampling: temperature < 0 when absent (the server decodes greedily then), top_p, and the seed (0 absent)
+    val temperature: f64 = -1.0,
+    val topP: f64 = 1.0,
+    val seed: int = 0
 )
 
 private fun contentOf(value: Json, var parts: array<string>): string {
@@ -76,8 +81,12 @@ fun serveParseRequest(body: string, var errors: array<string>): ServeRequest? {
     val effort = if (root.get("reasoning_effort").isString()) root.getString("reasoning_effort")
         else if (root.get("reasoning_effort").isNumber()) jsonStringify(root.get("reasoning_effort")) else ""
     val includeUsage = root.get("stream_options").isObject() && root.get("stream_options").get("include_usage").asBoolean()
+    val temperature = if (root.get("temperature").isNumber()) f64Parse(root.get("temperature").asNumber().text) else -1.0
+    val topP = if (root.get("top_p").isNumber()) f64Parse(root.get("top_p").asNumber().text) else 1.0
+    val seed = if (root.get("seed").isNumber()) root.get("seed").asInt() else 0
     ServeRequest(root.getString("model"), messages, tools, root.get("stream").asBoolean(), includeUsage, maxTokens, stop, effort,
-        root.get("tool_choice").isString() && root.getString("tool_choice") == "none")
+        root.get("tool_choice").isString() && root.getString("tool_choice") == "none", temperature,
+        if (topP > 0.0 && topP <= 1.0) topP else 1.0, seed)
 }
 
 fun serveErrorBody(message: string, kind: string, code: string): string = jsonStringify(jsonObject(["error"],

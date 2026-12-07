@@ -4,8 +4,10 @@
 import "abla/text"
 import "../backend/backend.ab"
 import "qwen4.ab"
+import "../cli/sampler.ab"
 
-class Qwen4Prefilled(val reused: int, val first: int)
+// `row`: the batch row holding the last prompt token's logits (Qwen4Model.readBatchLogits), for sampling the first token
+class Qwen4Prefilled(val reused: int, val first: int, val row: int)
 
 private fun qwen4CommonPrefix(a: array<int>, b: array<int>): int {
     var n = 0
@@ -18,7 +20,7 @@ private fun qwen4CommonPrefix(a: array<int>, b: array<int>): int {
  * the checkpoint's when they do, else nothing. The last prompt token is always processed (its logits pick the first
  * reply token), and the state after the prompt becomes the new checkpoint. Null on failure (qwen4LastError).
  */
-fun qwen4Prefill(var model: Qwen4Model, var backend: Backend, prompt: array<int>): Qwen4Prefilled? {
+fun qwen4Prefill(var model: Qwen4Model, var backend: Backend, prompt: array<int>, checkpoint: bool = true): Qwen4Prefilled? {
     if (prompt.size == 0) return null
     var keep = qwen4CommonPrefix(model.tokens, prompt)
     if (keep > prompt.size - 1) keep = prompt.size - 1
@@ -45,8 +47,8 @@ fun qwen4Prefill(var model: Qwen4Model, var backend: Backend, prompt: array<int>
     }
     val first = model.argmaxBatch(backend, last - 1)
     if (first < 0) return null
-    if (!model.saveCheckpoint(backend)) return null
-    Qwen4Prefilled(keep, first)
+    if (checkpoint && !model.saveCheckpoint(backend)) return null
+    Qwen4Prefilled(keep, first, last - 1)
 }
 
 class Qwen4Decoded(val generated: int, val stopped: bool, val ok: bool, val drafted: int, val accepted: int)
@@ -57,8 +59,15 @@ class Qwen4Decoded(val generated: int, val stopped: bool, val ok: bool, val draf
  * the verified prefix; the output is the same either way.
  */
 fun qwen4Decode(var model: Qwen4Model, var backend: Backend, first: int, maxTokens: int, stops: array<int>, drafts: int,
-    var emit: FnMut(int) -> bool): Qwen4Decoded {
+    var emit: FnMut(int) -> bool, temperature: f64 = 0.0, topP: f64 = 1.0, seed: int = 1, firstRow: int = -1): Qwen4Decoded {
+    // temperature > 0: each token sampled (the first from batch row `firstRow` when given), without MTP drafting
+    val sampling = temperature > 0.0
+    var sampler = tokenSampler(if (sampling) temperature else 1.0, topP, seed)
     var current = first
+    if (sampling && firstRow >= 0) {
+        val logits = model.readBatchLogits(backend, firstRow) ?? return Qwen4Decoded(0, false, false, 0, 0)
+        current = sampler.choose(logits)
+    }
     var generated = 0
     var drafted = 0
     var accepted = 0
@@ -72,9 +81,14 @@ fun qwen4Decode(var model: Qwen4Model, var backend: Backend, first: int, maxToke
         val p = model.tokens.size
         val room = model.maxCtx - p - 1
         if (room < 1) break
-        if (model.mtp == null || drafts < 1) {
+        if (model.mtp == null || drafts < 1 || sampling) {
             if (!model.forward(backend, current, p)) return Qwen4Decoded(generated, false, false, drafted, accepted)
-            current = model.argmax(backend)
+            if (sampling) {
+                val logits = model.readLogits(backend) ?? return Qwen4Decoded(generated, false, false, drafted, accepted)
+                current = sampler.choose(logits)
+            } else {
+                current = model.argmax(backend)
+            }
             continue
         }
         var k = if (room - 1 < drafts) room - 1 else drafts

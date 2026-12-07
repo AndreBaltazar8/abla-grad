@@ -236,3 +236,44 @@ private fun Qwen4OutputParser.finishCall(var events: array<ServeEvent>): void {
     }
     events.append(ServeEvent(3, "", name, jsonStringify(jsonObject(keys, values))))
 }
+
+// ---- tool-call repair ----
+
+/**
+ * The text to force after <tool_call> when a finished call left out a required parameter of its tool (top-level
+ * `required` of the tool's parameters): the call as written up to its last complete parameter, then
+ * "<parameter=MISSING>\n" for the model to continue with the value. Null when nothing required is missing.
+ */
+fun qwen4ToolRepair(tools: array<Json>, name: string, arguments: string, raw: string): string? {
+    val parsed = jsonParse(arguments)
+    if (!parsed.succeeded || !parsed.value.isObject()) return null
+    for (tool in tools) {
+        val fn = if (tool.has("function")) tool.get("function") else tool
+        if (fn.getString("name") != name || !fn.has("parameters")) continue
+        val required = fn.get("parameters").get("required")
+        if (!required.isArray()) return null
+        for (property in required.values) {
+            if (!property.isString() || parsed.value.has(property.asString())) continue
+            val last = raw.lastIndexOf("</parameter>")
+            var prefix = ""
+            if (last >= 0) {
+                prefix = raw.slice(0, last + 12) + "\n"
+            } else {
+                val open = raw.indexOf("<function=")
+                val close = if (open >= 0) raw.indexOf(">", open) else -1
+                if (close < 0) return null
+                prefix = raw.slice(0, close + 1) + "\n"
+            }
+            return prefix + "<parameter=${property.asString()}>\n"
+        }
+        return null
+    }
+    null
+}
+
+/** Resumes the parser inside a call whose text so far is `prefix` (what follows <tool_call>). */
+fun Qwen4OutputParser.resumeCall(prefix: string): void {
+    this.thinking = false
+    this.inCall = true
+    this.call = prefix
+}

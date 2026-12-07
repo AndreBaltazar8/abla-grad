@@ -869,6 +869,9 @@ private val cudaQwen4BatchKernels = [
     CudaKernelSpec("qwen4_attention_sel_b", kernelQwen4AttnBatch, 1, 256, [q4P, q4P, q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4F, q4U, q4U, q4U],
         { args, problem -> q4T(problem[1]) && args.words[6] == problem[0] && args.words[7] > 0 && args.words[6] % args.words[7] == 0 && args.words[8] <= 256 }, 2)
 ]
+private fun qwen4KvKernel(name: string): bool =
+    name == "qwen4_attn_prep" || name == "qwen4_attention_step" || name == "qwen4_attention_sel" || name == "qwen4_attn_prep_b" ||
+        name == "qwen4_attention_sel_b"
 private val cudaQwen4Kernels = [
     CudaKernelSpec("qwen4_mv_pair_silu_q8r", kernelQwen4, 2, 256, [q4P, q4P, q4P, q4P, q4U, q4U], q4PairShape),
     CudaKernelSpec("qwen4_mv_pair_silu_bf16", kernelQwen4, 2, 256, [q4P, q4P, q4P, q4P, q4U, q4U], q4PairShape),
@@ -1291,6 +1294,18 @@ private fun cudaKernelSpec(name: string): CudaKernelSpec? {
     for (spec in cudaKernels) if (spec.name == name) return spec
     for (spec in cudaQwen4Kernels) if (spec.name == name) return spec
     for (spec in cudaQwen4BatchKernels) if (spec.name == name) return spec
+    // a Qwen4 attention kernel with a 16-bit or FP8 KV cache: the same source under the KV layout's define, its entry
+    // renamed (`NAME_kvf16`, `NAME_kvfp8`)
+    for (suffix in ["_kvf16", "_kvfp8"]) {
+        if (!name.endsWith(suffix)) continue
+        val base = name.slice(0, name.size - suffix.size)
+        val define = if (suffix == "_kvf16") "#define INKLING_HALF_KV\n" else "#define INKLING_FP8_KV\n"
+        for (list in [cudaQwen4Kernels, cudaQwen4BatchKernels]) for (spec in list) {
+            if (spec.name != base || !qwen4KvKernel(base)) continue
+            return CudaKernelSpec(name, define + "#define $base $name\n" + spec.source, spec.itemsPerBlock, spec.blockX, spec.argumentKinds,
+                spec.validate, spec.problemDimensions, spec.nullablePointer)
+        }
+    }
     for (spec in cudaPrefillKernels) if (spec.name == name) return spec
     for (spec in cudaDsparkKernels) if (spec.name == name) return spec
     for (spec in cudaRingKernels) if (spec.name == name) return spec

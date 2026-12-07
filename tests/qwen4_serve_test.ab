@@ -1,0 +1,75 @@
+// The Qwen4 server's chat template, reply parser and tool-call repair (src/serve/qwen4_template.ab), without a model.
+import "abla/io"
+import "abla/json"
+import "abla/text"
+import "../src/serve/template.ab"
+import "../src/serve/outparse.ab"
+import "../src/serve/qwen4_template.ab"
+
+private fun fail(message: string): int {
+    println("qwen4 serve test FAILED: $message")
+    1
+}
+
+private fun tools(): array<Json> {
+    val out: array<Json> = []
+    val parsed = jsonParse("[{\"type\":\"function\",\"function\":{\"name\":\"write\",\"description\":\"Write a file\",\"parameters\":{\"type\":\"object\"," +
+        "\"properties\":{\"filePath\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"}},\"required\":[\"filePath\",\"content\"]}}}]")
+    for (tool in parsed.value.values) out.append(tool)
+    out
+}
+
+fun main: int {
+    // the template, with a tool, a reasoning assistant turn that calls it, and the tool's result
+    val messages = [
+        ServeMessage("user", "hi", true, [], "", [], "", ""),
+        ServeMessage("assistant", "", true, [], " plan ", [ServeToolCall("c1", "write", "{\"filePath\":\"/a\",\"count\":2}")], "", ""),
+        ServeMessage("tool", "ok", true, [], "", [], "", "c1")
+    ]
+    val errors: array<string> = []
+    val text = qwen4RenderPrompt(messages, tools(), "low", errors)
+    val want = "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n" +
+        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n" +
+        "{\"type\": \"function\", \"function\": {\"name\": \"write\", \"description\": \"Write a file\", \"parameters\": {\"type\": \"object\", " +
+        "\"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"count\": {\"type\": \"integer\"}}, " +
+        "\"required\": [\"filePath\", \"content\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n" +
+        "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n" +
+        "<|im_start|>user\nhi<|im_end|>\n" +
+        "<|im_start|>assistant\n<think>plan</think><tool_call>\n<function=write>\n<parameter=filePath>\n/a\n</parameter>\n<parameter=count>\n2\n</parameter>\n" +
+        "</function>\n</tool_call><|im_end|>\n" +
+        "<|im_start|>tool\nok\n<|im_end|>\n<|im_start|>assistant\n<think>"
+    if (text != want) return fail("the rendered prompt differs:\n$text")
+    if (qwen4RenderPrompt(messages, [], "none", errors).endsWith("<think></think>") == false) return fail("effort none does not close <think>")
+
+    // the reply: reasoning, then an answer, then a call missing a required parameter, with a typed integer
+    var parser = qwen4OutputParser(1, 2, 3, tools(), "high")
+    val events: array<ServeEvent> = []
+    parser.feed(10, "I think", events)
+    parser.feed(1, "</think>", events)
+    parser.feed(11, "Sure.", events)
+    parser.feed(2, "<tool_call>", events)
+    parser.feed(12, "\n<function=write>\n<parameter=filePath>\n/b\n</parameter>\n<parameter=count>\n7\n</parameter>\n</function>\n", events)
+    parser.feed(3, "</tool_call>", events)
+    parser.finish(events)
+    if (events.size != 3) return fail("expected 3 events, got ${events.size}")
+    if (events[0].kind != 1 || events[0].text != "I think") return fail("the reasoning event is wrong")
+    if (events[1].kind != 2 || events[1].text != "Sure.") return fail("the answer event is wrong")
+    if (events[2].kind != 3 || events[2].name != "write" || events[2].arguments != "{\"filePath\":\"/b\",\"count\":7}") {
+        return fail("the call event is wrong: ${events[2].name} ${events[2].arguments}")
+    }
+
+    // the repair resumes after the last complete parameter at the missing required one
+    val fix = qwen4ToolRepair(tools(), "write", events[2].arguments, parser.call) ?? return fail("no repair for a missing required parameter")
+    if (fix != "\n<function=write>\n<parameter=filePath>\n/b\n</parameter>\n<parameter=count>\n7\n</parameter>\n<parameter=content>\n") {
+        return fail("the repair prefix is wrong: $fix")
+    }
+    if (qwen4ToolRepair(tools(), "write", "{\"filePath\":\"/b\",\"content\":\"x\"}", parser.call) != null) return fail("a complete call was repaired")
+    // a resumed call finishes into one complete event
+    parser.resumeCall(fix)
+    val more: array<ServeEvent> = []
+    parser.feed(13, "hello\n</parameter>\n</function>\n", more)
+    parser.feed(3, "</tool_call>", more)
+    if (more.size != 1 || more[0].arguments != "{\"filePath\":\"/b\",\"count\":7,\"content\":\"hello\"}") return fail("the resumed call is wrong")
+    println("qwen4 serve test passed")
+    0
+}
