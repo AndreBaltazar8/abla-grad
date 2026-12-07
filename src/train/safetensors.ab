@@ -348,3 +348,7 @@ trusted fun hfSaveLike(var backend: Backend, src: string, out: string, mapper: F
     }
     true
 }
+
+// Writes the model as a checkpoint like `src` (the one it was loaded from) into `out`.
+fun TrainModel.saveHf(var backend: Backend, src: string, out: string, mapper: FileMapper): bool =
+    hfSaveLike(backend, src, out, mapper, this.params, hfSlots(this))

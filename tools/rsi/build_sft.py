@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--count", type=int, default=64)
     ap.add_argument("--vocab", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--template-kwargs", default="{}", help='chat template options, e.g. {"enable_thinking": false}')
     a = ap.parse_args()
     random.seed(a.seed)
     rows, masks = [], []
@@ -49,8 +50,8 @@ def main():
     skipped = 0
     for line in open(a.paths[1]):
         ex = json.loads(line)
-        prompt = tok.apply_chat_template(ex["messages"], add_generation_prompt=True, tokenize=True)
-        if isinstance(prompt, dict):
+        prompt = tok.apply_chat_template(ex["messages"], add_generation_prompt=True, tokenize=True, **json.loads(a.template_kwargs))
+        if hasattr(prompt, "keys"):
             prompt = prompt["input_ids"]
         completion = tok.encode(ex["completion"], add_special_tokens=False) + [eos]
         if len(prompt) + len(completion) > a.len:

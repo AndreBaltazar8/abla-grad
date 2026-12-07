@@ -195,8 +195,10 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
     }
     if (steps > 1) eprintln("train: ${f64FromInt(total) / 1000000.0 / f64FromInt(steps - 1)} ms a step after the first")
     if (savePath != "") {
-        if (!model.save(backend, savePath)) {
-            println("train: ${trainLastError()}")
+        // a Hugging Face checkpoint saves as one (a directory like its source), a weight file as a weight file
+        val saved = if (hf) model.saveHf(backend, initPath, savePath, mapper) else model.save(backend, savePath)
+        if (!saved) {
+            println("train: ${if (hf) hfLastError() else trainLastError()}")
             return 1
         }
         eprintln("train: saved $savePath")
