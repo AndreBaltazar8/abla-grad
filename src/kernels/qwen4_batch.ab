@@ -22,9 +22,37 @@ static __device__ __forceinline__ void q4_mm(const unsigned char *w, const float
     if (row < rows) {
         const unsigned char *r = w + row * q4_row_bytes<TYPE>(cols);
         for (unsigned ch = t0; ch < cols / V; ch += TPR) {
+            // the chunk's weights decoded once, then dotted with each token's x (same order of operations as q4_chunk)
+            const uint4 q = *reinterpret_cast<const uint4 *>(r + static_cast<unsigned long long>(ch) * 16);
+            float wv[V];
+            if (TYPE == 0) {
+                const unsigned words[4] = {q.x, q.y, q.z, q.w};
+                #pragma unroll
+                for (unsigned k = 0; k < 16; ++k) wv[k] = q4_i8(words[k / 4], k % 4);
+            } else if (TYPE == 1) {
+                const unsigned words[4] = {q.x, q.y, q.z, q.w};
+                #pragma unroll
+                for (unsigned k = 0; k < 8; ++k) wv[k] = (k % 2) ? q4_bf16_hi(words[k / 2]) : q4_bf16_lo(words[k / 2]);
+            } else {
+                wv[0] = __uint_as_float(q.x); wv[1] = __uint_as_float(q.y); wv[2] = __uint_as_float(q.z); wv[3] = __uint_as_float(q.w);
+            }
+            const float scale = TYPE == 0 ? q4_half(r + cols + (ch / 2) * 2) : 1.0f;
             #pragma unroll
-            for (unsigned t = 0; t < Q4_MAXT; ++t)
-                if (t < T) sums[t] += q4_chunk<TYPE>(r, cols, ch, x + static_cast<unsigned long long>(t) * xStride);
+            for (unsigned t = 0; t < Q4_MAXT; ++t) {
+                if (t < T) {
+                    const float4 *xv = reinterpret_cast<const float4 *>(x + static_cast<unsigned long long>(t) * xStride + static_cast<unsigned long long>(ch) * V);
+                    float part = 0.0f;
+                    #pragma unroll
+                    for (unsigned k = 0; k < V / 4; ++k) {
+                        const float4 a4 = xv[k];
+                        part = fmaf(wv[4 * k], a4.x, part);
+                        part = fmaf(wv[4 * k + 1], a4.y, part);
+                        part = fmaf(wv[4 * k + 2], a4.z, part);
+                        part = fmaf(wv[4 * k + 3], a4.w, part);
+                    }
+                    sums[t] += TYPE == 0 ? part * scale : part;
+                }
+            }
         }
     }
     #pragma unroll
@@ -422,6 +450,32 @@ extern "C" __global__ void qwen4_idx_select_b(const float *scores, unsigned *sel
     const unsigned tail = (pos + 1) % ratio;
     if (t < tail) sel[1 + budget * ratio + t] = pos - t;
     if (t == 0) sel[0] = budget * ratio + tail;
+}
+
+// The greedy token of each of T rows of n logits (lowest index on ties), in three launches: clear, a 64-block atomic
+// max per row over (orderable value, ~index) pairs, and the unpack into ids.
+extern "C" __global__ void qwen4_argmax_clear(unsigned long long *best, unsigned T) {
+    if (threadIdx.x < T) best[threadIdx.x] = 0ull;
+}
+
+extern "C" __global__ void qwen4_argmax_part(const float *x, unsigned n, unsigned long long *best) {
+    const float *row = x + static_cast<unsigned long long>(blockIdx.y) * n;
+    unsigned long long mine = 0ull;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const unsigned bits = __float_as_uint(row[i]);
+        const unsigned ordered = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+        const unsigned long long key = (static_cast<unsigned long long>(ordered) << 32) | (0xffffffffu - i);
+        if (key > mine) mine = key;
+    }
+    for (unsigned width = 16; width; width /= 2) {
+        const unsigned long long other = __shfl_xor_sync(0xffffffffu, mine, width);
+        if (other > mine) mine = other;
+    }
+    if (threadIdx.x % 32 == 0) atomicMax(best + blockIdx.y, mine);
+}
+
+extern "C" __global__ void qwen4_argmax_ids(const unsigned long long *best, unsigned *ids, unsigned T) {
+    if (threadIdx.x < T) ids[threadIdx.x] = 0xffffffffu - static_cast<unsigned>(best[threadIdx.x] & 0xffffffffull);
 }
 
 // The MTP block's input per stream: out[t][c] = [e[t] ; h[t][c]] (2n values), e and h already normed.

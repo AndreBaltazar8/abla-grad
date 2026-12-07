@@ -403,9 +403,11 @@ private fun qwen4GenerateMtp(platform: Platform, var model: Qwen4Model, var back
         var a = 0
         while (a < k && batch[a + 1] == predicted[a]) a += 1
         if (!model.accept(backend, a + 1, batch.size)) return generateError("${qwen4LastError()} (${platform.lastError()})")
+        // the first draft already ran the head at p on [current, carried-over h]: catch up on the accepted drafts
         val kept: array<int> = []
-        for (i in 0..a) kept.append(batch[i])
-        if (!model.mtpCatchUp(backend, kept, p)) return generateError("${qwen4LastError()} (${platform.lastError()})")
+        for (i in 1..a) kept.append(batch[i])
+        val caught = if (k > 0) model.mtpCatchUpAfterDraft(backend, kept, p + 1) else model.mtpCatchUp(backend, [current], p)
+        if (!caught) return generateError("${qwen4LastError()} (${platform.lastError()})")
         drafted += k
         accepted += a
         rounds += 1

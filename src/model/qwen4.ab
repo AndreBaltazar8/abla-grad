@@ -421,7 +421,7 @@ class Qwen4BatchScratch(
     val shGU: int, val shAct: int, val shDown: int, val logits: int, val score: int, val scoreStride: int, val sel: int, val selStride: int,
     val xq: int, val xd: int,
     // the MTP block: its h rows, the carried-over h of the last caught-up position, normed embeddings, per-stream inputs
-    val mtpH: int, val mtpPending: int, val mtpE: int, val mtpEh: int,
+    val mtpH: int, val mtpPending: int, val mtpE: int, val mtpEh: int, val best: int,
     val total: int
 )
 
@@ -491,9 +491,10 @@ private fun batchScratchFor(config: Qwen4Config, maxCtx: int): Qwen4BatchScratch
     val mtpPending = cursor.take(wide)
     val mtpE = cursor.take(T * n)
     val mtpEh = cursor.take(T * wide * 2)
+    val best = cursor.take(2 * T)
     Qwen4BatchScratch(res, xn, lo, loStride, mixed, blockOut, emb, ple, step, pleKey, pleValue, pleKeyN, pleQueryN, pleGated, pleNorm,
         qkv, qkvStride, q, qgate, att, idxQ, idxK, qkvz, qkvzStride, qkvzLayer, conv, ba, baLayer, o, router, routerStride, ids, weights, actE, downE,
-        shGU, shAct, shDown, logits, score, scoreStride, sel, selStride, xq, xd, mtpH, mtpPending, mtpE, mtpEh, cursor.at)
+        shGU, shAct, shDown, logits, score, scoreStride, sel, selStride, xq, xd, mtpH, mtpPending, mtpE, mtpEh, best, cursor.at)
 }
 
 // The QSA indexer's device memory, per attention layer an f16 raw key per position and an f16 pooled key per block,
@@ -1617,11 +1618,9 @@ trusted fun Qwen4Model.verify(var backend: Backend, tokens: array<int>): array<i
     if (!this.forwardBatch(backend, tokens, 0)) return null
     val T = tokens.size
     val vocabBytes = this.config.nVocab * 4
-    for (t in 0 until T) {
-        if (!opArgmax(backend, this.bscratch, this.b.logits + t * vocabBytes, this.config.nVocab, this.bscratch, this.b.ids + t * 4)) {
-            qwen4Error = "the argmax launch failed"
-            return null
-        }
+    if (!this.argmaxRows(backend, T)) {
+        qwen4Error = "the argmax launch failed"
+        return null
     }
     val cells = nativeByteBuffer(T * 4 + 8)
     val ok = backend.download(this.bscratch, this.b.ids, nativePointerAddress(cells.address), T * 4)
@@ -1777,6 +1776,7 @@ private val QWEN4_KEY_DRAFT_FIRST = 1
 private val QWEN4_KEY_DRAFT_NEXT = 2
 private val QWEN4_KEY_CATCH_UP = 3
 private val QWEN4_KEY_ACCEPT = 4
+private val QWEN4_KEY_CATCH_UP_DRAFTED = 5
 
 // A speculation step by key (kind * 16 + token count): eager the first time, then recorded and replayed. Its host
 // inputs (embeddings, step) are uploaded before.
@@ -1817,6 +1817,12 @@ private fun Qwen4Model.runKeyed(var backend: Backend, key: int): bool {
     val b = this.b
     val wide = c.hc * c.nEmbd
     if (kind == QWEN4_KEY_ACCEPT) return this.acceptRun(backend, n)
+    if (kind == QWEN4_KEY_CATCH_UP_DRAFTED) {
+        var ok = true
+        for (t in 0 until n) ok = ok && opCopy(backend, this.bscratch, b.res + t * wide * 4, this.bscratch, b.mtpH + t * wide * 4, wide)
+        ok = ok && opCopy(backend, this.bscratch, b.res + n * wide * 4, this.bscratch, b.mtpPending, wide)
+        return if (n == 0) ok else ok && this.mtpRun(backend, n, false)
+    }
     if (kind == QWEN4_KEY_CATCH_UP) {
         var ok = opCopy(backend, this.bscratch, b.mtpPending, this.bscratch, b.mtpH, wide)
         for (t in 1 until n) ok = ok && opCopy(backend, this.bscratch, b.res + (t - 1) * wide * 4, this.bscratch, b.mtpH + t * wide * 4, wide)
@@ -1826,5 +1832,21 @@ private fun Qwen4Model.runKeyed(var backend: Backend, key: int): bool {
     // a draft: h from the carried-over row or the block's own last residual, then logits and their argmax
     var ok = opCopy(backend, this.bscratch, if (kind == QWEN4_KEY_DRAFT_FIRST) b.mtpPending else b.res, this.bscratch, b.mtpH, wide)
     ok = ok && this.mtpRun(backend, 1, true)
-    ok && opArgmax(backend, this.bscratch, b.logits, c.nVocab, this.bscratch, b.ids)
+    ok && this.argmaxRows(backend, 1)
+}
+
+// b.ids[t] = the greedy token of b.logits row t, for t < T.
+private fun Qwen4Model.argmaxRows(var backend: Backend, T: int): bool {
+    val b = this.b
+    backend.launch("qwen4_argmax_clear", kernelArgs().pointer(this.bscratch, b.best).u32(T), [1]) &&
+        backend.launch("qwen4_argmax_part", kernelArgs().pointer(this.bscratch, b.logits).u32(this.config.nVocab).pointer(this.bscratch, b.best),
+            [64 * 256, T]) &&
+        backend.launch("qwen4_argmax_ids", kernelArgs().pointer(this.bscratch, b.best).pointer(this.bscratch, b.ids).u32(T), [1])
+}
+
+// After a round whose first draft ran the head at `pos` on [current, carried-over h]: catches the head up on the `a`
+// accepted drafts at pos + 1.. (paired with the verification's residuals), and carries over the residual after them.
+fun Qwen4Model.mtpCatchUpAfterDraft(var backend: Backend, drafts: array<int>, pos: int): bool {
+    if (drafts.size > 0 && !this.uploadEmb(backend, drafts, pos)) return false
+    this.keyed(backend, QWEN4_KEY_CATCH_UP_DRAFTED * 16 + drafts.size)
 }
