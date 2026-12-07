@@ -6,6 +6,7 @@
 // and a launch name only these kernels have fails loudly there, as any other missing name does.
 import "../../../backend/backend.ab"
 import "../registry.ab"
+import "attention.ab"
 import "grouped.ab"
 import "matmul.ab"
 
@@ -46,6 +47,15 @@ private val metalArgsTileGroupedSitu = metalTileArgsWith(metalArgsTileGroupedI8,
 private val metalArgsTileGroupedSituPack = metalTileArgsWith(metalArgsTileGroupedSitu,
     [KERNEL_ARG_POINTER])
 
+// attention_prefill_tc<suffix> (q, k, v, table, out, nHead, nKvHead, window, posPtr, extent, maxCtx, scale, tokens),
+// problem [nHead, ceil(tokens / 32)]; the split ones add splits, partO and partML, problem
+// [nHead, ceil(tokens / 32) * splits].
+private val metalArgsTileAttention = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32, KERNEL_ARG_U32]
+private val metalArgsTileAttentionSplit = metalTileArgsWith(metalArgsTileAttention,
+    [KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER])
+
 // The kinds of `first` followed by those of `more`.
 private fun metalTileArgsWith(first: array<int>, more: array<int>): array<int> {
     val kinds: array<int> = []
@@ -59,6 +69,8 @@ private val metalTileBytesFirst = [1]
 private val metalTileBytesFirstTwo = [1, 1]
 private val metalTileBytesX5 = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]
 private val metalTileBytesI8X5 = [1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1]
+// An attention reads its caches as bytes.
+private val metalTileBytesCaches = [0, 1, 1]
 
 // The CUDA registry's invariants for a dense prefill matmul of rows in whole blocks of `elements` columns
 // (cudaPrefillMatmulShape): even rows, a token tile of 64, and the byte alignments its loads need.
@@ -168,6 +180,33 @@ private fun metalTileGroupedSituPackShape(args: KernelArgs, problem: array<int>)
     metalTileGroupedSituShape(args, problem) && problem[0] % 64 == 0 && args.words[3] % 16 == 0 &&
         args.words[13] % 4 == 0
 
+// cudaPrefillAttentionTcShape: the heads (problem[0]) a multiple of the KV heads, the 32-query tiles of the tokens,
+// q, k and v 16-byte aligned.
+private fun metalTileAttentionShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[5] == problem[0] && args.words[6] > 0 && args.words[5] % args.words[6] == 0 &&
+        args.words[12] > 0 && problem[1] == (args.words[12] + 31) / 32 && args.words[0] % 16 == 0 &&
+        args.words[1] % 16 == 0 && args.words[2] % 16 == 0
+
+// cudaPrefillAttentionGqa3Shape: three query heads a KV head besides, no window.
+private fun metalTileAttentionGqa3Shape(args: KernelArgs, problem: array<int>): bool =
+    metalTileAttentionShape(args, problem) && args.words[5] == 3 * args.words[6] &&
+        args.words[7] == 0
+
+// cudaPrefillAttentionSplitShape: at least one split, the query tiles of each split.
+private fun metalTileAttentionSplitShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[5] == problem[0] && args.words[6] > 0 && args.words[5] % args.words[6] == 0 &&
+        args.words[12] > 0 && args.words[13] > 0 &&
+        problem[1] == (args.words[12] + 31) / 32 * args.words[13] && args.words[0] % 16 == 0 &&
+        args.words[1] % 16 == 0 && args.words[2] % 16 == 0
+
+// 4 SIMD groups for one head's 32-query tile.
+private fun metalTileAttentionGeometry(problem: array<int>): MetalKernelGeometry =
+    metalGroups(problem, 1, 128)
+
+// One KV head's 32-query tile a group (its three heads sequential), the tc kernels' 4 SIMD groups.
+private fun metalTileAttentionGqa3Geometry(problem: array<int>): MetalKernelGeometry =
+    metalGroups(problem, 3, 128)
+
 // A threadgroup of 8 SIMD groups for 64 output rows (problem[0]) by the problem's 64-token tiles along y (for a split,
 // each slice's tiles; for five projections, each 128-row tile is two threadgroups).
 fun metalTileGemmGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 64, 256)
@@ -223,5 +262,34 @@ val metalTileKernelSpecs = [
     metalKernel(metalTileGroupedSituKernel, metalArgsTileGroupedSitu, metalTileGroupedSituShape,
         metalTileSituGeometry, 2, 4, metalTileBytesFirstTwo),
     metalKernel(metalTileGroupedSituPackKernel, metalArgsTileGroupedSituPack,
-        metalTileGroupedSituPackShape, metalTileSituGeometry, 2, 4, metalTileBytesFirstTwo)
+        metalTileGroupedSituPackShape, metalTileSituGeometry, 2, 4, metalTileBytesFirstTwo),
+    // attention.ab
+    metalKernel(metalTileAttentionKernel, metalArgsTileAttention, metalTileAttentionShape,
+        metalTileAttentionGeometry, 2, elementBytes = metalTileBytesCaches),
+    metalKernel(metalTileAttentionRingKernel, metalArgsTileAttention, metalTileAttentionShape,
+        metalTileAttentionGeometry, 2, elementBytes = metalTileBytesCaches),
+    metalKernel(metalTileAttentionF16Kernel, metalArgsTileAttention, metalTileAttentionShape,
+        metalTileAttentionGeometry, 2, elementBytes = metalTileBytesCaches),
+    metalKernel(metalTileAttentionQ8Kernel, metalArgsTileAttention, metalTileAttentionShape,
+        metalTileAttentionGeometry, 2, elementBytes = metalTileBytesCaches),
+    metalKernel(metalTileAttentionRingF16Kernel, metalArgsTileAttention, metalTileAttentionShape,
+        metalTileAttentionGeometry, 2, elementBytes = metalTileBytesCaches),
+    metalKernel(metalTileAttentionQ8Gqa3Kernel, metalArgsTileAttention,
+        metalTileAttentionGqa3Shape, metalTileAttentionGqa3Geometry, 2,
+        elementBytes = metalTileBytesCaches),
+    metalKernel(metalTileAttentionSplitKernel, metalArgsTileAttentionSplit,
+        metalTileAttentionSplitShape, metalTileAttentionGeometry, 2,
+        elementBytes = metalTileBytesCaches),
+    metalKernel(metalTileAttentionSplitRingKernel, metalArgsTileAttentionSplit,
+        metalTileAttentionSplitShape, metalTileAttentionGeometry, 2,
+        elementBytes = metalTileBytesCaches),
+    metalKernel(metalTileAttentionSplitF16Kernel, metalArgsTileAttentionSplit,
+        metalTileAttentionSplitShape, metalTileAttentionGeometry, 2,
+        elementBytes = metalTileBytesCaches),
+    metalKernel(metalTileAttentionSplitQ8Kernel, metalArgsTileAttentionSplit,
+        metalTileAttentionSplitShape, metalTileAttentionGeometry, 2,
+        elementBytes = metalTileBytesCaches),
+    metalKernel(metalTileAttentionSplitRingF16Kernel, metalArgsTileAttentionSplit,
+        metalTileAttentionSplitShape, metalTileAttentionGeometry, 2,
+        elementBytes = metalTileBytesCaches)
 ]

@@ -1,0 +1,224 @@
+// The metal set's prefill KV stores and prefill attention: kv_store_batch_ptr<suffix> against kv_store<suffix> row by
+// row (identical bytes, the sliding rings across a wrap); attention_prefill_rel<suffix>, the tile-intrinsic
+// attention_prefill_tc<suffix>, attention_prefill_tc_q8_gqa3 (bit-identical to attention_prefill_tc_q8) and
+// attention_prefill_tc_split<suffix> merged by attention_prefill_merge against the FP64 reference of
+// attention_cache_support.ab, over f32, f16 and q8 caches and the rings, 33 and 64 tokens (the 32-query tiles),
+// windows and empty splits. Installs the tile specs itself and lives outside the tests/kernels/*_test.ab glob, so
+// only make test-gpu-metal (the branch compiler) builds it.
+import "abla/io"
+import "../../../src/backend/backend.ab"
+import "../../../src/kernels/kv_layout.ab"
+import "../../../src/kernels/metal/registry.ab"
+import "../../../src/kernels/metal/tile/registry.ab"
+import "../device_test_support.ab"
+import "../attention_cache_support.ab"
+import "../support.ab"
+
+private fun prefillRing(suffix: string): bool = suffix == "_ring" || suffix == "_ring_f16"
+
+// The bytes of one cache of `slots` slots of `width` elements in the suffix's format.
+private fun prefillCacheBytes(suffix: string, slots: int, width: int): int {
+    if (suffix == "_q8") return slots * width / 32 * 36
+    if (suffix == "_f16" || suffix == "_ring_f16") return slots * width * 2
+    slots * width * 4
+}
+
+private fun prefillNear(label: string, got: array<f32>, want: array<f64>, relative: f64,
+    absolute: f64): bool {
+    for (i in 0 until want.size) if (!testNear(label, i, got[i], want[i], relative,
+        absolute)) return false
+    true
+}
+
+// out[t][head] of the chunk, testRelativeAttention a token: token t at position firstPos + t over its window.
+private fun prefillReference(q: array<f32>, table: array<f32>, suffix: string, heads: int,
+    kvHeads: int,
+    dim: int, firstPos: int, tokens: int, window: int, extent: int, slots: int,
+    scale: f64): array<f64> {
+    val out: array<f64> = []
+    for (t in 0 until tokens) {
+        val pos = firstPos + t
+        val first = if (window != 0 && pos + 1 > window) pos + 1 - window else 0
+        val qRows: array<f32> = []
+        for (i in 0 until heads * dim) qRows.append(q[t * heads * dim + i])
+        val tRows: array<f32> = []
+        for (i in 0 until heads * (extent + 1)) tRows.append(table[t * heads * (extent + 1) + i])
+        for (x in testRelativeAttention(qRows, tRows, 13, 19, suffix, heads, kvHeads, dim, first,
+            pos,
+            extent, slots, scale)) out.append(x)
+    }
+    out
+}
+
+// kv_store_batch_ptr<suffix> of five rows from posPtr[0] fills the same cache bytes as kv_store<suffix> a row at a
+// time (the rings from two slots before the wrap, so the batch crosses it).
+private fun checkKvPtr(var backend: Backend, suffix: string): bool {
+    val ring = prefillRing(suffix)
+    val kvHeads = 2
+    val dim = 128
+    val width = kvHeads * dim
+    val ctx = if (ring) 4096 else 64
+    val slots = if (ring) INKLING_KV_RING else ctx
+    val pos = if (ring) INKLING_KV_RING - 2 else 30
+    val count = 5
+    val words = prefillCacheBytes(suffix, slots, width) / 4
+    val k = uploadFloats(backend, testSignal(count * width, 31)) ?? return false
+    val v = uploadFloats(backend, testSignal(count * width, 47)) ?? return false
+    val posPtr = uploadWords(backend, [pos]) ?? return false
+    val sentinel = testSignal(words, 3)
+    val kA = uploadFloats(backend, sentinel) ?? return false
+    val vA = uploadFloats(backend, sentinel) ?? return false
+    val kB = uploadFloats(backend, sentinel) ?? return false
+    val vB = uploadFloats(backend, sentinel) ?? return false
+    if (!backend.launch("kv_store_batch_ptr" + suffix,
+        kernelArgs().pointer(k).pointer(v).pointer(kA)
+        .pointer(vA).pointer(posPtr).u32(kvHeads).u32(dim).u32(ctx).u32(count), [width,
+            count])) return false
+    for (t in 0 until count) {
+        if (!backend.launch("kv_store" + suffix, kernelArgs().pointer(k, t * width * 4)
+            .pointer(v,
+                t * width * 4).pointer(kB).pointer(vB).u32(pos + t).u32(kvHeads).u32(dim).u32(ctx),
+            [width])) return false
+    }
+    val wantK = downloadWords(backend, kB, words) ?? return false
+    val gotK = downloadWords(backend, kA, words) ?? return false
+    val wantV = downloadWords(backend, vB, words) ?? return false
+    val gotV = downloadWords(backend, vA, words) ?? return false
+    for (i in 0 until words) {
+        if (gotK[i] != wantK[i] || gotV[i] != wantV[i]) {
+            eprintln("kv_store_batch_ptr$suffix cache word $i differs from kv_store's")
+            return false
+        }
+    }
+    true
+}
+
+// The chunk's q, caches, table and position for the attention checks.
+private class PrefillChunk(val q: DeviceBuffer, val k: DeviceBuffer, val v: DeviceBuffer,
+    val table: DeviceBuffer, val posPtr: DeviceBuffer, val reference: array<f64>)
+
+private fun prefillChunk(var backend: Backend, suffix: string, firstPos: int, tokens: int,
+    window: int): PrefillChunk? {
+    val heads = 6
+    val kvHeads = 2
+    val dim = 128
+    val extent = 64
+    val ctx = if (prefillRing(suffix)) 4096 else 257
+    val slots = if (prefillRing(suffix)) INKLING_KV_RING else ctx
+    val qValues = testSignal(tokens * heads * dim, 7)
+    val tableValues = testSignal(tokens * heads * (extent + 1), 23)
+    PrefillChunk(uploadFloats(backend, qValues) ?? return null,
+        testKvCache(backend, kvHeads * dim * slots, 13, suffix) ?? return null,
+        testKvCache(backend, kvHeads * dim * slots, 19, suffix) ?? return null,
+        uploadFloats(backend, tableValues) ?? return null,
+        uploadWords(backend, [firstPos]) ?? return null,
+        prefillReference(qValues, tableValues, suffix, heads, kvHeads, dim, firstPos, tokens,
+            window, extent,
+            slots, 0.125))
+}
+
+// attention_prefill_rel<suffix> (to f32 rounding) and attention_prefill_tc<suffix> (the tile kernel, all f32) of
+// `tokens` tokens from firstPos over `window` against the FP64 reference.
+private fun checkAttention(var backend: Backend, suffix: string, firstPos: int, tokens: int,
+    window: int): bool {
+    val heads = 6
+    val dim = 128
+    val extent = 64
+    val ctx = if (prefillRing(suffix)) 4096 else 257
+    val chunk = prefillChunk(backend, suffix, firstPos, tokens, window) ?? return false
+    val words = tokens * heads * dim
+    val outRel = backend.allocate(words * 4) ?? return false
+    val outTc = backend.allocate(words * 4) ?? return false
+    if (!backend.launch("attention_prefill_rel" + suffix,
+        kernelArgs().pointer(chunk.q).pointer(chunk.k)
+        .pointer(chunk.v).pointer(chunk.table).pointer(outRel).u32(heads).u32(2).u32(dim)
+        .u32(window)
+        .u32(firstPos).u32(extent).u32(ctx).f32(0.125), [heads, tokens])) return false
+    if (!backend.launch("attention_prefill_tc" + suffix,
+        kernelArgs().pointer(chunk.q).pointer(chunk.k)
+        .pointer(chunk.v).pointer(chunk.table).pointer(outTc).u32(heads).u32(2).u32(window)
+        .pointer(chunk.posPtr).u32(extent).u32(ctx).f32(0.125).u32(tokens),
+        [heads, (tokens + 31) / 32])) return false
+    val label = "$suffix pos $firstPos tokens $tokens window $window"
+    if (!prefillNear("attention_prefill_rel" + label, downloadFloats(backend, outRel,
+        words) ?? return false,
+        chunk.reference, 0.0001, 0.00002)) return false
+    prefillNear("attention_prefill_tc" + label, downloadFloats(backend, outTc,
+        words) ?? return false,
+        chunk.reference, 0.004, 0.0004)
+}
+
+// attention_prefill_tc_q8_gqa3 produces attention_prefill_tc_q8's bits (three query heads a KV head, no window).
+private fun checkGqa3(var backend: Backend): bool {
+    val tokens = 33
+    val words = tokens * 6 * 128
+    val chunk = prefillChunk(backend, "_q8", 224, tokens, 0) ?? return false
+    val reference = backend.allocate(words * 4) ?? return false
+    val grouped = backend.allocate(words * 4) ?? return false
+    for (useGrouped in [false, true]) {
+        val args =
+            kernelArgs().pointer(chunk.q).pointer(chunk.k).pointer(chunk.v).pointer(chunk.table)
+            .pointer(if (useGrouped) grouped else reference).u32(6).u32(2).u32(0).pointer(chunk
+                .posPtr)
+            .u32(64).u32(257).f32(0.125).u32(tokens)
+        if (!backend.launch("attention_prefill_tc_q8" + (if (useGrouped) "_gqa3" else ""), args,
+            [6, (tokens + 31) / 32])) return false
+    }
+    val want = downloadWords(backend, reference, words) ?? return false
+    val got = downloadWords(backend, grouped, words) ?? return false
+    for (i in 0 until words) if (want[i] != got[i]) {
+        eprintln("attention_prefill_tc_q8_gqa3 output word $i differs from attention_prefill_tc_q8's")
+        return false
+    }
+    true
+}
+
+// attention_prefill_tc_split<suffix> into `splits` key shares (some empty past the keys) merged by
+// attention_prefill_merge against the FP64 reference.
+private fun checkSplit(var backend: Backend, suffix: string, firstPos: int, tokens: int,
+    splits: int): bool {
+    val heads = 6
+    val extent = 64
+    val ctx = if (prefillRing(suffix)) 4096 else 257
+    val chunk = prefillChunk(backend, suffix, firstPos, tokens, 0) ?? return false
+    val words = tokens * heads * 128
+    val partO = backend.allocate(splits * words * 4) ?? return false
+    val partML = backend.allocate(splits * tokens * heads * 2 * 4) ?? return false
+    val out = backend.allocate(words * 4) ?? return false
+    if (!backend.launch("attention_prefill_tc_split" + suffix,
+        kernelArgs().pointer(chunk.q).pointer(chunk.k)
+        .pointer(chunk.v).pointer(chunk.table).pointer(out).u32(heads).u32(2).u32(0).pointer(chunk
+            .posPtr)
+        .u32(extent).u32(ctx).f32(0.125).u32(tokens).u32(splits).pointer(partO).pointer(partML),
+        [heads, (tokens + 31) / 32 * splits])) return false
+    if (!backend.launch("attention_prefill_merge",
+        kernelArgs().pointer(partO).pointer(partML).pointer(out)
+        .u32(heads).u32(tokens).u32(splits), [heads, tokens])) return false
+    prefillNear("attention_prefill_tc_split$suffix pos $firstPos tokens $tokens splits $splits",
+        downloadFloats(backend, out, words) ?? return false, chunk.reference, 0.004, 0.0004)
+}
+
+fun verify(backend: Backend): bool {
+    var device = backend
+    for (suffix in ["", "_ring", "_f16", "_q8", "_ring_f16"]) {
+        if (!checkKvPtr(device, suffix)) return false
+        // A tile and a token (33), two whole tiles (64) under a window, and the rings across their wrap.
+        if (!checkAttention(device, suffix, 200, 33, 0)) return false
+        if (!checkAttention(device, suffix, 100, 64, 8)) return false
+        if (prefillRing(suffix)) {
+            if (!checkAttention(device, suffix, INKLING_KV_RING - 6, 33, 0)) return false
+            if (!checkAttention(device, suffix, INKLING_KV_RING - 6, 33, 40)) return false
+        }
+        if (!checkSplit(device, suffix, 200, 33, 4)) return false
+        if (!checkSplit(device, suffix, 200, 33, 16)) return false
+        if (prefillRing(suffix) && !checkSplit(device, suffix, INKLING_KV_RING - 6, 33,
+            4)) return false
+    }
+    checkGqa3(device)
+}
+
+fun main: int {
+    metalInstallTileSpecs(metalTileKernelSpecs)
+    runCudaKernelTest("kv_store_batch_ptr, attention_prefill_rel/tc/tc_split/gqa3 and attention_prefill_merge",
+        verify)
+}

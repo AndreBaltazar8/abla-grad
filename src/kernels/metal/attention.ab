@@ -1,7 +1,9 @@
 // The single-pass decode attention of the metal kernel set (registry.ab): attention_decode and the relative-position
 // attention_decode_rel and attention_decode_rel_step, over every non-FP8 KV cache of kv_cache.ab (f32, f16 or q8, the
 // full context or the sliding ring), as the CUDA set's src/kernels/attention_decode.ab. The relative kernels add
-// table[head][min(pos - j, extent)] to position j's score and a sink, a zero logit, to the softmax.
+// table[head][min(pos - j, extent)] to position j's score and a sink, a zero logit, to the softmax. attention_prefill_rel
+// runs attention_decode_rel for each token of a chunk (the CUDA set's src/kernels/prefill_small.ab): token t at position
+// firstPos + t over its window, with q, table and out rows t, a row of threadgroups a token.
 //
 // Each query head gets one threadgroup of 256 threads, cut into streams of `lanes` lanes (the smallest power of two
 // with 4 lanes >= dim, at most 32: a head of 64 is two streams a SIMD group, one of 128 a whole SIMD group). A stream
@@ -28,6 +30,11 @@ val metalAttentionDecodeRelStepRingKernel = "attention_decode_rel_step_ring"
 val metalAttentionDecodeRelStepF16Kernel = "attention_decode_rel_step_f16"
 val metalAttentionDecodeRelStepQ8Kernel = "attention_decode_rel_step_q8"
 val metalAttentionDecodeRelStepRingF16Kernel = "attention_decode_rel_step_ring_f16"
+val metalAttentionPrefillRelKernel = "attention_prefill_rel"
+val metalAttentionPrefillRelRingKernel = "attention_prefill_rel_ring"
+val metalAttentionPrefillRelF16Kernel = "attention_prefill_rel_f16"
+val metalAttentionPrefillRelQ8Kernel = "attention_prefill_rel_q8"
+val metalAttentionPrefillRelRingF16Kernel = "attention_prefill_rel_ring_f16"
 
 // The cache formats.
 fun metalKvF32(): int = 0
@@ -200,16 +207,19 @@ fun metalAttendStreams(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: Kerne
 /**
  * out[head] = softmax over positions first..last of scale * q[head] . k[j] (plus, when `relative`, the table's bias of
  * pos - j and the sink) applied to v[j], for the threadgroup's head; kvHead = head / (nHead / nKvHead), dim <= 256.
- * partials (2048 floats) and stats (512) are the kernel's threadgroup memory.
+ * q, table and out are those of row `row` (rows of nHead heads). partials (2048 floats) and stats (512) are the
+ * kernel's threadgroup memory.
  */
 private fun metalAttendHead(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: KernelU8Buffer,
     table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int, dim: int, first: int,
     last: int, pos: int, extent: int, maxCtx: int, ring: bool, format: int, relative: bool,
-    scale: f32, partials: KernelF32Buffer, stats: KernelF32Buffer) {
+    scale: f32, row: int, partials: KernelF32Buffer, stats: KernelF32Buffer) {
     val head = kernelGroupId()
     val local = kernelLocalId()
     val streams = kernelGroupSize() / metalAttentionLanes(dim)
-    metalAttendStreams(q, kCache, vCache, table, head, head / (nHead / nKvHead), dim, first,
+    // Head index row * nHead + head addresses the row's query and table entries as metalAttendStreams reads them.
+    val index = row * nHead + head
+    metalAttendStreams(q, kCache, vCache, table, index, head / (nHead / nKvHead), dim, first,
         streams, last, pos, extent, maxCtx, ring, format, relative, scale, partials, stats)
     kernelBarrier()
     if (local < dim) {
@@ -231,7 +241,7 @@ private fun metalAttendHead(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: 
             weighted = kernelFma(weight, partials.load(s * dim + local), weighted)
             s += 1
         }
-        out.store(head * dim + local, weighted / sum)
+        out.store(index * dim + local, weighted / sum)
     }
 }
 
@@ -245,7 +255,7 @@ private fun metalAttendStep(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: 
     if (pos >= maxCtx) return
     val first = if (window > 0 && pos + 1 > window) pos + 1 - window else 0
     metalAttendHead(q, kCache, vCache, table, out, nHead, nKvHead, dim, first, pos, pos, extent,
-        maxCtx, ring, format, true, scale, partials, stats)
+        maxCtx, ring, format, true, scale, 0, partials, stats)
 }
 
 /** attention_decode over an f32 cache: no table (out stands in for it, unread), no sink. */
@@ -256,7 +266,7 @@ fun metal_attention_decode(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: K
     val partials = kernelSharedF32(2048)
     val stats = kernelSharedF32(512)
     metalAttendHead(q, kCache, vCache, out, out, nHead, nKvHead, dim, first, last, last, 0, maxCtx,
-        false, metalKvF32(), false, scale, partials, stats)
+        false, metalKvF32(), false, scale, 0, partials, stats)
 }
 
 /** attention_decode_rel over an f32 cache: positions first..last <= pos, the table's bias of pos - j, the sink. */
@@ -267,7 +277,7 @@ fun metal_attention_decode_rel(q: KernelF32Buffer, kCache: KernelU8Buffer, vCach
     val partials = kernelSharedF32(2048)
     val stats = kernelSharedF32(512)
     metalAttendHead(q, kCache, vCache, table, out, nHead, nKvHead, dim, first, last, pos, extent,
-        maxCtx, false, metalKvF32(), true, scale, partials, stats)
+        maxCtx, false, metalKvF32(), true, scale, 0, partials, stats)
 }
 
 /** attention_decode_rel over the f32 sliding ring. */
@@ -278,7 +288,7 @@ fun metal_attention_decode_rel_ring(q: KernelF32Buffer, kCache: KernelU8Buffer,
     val partials = kernelSharedF32(2048)
     val stats = kernelSharedF32(512)
     metalAttendHead(q, kCache, vCache, table, out, nHead, nKvHead, dim, first, last, pos, extent,
-        maxCtx, true, metalKvF32(), true, scale, partials, stats)
+        maxCtx, true, metalKvF32(), true, scale, 0, partials, stats)
 }
 
 /** attention_decode_rel over an f16 cache. */
@@ -289,7 +299,7 @@ fun metal_attention_decode_rel_f16(q: KernelF32Buffer, kCache: KernelU8Buffer,
     val partials = kernelSharedF32(2048)
     val stats = kernelSharedF32(512)
     metalAttendHead(q, kCache, vCache, table, out, nHead, nKvHead, dim, first, last, pos, extent,
-        maxCtx, false, metalKvF16(), true, scale, partials, stats)
+        maxCtx, false, metalKvF16(), true, scale, 0, partials, stats)
 }
 
 /** attention_decode_rel over a q8 cache. */
@@ -300,7 +310,7 @@ fun metal_attention_decode_rel_q8(q: KernelF32Buffer, kCache: KernelU8Buffer,
     val partials = kernelSharedF32(2048)
     val stats = kernelSharedF32(512)
     metalAttendHead(q, kCache, vCache, table, out, nHead, nKvHead, dim, first, last, pos, extent,
-        maxCtx, false, metalKvQ8(), true, scale, partials, stats)
+        maxCtx, false, metalKvQ8(), true, scale, 0, partials, stats)
 }
 
 /** attention_decode_rel over the f16 sliding ring. */
@@ -311,7 +321,7 @@ fun metal_attention_decode_rel_ring_f16(q: KernelF32Buffer, kCache: KernelU8Buff
     val partials = kernelSharedF32(2048)
     val stats = kernelSharedF32(512)
     metalAttendHead(q, kCache, vCache, table, out, nHead, nKvHead, dim, first, last, pos, extent,
-        maxCtx, true, metalKvF16(), true, scale, partials, stats)
+        maxCtx, true, metalKvF16(), true, scale, 0, partials, stats)
 }
 
 /** attention_decode_rel at pos = step[1] over the f32 cache, the last `window` positions (0: all). */
@@ -366,5 +376,73 @@ fun metal_attention_decode_rel_step_ring_f16(q: KernelF32Buffer, kCache: KernelU
     val partials = kernelSharedF32(2048)
     val stats = kernelSharedF32(512)
     metalAttendStep(q, kCache, vCache, table, out, step, nHead, nKvHead, dim, window, extent,
+        maxCtx, true, metalKvF16(), scale, partials, stats)
+}
+
+// attention_prefill_rel's threadgroup: token t (group row t) at position firstPos + t over its last `window` positions
+// (all for 0).
+private fun metalAttendPrefill(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: KernelU8Buffer,
+    table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int, dim: int, window: int,
+    firstPos: int, extent: int, maxCtx: int, ring: bool, format: int, scale: f32,
+    partials: KernelF32Buffer, stats: KernelF32Buffer) {
+    val t = kernelGroupIdY()
+    val pos = firstPos + t
+    val first = if (window > 0 && pos + 1 > window) pos + 1 - window else 0
+    metalAttendHead(q, kCache, vCache, table, out, nHead, nKvHead, dim, first, pos, pos, extent,
+        maxCtx, ring, format, true, scale, t, partials, stats)
+}
+
+/** attention_decode_rel for each token t of a chunk (problem [nHead, tokens]) over an f32 cache. */
+@kernel
+fun metal_attention_prefill_rel(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: KernelU8Buffer,
+    table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int, dim: int, window: int,
+    firstPos: int, extent: int, maxCtx: int, scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendPrefill(q, kCache, vCache, table, out, nHead, nKvHead, dim, window, firstPos, extent,
+        maxCtx, false, metalKvF32(), scale, partials, stats)
+}
+
+/** attention_prefill_rel over the f32 sliding ring. */
+@kernel
+fun metal_attention_prefill_rel_ring(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    dim: int, window: int, firstPos: int, extent: int, maxCtx: int, scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendPrefill(q, kCache, vCache, table, out, nHead, nKvHead, dim, window, firstPos, extent,
+        maxCtx, true, metalKvF32(), scale, partials, stats)
+}
+
+/** attention_prefill_rel over an f16 cache. */
+@kernel
+fun metal_attention_prefill_rel_f16(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    dim: int, window: int, firstPos: int, extent: int, maxCtx: int, scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendPrefill(q, kCache, vCache, table, out, nHead, nKvHead, dim, window, firstPos, extent,
+        maxCtx, false, metalKvF16(), scale, partials, stats)
+}
+
+/** attention_prefill_rel over a q8 cache. */
+@kernel
+fun metal_attention_prefill_rel_q8(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    dim: int, window: int, firstPos: int, extent: int, maxCtx: int, scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendPrefill(q, kCache, vCache, table, out, nHead, nKvHead, dim, window, firstPos, extent,
+        maxCtx, false, metalKvQ8(), scale, partials, stats)
+}
+
+/** attention_prefill_rel over the f16 sliding ring. */
+@kernel
+fun metal_attention_prefill_rel_ring_f16(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    dim: int, window: int, firstPos: int, extent: int, maxCtx: int, scale: f32) {
+    val partials = kernelSharedF32(2048)
+    val stats = kernelSharedF32(512)
+    metalAttendPrefill(q, kCache, vCache, table, out, nHead, nKvHead, dim, window, firstPos, extent,
         maxCtx, true, metalKvF16(), scale, partials, stats)
 }

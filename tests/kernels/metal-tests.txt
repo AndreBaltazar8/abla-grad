@@ -40,3 +40,4 @@ moe_batch_test
 tile/matmul_f32_tile_test
 tile/prefill_matmul_test
 tile/prefill_grouped_test
+tile/prefill_attention_test

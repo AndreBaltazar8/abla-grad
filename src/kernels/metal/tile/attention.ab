@@ -1,0 +1,546 @@
+// The prefill attention of the metal kernel set on the SIMD-group tile intrinsics, under the CUDA registry's launch
+// names (src/backend/cuda.ab; the CUDA set's src/kernels/prefill_attention.ab): for each query head and token t of a
+// chunk at position firstPos + t (firstPos = posPtr[0]), the softmax over the keys j <= pos inside the window (all for
+// window 0) of scale * q . k[j] + table[t][head][min(pos - j, extent)] and the sink, a zero logit, applied to v[j].
+// Heads of 128; q and out [token][head][128], table [token][head][extent + 1], the caches kv_cache.ab's (f32, f16 or
+// q8, the full context or the sliding ring) as bytes.
+//
+// A threadgroup takes the 32 queries of one tile (group y) of one head (group x): 4 SIMD groups of 8 queries each
+// (the q8 GQA3 kernel: one KV head's three query heads one after another in the same threadgroup).
+// The queries are staged once through threadgroup memory into 16 f32 tiles of 8 x 8 a SIMD group, kept in registers.
+// Keys go 32 at a time: the K tile, dequantized to f32 (keys past the range as zeros), gives S = Q K^T (4 tiles of 8
+// keys); the SIMD group's lanes (4 a query, 8 keys each) add the bias, mask, and run the online softmax (running
+// maximum and sum in each query's lanes, the tc kernels from the sink's maximum 0 and sum 1); the rescale of O by
+// e^(old max - new max) is a product with that diagonal tile (skipped when no maximum moved); then the V tile in the
+// same threadgroup memory gives O += P V. Everything is f32 (the CUDA set rounds Q, K, P and V to f16 pairs), so the
+// result carries only f32 rounding. The split kernels give each of `splits` threadgroups a share of the keys (whole
+// tiles of 32), without the sink, and leave unnormalized partials and (max, sum) for attention_prefill_merge
+// (../attention_split.ab).
+//
+// Every condition around a tile call is the same for all lanes of a SIMD group (group ids, its SIMD group index and
+// launch arguments only), and every thread reaches each threadgroup barrier.
+import "abla/kernel"
+import "../attention.ab"
+import "../kv_cache.ab"
+
+// The launch names of the kernels below (their entries are metal_<name>).
+val metalTileAttentionKernel = "attention_prefill_tc"
+val metalTileAttentionRingKernel = "attention_prefill_tc_ring"
+val metalTileAttentionF16Kernel = "attention_prefill_tc_f16"
+val metalTileAttentionQ8Kernel = "attention_prefill_tc_q8"
+val metalTileAttentionRingF16Kernel = "attention_prefill_tc_ring_f16"
+val metalTileAttentionQ8Gqa3Kernel = "attention_prefill_tc_q8_gqa3"
+val metalTileAttentionSplitKernel = "attention_prefill_tc_split"
+val metalTileAttentionSplitRingKernel = "attention_prefill_tc_split_ring"
+val metalTileAttentionSplitF16Kernel = "attention_prefill_tc_split_f16"
+val metalTileAttentionSplitQ8Kernel = "attention_prefill_tc_split_q8"
+val metalTileAttentionSplitRingF16Kernel = "attention_prefill_tc_split_ring_f16"
+
+// Threadgroup memory: kv holds 32 rows of 128 floats 132 apart (the queries, then each K and V tile); scratch 320
+// floats a SIMD group, its 8 x 32 scores and probabilities (rows 32 apart) and an 8 x 8 diagonal at 256.
+private fun metalTilePitch(): int = 132
+
+private fun metalTileScratch(): int = 320
+
+// Rows 0 to 31 of 128 floats at kv[r * 132]: those of the query tile's tokens tileFirst + r of `head` (zeros past
+// tokens).
+private fun metalTileStageQueries(q: KernelF32Buffer, kv: KernelF32Buffer, head: int, nHead: int,
+    tileFirst: int, tokens: int) {
+    var e = kernelLocalId()
+    while (e < 4096) {
+        val r = e >> 7
+        val d = e & 127
+        val row = tileFirst + r
+        kv.store(r * metalTilePitch() + d, if (row < tokens) q.load((row * nHead + head) * 128 + d)
+            else f32(0.0))
+        e += kernelGroupSize()
+    }
+}
+
+// Rows 0 to 31 at kv[r * 132]: the cache rows of keys key0 + r (slot key mod 1536 of the ring) of the KV head whose
+// rows start at element kvBase * 128, zeros from `limit` on.
+private fun metalTileStageKeys(cache: KernelU8Buffer, kv: KernelF32Buffer, format: int,
+    kvBase: int, key0: int, limit: int, ring: bool, fast: bool) {
+    var e = kernelLocalId()
+    while (e < 4096) {
+        val r = e >> 7
+        val d = e & 127
+        val key = key0 + r
+        var value = f32(0.0)
+        if (key < limit) {
+            val slot = if (ring) key % metalKvRing() else key
+            value = metalKvLoad(cache, format, (kvBase + slot) * 128 + d, fast)
+        }
+        kv.store(r * metalTilePitch() + d, value)
+        e += kernelGroupSize()
+    }
+}
+
+// s plus four query tiles (8 queries x dims c to c + 31) times the K tile's keys k0 to k0 + 7 over the same dims, the
+// keys' rows at kv[at] (at = k0 * 132 + c), read transposed.
+private fun metalTileScore4(q0: KernelTileF32, q1: KernelTileF32, q2: KernelTileF32,
+    q3: KernelTileF32, kv: KernelF32Buffer, at: int, s: KernelTileF32): KernelTileF32 {
+    var c = kernelTileMmaF32(q0, kv.loadTile(at, 132, true), s)
+    c = kernelTileMmaF32(q1, kv.loadTile(at + 8, 132, true), c)
+    c = kernelTileMmaF32(q2, kv.loadTile(at + 16, 132, true), c)
+    kernelTileMmaF32(q3, kv.loadTile(at + 24, 132, true), c)
+}
+
+// o plus the four probability tiles (8 queries x keys 0 to 31) times the V tile's dims d to d + 7 of those keys.
+private fun metalTileValues4(p0: KernelTileF32, p1: KernelTileF32, p2: KernelTileF32,
+    p3: KernelTileF32, kv: KernelF32Buffer, d: int, o: KernelTileF32): KernelTileF32 {
+    var c = kernelTileMmaF32(p0, kv.loadTile(d, 132, false), o)
+    c = kernelTileMmaF32(p1, kv.loadTile(8 * 132 + d, 132, false), c)
+    c = kernelTileMmaF32(p2, kv.loadTile(16 * 132 + d, 132, false), c)
+    kernelTileMmaF32(p3, kv.loadTile(24 * 132 + d, 132, false), c)
+}
+
+// Whether key `key` counts for the query at pos: at or before it, below `limit`, inside the window.
+private fun metalTileVisible(valid: bool, key: int, limit: int, pos: int, window: int): bool =
+    valid && key < limit && key <= pos && (window == 0 || pos - key < window)
+
+// The 8 x 8 tile of rows r (the first `rows` of them) and columns c at buffer[at + r * stride + c]: a whole tile at
+// once, else through the SIMD group's scratch (64 floats at scratchAt).
+private trusted fun metalTileStoreRows(buffer: KernelF32Buffer, at: int, stride: int, rows: int,
+    tile: KernelTileF32, scratch: KernelF32Buffer, scratchAt: int) {
+    if (rows >= 8) {
+        buffer.storeTile(at, stride, tile)
+        return
+    }
+    scratch.storeTile(scratchAt, 8, tile)
+    kernelSubgroupBarrier()
+    var e = kernelSubgroupLane()
+    while (e < 64) {
+        if ((e >> 3) < rows) buffer.store(at + (e >> 3) * stride + (e & 7),
+            scratch.load(scratchAt + e))
+        e += 32
+    }
+    kernelSubgroupBarrier()
+}
+
+// The diagonal tile of each query's `value` (lane l holds that of query l / 4), through scratch[at].
+private fun metalTileDiagonal(scratch: KernelF32Buffer, at: int, value: f32): KernelTileF32 {
+    val lane = kernelSubgroupLane()
+    val r = lane >> 2
+    val c = (lane & 3) * 2
+    scratch.store(at + r * 8 + c, if (c == r) value else f32(0.0))
+    scratch.store(at + r * 8 + c + 1, if (c + 1 == r) value else f32(0.0))
+    kernelSubgroupBarrier()
+    val tile = scratch.loadTile(at, 8, false)
+    kernelSubgroupBarrier()
+    tile
+}
+
+/**
+ * The threadgroup of a prefill attention: the query tile from token tileFirst of one `head` (of KV head `kvHead`).
+ * With splits > 0 it takes share `split` of the keys and stores each query's unnormalized partial at
+ * out[((split * tokens + t) * nHead + head) * 128] and its (max, sum) at
+ * partML[((split * tokens + t) * nHead + head) * 2], else its output at out[(t * nHead + head) * 128]. kv (32 x 132
+ * floats) and scratch (320 floats a SIMD group) are the kernel's threadgroup memory.
+ */
+private trusted fun metalTileAttend(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    window: int, firstPos: int, extent: int, maxCtx: int, ring: bool, format: int, scale: f32,
+    tokens: int, head: int, kvHead: int, splits: int, split: int, tileFirst: int,
+    partML: KernelF32Buffer, kv: KernelF32Buffer, scratch: KernelF32Buffer) {
+    val simd = kernelLocalId() >> 5
+    val sub = simd & 3
+    val zero = kernelTileFillF32(f32(0.0))
+    var q0 = zero
+    var q1 = zero
+    var q2 = zero
+    var q3 = zero
+    var q4 = zero
+    var q5 = zero
+    var q6 = zero
+    var q7 = zero
+    var q8 = zero
+    var q9 = zero
+    var q10 = zero
+    var q11 = zero
+    var q12 = zero
+    var q13 = zero
+    var q14 = zero
+    var q15 = zero
+    kernelBarrier()
+    metalTileStageQueries(q, kv, head, nHead, tileFirst, tokens)
+    kernelBarrier()
+    val qAt = sub * 8 * 132
+    q0 = kv.loadTile(qAt, 132, false)
+    q1 = kv.loadTile(qAt + 8, 132, false)
+    q2 = kv.loadTile(qAt + 16, 132, false)
+    q3 = kv.loadTile(qAt + 24, 132, false)
+    q4 = kv.loadTile(qAt + 32, 132, false)
+    q5 = kv.loadTile(qAt + 40, 132, false)
+    q6 = kv.loadTile(qAt + 48, 132, false)
+    q7 = kv.loadTile(qAt + 56, 132, false)
+    q8 = kv.loadTile(qAt + 64, 132, false)
+    q9 = kv.loadTile(qAt + 72, 132, false)
+    q10 = kv.loadTile(qAt + 80, 132, false)
+    q11 = kv.loadTile(qAt + 88, 132, false)
+    q12 = kv.loadTile(qAt + 96, 132, false)
+    q13 = kv.loadTile(qAt + 104, 132, false)
+    q14 = kv.loadTile(qAt + 112, 132, false)
+    q15 = kv.loadTile(qAt + 120, 132, false)
+    var o0 = zero
+    var o1 = zero
+    var o2 = zero
+    var o3 = zero
+    var o4 = zero
+    var o5 = zero
+    var o6 = zero
+    var o7 = zero
+    var o8 = zero
+    var o9 = zero
+    var o10 = zero
+    var o11 = zero
+    var o12 = zero
+    var o13 = zero
+    var o14 = zero
+    var o15 = zero
+    // The keys of the threadgroup: from the first query's window start to the last query's position; a split's share
+    // of them in whole tiles.
+    val lastRow = (if (tileFirst + 32 < tokens) tileFirst + 32 else tokens) - 1
+    val posFirst = firstPos + tileFirst
+    val posLast = firstPos + lastRow
+    val keyFirst = if (window != 0 && posFirst + 1 > window) posFirst + 1 - window else 0
+    var keyStart = keyFirst
+    var keyEnd = posLast + 1
+    if (splits > 0) {
+        val per = ((posLast + 1 - keyFirst + splits - 1) / splits + 31) / 32 * 32
+        keyStart = keyFirst + split * per
+        if (keyStart + per < keyEnd) keyEnd = keyStart + per
+    }
+    val slots = metalKvSlots(maxCtx, ring)
+    val kvBase = kvHead * slots
+    val kFast = metalKvFast(kCache, format, (kvBase + slots) * 128)
+    val vFast = metalKvFast(vCache, format, (kvBase + slots) * 128)
+    // This lane's query (lane / 4 of its SIMD group's 8) and keys (lane mod 4) * 8 to + 7 of each key tile.
+    val lane = kernelSubgroupLane()
+    val r = lane >> 2
+    val part = (lane & 3) * 8
+    val rowBase = tileFirst + sub * 8
+    val row = rowBase + r
+    val valid = row < tokens
+    val pos = firstPos + row
+    val bias = (row * nHead + head) * (extent + 1)
+    val active = rowBase < tokens
+    val sAt = simd * metalTileScratch()
+    val diagAt = sAt + 256
+    var largest = if (splits > 0) f32(-1.0e30) else f32(0.0)
+    var total = if (splits > 0) f32(0.0) else f32(1.0)
+    var j0 = keyStart
+    while (j0 < keyEnd) {
+        kernelBarrier()
+        metalTileStageKeys(kCache, kv, format, kvBase, j0, keyEnd, ring, kFast)
+        kernelBarrier()
+        var rescale = false
+        var alpha = f32(1.0)
+        if (active) {
+            var s0 = metalTileScore4(q0, q1, q2, q3, kv, 0, zero)
+            var s1 = metalTileScore4(q0, q1, q2, q3, kv, 8 * 132, zero)
+            var s2 = metalTileScore4(q0, q1, q2, q3, kv, 16 * 132, zero)
+            var s3 = metalTileScore4(q0, q1, q2, q3, kv, 24 * 132, zero)
+            s0 = metalTileScore4(q4, q5, q6, q7, kv, 32, s0)
+            s1 = metalTileScore4(q4, q5, q6, q7, kv, 8 * 132 + 32, s1)
+            s2 = metalTileScore4(q4, q5, q6, q7, kv, 16 * 132 + 32, s2)
+            s3 = metalTileScore4(q4, q5, q6, q7, kv, 24 * 132 + 32, s3)
+            s0 = metalTileScore4(q8, q9, q10, q11, kv, 64, s0)
+            s1 = metalTileScore4(q8, q9, q10, q11, kv, 8 * 132 + 64, s1)
+            s2 = metalTileScore4(q8, q9, q10, q11, kv, 16 * 132 + 64, s2)
+            s3 = metalTileScore4(q8, q9, q10, q11, kv, 24 * 132 + 64, s3)
+            s0 = metalTileScore4(q12, q13, q14, q15, kv, 96, s0)
+            s1 = metalTileScore4(q12, q13, q14, q15, kv, 8 * 132 + 96, s1)
+            s2 = metalTileScore4(q12, q13, q14, q15, kv, 16 * 132 + 96, s2)
+            s3 = metalTileScore4(q12, q13, q14, q15, kv, 24 * 132 + 96, s3)
+            scratch.storeTile(sAt, 32, s0)
+            scratch.storeTile(sAt + 8, 32, s1)
+            scratch.storeTile(sAt + 16, 32, s2)
+            scratch.storeTile(sAt + 24, 32, s3)
+            kernelSubgroupBarrier()
+            val at = sAt + r * 32 + part
+            var next = largest
+            var e = 0
+            while (e < 8) {
+                val key = j0 + part + e
+                if (metalTileVisible(valid, key, keyEnd, pos, window)) {
+                    val d = pos - key
+                    val value = scratch.load(at + e) * scale + table.load(bias +
+                        (if (d < extent) d else extent))
+                    scratch.store(at + e, value)
+                    if (value > next) next = value
+                }
+                e += 1
+            }
+            val other = kernelSubgroupShuffleXor(next, 1)
+            if (other > next) next = other
+            val another = kernelSubgroupShuffleXor(next, 2)
+            if (another > next) next = another
+            alpha = kernelExp(largest - next)
+            var sum = f32(0.0)
+            e = 0
+            while (e < 8) {
+                val key = j0 + part + e
+                val p = if (metalTileVisible(valid, key, keyEnd, pos, window))
+                    kernelExp(scratch.load(at + e) - next) else f32(0.0)
+                scratch.store(at + e, p)
+                sum = sum + p
+                e += 1
+            }
+            sum = sum + kernelSubgroupShuffleXor(sum, 1)
+            sum = sum + kernelSubgroupShuffleXor(sum, 2)
+            total = kernelFma(total, alpha, sum)
+            largest = next
+            rescale = !kernelSubgroupAll(alpha == f32(1.0))
+            kernelSubgroupBarrier()
+        }
+        kernelBarrier()
+        metalTileStageKeys(vCache, kv, format, kvBase, j0, keyEnd, ring, vFast)
+        kernelBarrier()
+        if (active) {
+            if (rescale) {
+                val diag = metalTileDiagonal(scratch, diagAt, alpha)
+                o0 = kernelTileMmaF32(diag, o0, zero)
+                o1 = kernelTileMmaF32(diag, o1, zero)
+                o2 = kernelTileMmaF32(diag, o2, zero)
+                o3 = kernelTileMmaF32(diag, o3, zero)
+                o4 = kernelTileMmaF32(diag, o4, zero)
+                o5 = kernelTileMmaF32(diag, o5, zero)
+                o6 = kernelTileMmaF32(diag, o6, zero)
+                o7 = kernelTileMmaF32(diag, o7, zero)
+                o8 = kernelTileMmaF32(diag, o8, zero)
+                o9 = kernelTileMmaF32(diag, o9, zero)
+                o10 = kernelTileMmaF32(diag, o10, zero)
+                o11 = kernelTileMmaF32(diag, o11, zero)
+                o12 = kernelTileMmaF32(diag, o12, zero)
+                o13 = kernelTileMmaF32(diag, o13, zero)
+                o14 = kernelTileMmaF32(diag, o14, zero)
+                o15 = kernelTileMmaF32(diag, o15, zero)
+            }
+            val p0 = scratch.loadTile(sAt, 32, false)
+            val p1 = scratch.loadTile(sAt + 8, 32, false)
+            val p2 = scratch.loadTile(sAt + 16, 32, false)
+            val p3 = scratch.loadTile(sAt + 24, 32, false)
+            o0 = metalTileValues4(p0, p1, p2, p3, kv, 0, o0)
+            o1 = metalTileValues4(p0, p1, p2, p3, kv, 8, o1)
+            o2 = metalTileValues4(p0, p1, p2, p3, kv, 16, o2)
+            o3 = metalTileValues4(p0, p1, p2, p3, kv, 24, o3)
+            o4 = metalTileValues4(p0, p1, p2, p3, kv, 32, o4)
+            o5 = metalTileValues4(p0, p1, p2, p3, kv, 40, o5)
+            o6 = metalTileValues4(p0, p1, p2, p3, kv, 48, o6)
+            o7 = metalTileValues4(p0, p1, p2, p3, kv, 56, o7)
+            o8 = metalTileValues4(p0, p1, p2, p3, kv, 64, o8)
+            o9 = metalTileValues4(p0, p1, p2, p3, kv, 72, o9)
+            o10 = metalTileValues4(p0, p1, p2, p3, kv, 80, o10)
+            o11 = metalTileValues4(p0, p1, p2, p3, kv, 88, o11)
+            o12 = metalTileValues4(p0, p1, p2, p3, kv, 96, o12)
+            o13 = metalTileValues4(p0, p1, p2, p3, kv, 104, o13)
+            o14 = metalTileValues4(p0, p1, p2, p3, kv, 112, o14)
+            o15 = metalTileValues4(p0, p1, p2, p3, kv, 120, o15)
+        }
+        j0 += 32
+    }
+    if (!active) return
+    val rows = if (tokens - rowBase < 8) tokens - rowBase else 8
+    val stride = nHead * 128
+    var at = (rowBase * nHead + head) * 128
+    if (splits > 0) {
+        at = ((split * tokens + rowBase) * nHead + head) * 128
+        if ((lane & 3) == 0 && valid) {
+            val ml = ((split * tokens + row) * nHead + head) * 2
+            partML.store(ml, largest)
+            partML.store(ml + 1, total)
+        }
+    } else {
+        val inverse = metalTileDiagonal(scratch, diagAt, f32(1.0) / total)
+        o0 = kernelTileMmaF32(inverse, o0, zero)
+        o1 = kernelTileMmaF32(inverse, o1, zero)
+        o2 = kernelTileMmaF32(inverse, o2, zero)
+        o3 = kernelTileMmaF32(inverse, o3, zero)
+        o4 = kernelTileMmaF32(inverse, o4, zero)
+        o5 = kernelTileMmaF32(inverse, o5, zero)
+        o6 = kernelTileMmaF32(inverse, o6, zero)
+        o7 = kernelTileMmaF32(inverse, o7, zero)
+        o8 = kernelTileMmaF32(inverse, o8, zero)
+        o9 = kernelTileMmaF32(inverse, o9, zero)
+        o10 = kernelTileMmaF32(inverse, o10, zero)
+        o11 = kernelTileMmaF32(inverse, o11, zero)
+        o12 = kernelTileMmaF32(inverse, o12, zero)
+        o13 = kernelTileMmaF32(inverse, o13, zero)
+        o14 = kernelTileMmaF32(inverse, o14, zero)
+        o15 = kernelTileMmaF32(inverse, o15, zero)
+    }
+    metalTileStoreRows(out, at, stride, rows, o0, scratch, sAt)
+    metalTileStoreRows(out, at + 8, stride, rows, o1, scratch, sAt)
+    metalTileStoreRows(out, at + 16, stride, rows, o2, scratch, sAt)
+    metalTileStoreRows(out, at + 24, stride, rows, o3, scratch, sAt)
+    metalTileStoreRows(out, at + 32, stride, rows, o4, scratch, sAt)
+    metalTileStoreRows(out, at + 40, stride, rows, o5, scratch, sAt)
+    metalTileStoreRows(out, at + 48, stride, rows, o6, scratch, sAt)
+    metalTileStoreRows(out, at + 56, stride, rows, o7, scratch, sAt)
+    metalTileStoreRows(out, at + 64, stride, rows, o8, scratch, sAt)
+    metalTileStoreRows(out, at + 72, stride, rows, o9, scratch, sAt)
+    metalTileStoreRows(out, at + 80, stride, rows, o10, scratch, sAt)
+    metalTileStoreRows(out, at + 88, stride, rows, o11, scratch, sAt)
+    metalTileStoreRows(out, at + 96, stride, rows, o12, scratch, sAt)
+    metalTileStoreRows(out, at + 104, stride, rows, o13, scratch, sAt)
+    metalTileStoreRows(out, at + 112, stride, rows, o14, scratch, sAt)
+    metalTileStoreRows(out, at + 120, stride, rows, o15, scratch, sAt)
+}
+
+// A tc kernel's threadgroup: the query tile of group y of head group x.
+private trusted fun metalTileTc(q: KernelF32Buffer, kCache: KernelU8Buffer, vCache: KernelU8Buffer,
+    table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int, window: int,
+    posPtr: KernelU32Buffer, extent: int, maxCtx: int, scale: f32, tokens: int, ring: bool,
+    format: int, kv: KernelF32Buffer, scratch: KernelF32Buffer) {
+    metalTileAttend(q, kCache, vCache, table, out, nHead, nKvHead, window, posPtr.load(0), extent,
+        maxCtx, ring, format, scale, tokens, kernelGroupId(), kernelGroupId() / (nHead / nKvHead),
+        0, 0, kernelGroupIdY() * 32, out, kv, scratch)
+}
+
+// A split kernel's threadgroup: share y mod splits of the keys of query tile y / splits of head group x.
+private trusted fun metalTileTcSplit(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, nHead: int, nKvHead: int, window: int,
+    posPtr: KernelU32Buffer, extent: int, maxCtx: int, scale: f32, tokens: int, splits: int,
+    partO: KernelF32Buffer, partML: KernelF32Buffer, ring: bool, format: int, kv: KernelF32Buffer,
+    scratch: KernelF32Buffer) {
+    val y = kernelGroupIdY()
+    metalTileAttend(q, kCache, vCache, table, partO, nHead, nKvHead, window, posPtr.load(0), extent,
+        maxCtx, ring, format, scale, tokens, kernelGroupId(), kernelGroupId() / (nHead / nKvHead),
+        splits, y % splits, y / splits * 32, partML, kv, scratch)
+}
+
+/** The prefill attention over an f32 cache: problem [nHead, ceil(tokens / 32)], firstPos = posPtr[0]. */
+@kernel
+trusted fun metal_attention_prefill_tc(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    window: int, posPtr: KernelU32Buffer, extent: int, maxCtx: int, scale: f32, tokens: int) {
+    metalTileTc(q, kCache, vCache, table, out, nHead, nKvHead, window, posPtr, extent, maxCtx,
+        scale,
+        tokens, false, metalKvF32(), kernelSharedF32(4224), kernelSharedF32(1280))
+}
+
+/** attention_prefill_tc over the f32 sliding ring. */
+@kernel
+trusted fun metal_attention_prefill_tc_ring(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    window: int, posPtr: KernelU32Buffer, extent: int, maxCtx: int, scale: f32, tokens: int) {
+    metalTileTc(q, kCache, vCache, table, out, nHead, nKvHead, window, posPtr, extent, maxCtx,
+        scale,
+        tokens, true, metalKvF32(), kernelSharedF32(4224), kernelSharedF32(1280))
+}
+
+/** attention_prefill_tc over an f16 cache. */
+@kernel
+trusted fun metal_attention_prefill_tc_f16(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    window: int, posPtr: KernelU32Buffer, extent: int, maxCtx: int, scale: f32, tokens: int) {
+    metalTileTc(q, kCache, vCache, table, out, nHead, nKvHead, window, posPtr, extent, maxCtx,
+        scale,
+        tokens, false, metalKvF16(), kernelSharedF32(4224), kernelSharedF32(1280))
+}
+
+/** attention_prefill_tc over a q8 cache. */
+@kernel
+trusted fun metal_attention_prefill_tc_q8(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    window: int, posPtr: KernelU32Buffer, extent: int, maxCtx: int, scale: f32, tokens: int) {
+    metalTileTc(q, kCache, vCache, table, out, nHead, nKvHead, window, posPtr, extent, maxCtx,
+        scale,
+        tokens, false, metalKvQ8(), kernelSharedF32(4224), kernelSharedF32(1280))
+}
+
+/** attention_prefill_tc over the f16 sliding ring. */
+@kernel
+trusted fun metal_attention_prefill_tc_ring_f16(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    window: int, posPtr: KernelU32Buffer, extent: int, maxCtx: int, scale: f32, tokens: int) {
+    metalTileTc(q, kCache, vCache, table, out, nHead, nKvHead, window, posPtr, extent, maxCtx,
+        scale,
+        tokens, true, metalKvF16(), kernelSharedF32(4224), kernelSharedF32(1280))
+}
+
+/**
+ * attention_prefill_tc_q8 for three query heads a KV head and no window (problem [nHead, ceil(tokens / 32)], one KV
+ * head a group x): the three heads one after another in the same 4-SIMD-group threadgroup as attention_prefill_tc_q8,
+ * each head exactly its arithmetic, so the outputs are the same bits. The CUDA set's 12-SIMD-group form (each K and V
+ * tile staged once for all three heads) would need three of this kernel's working set in flight: 384 threads at the
+ * 255 registers ptxas already spills from (and Apple GPU register files alike) cannot launch it.
+ */
+@kernel
+trusted fun metal_attention_prefill_tc_q8_gqa3(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    window: int, posPtr: KernelU32Buffer, extent: int, maxCtx: int, scale: f32, tokens: int) {
+    val kv = kernelSharedF32(4224)
+    val scratch = kernelSharedF32(1280)
+    var h = 0
+    while (h < 3) {
+        metalTileAttend(q, kCache, vCache, table, out, nHead, nKvHead, window, posPtr.load(0),
+            extent, maxCtx, false, metalKvQ8(), scale, tokens, kernelGroupId() * 3 + h,
+            kernelGroupId(), 0, 0, kernelGroupIdY() * 32, out, kv, scratch)
+        h += 1
+    }
+}
+
+/**
+ * attention_prefill_tc in `splits` shares of the keys over an f32 cache: problem [nHead, ceil(tokens / 32) * splits],
+ * the partials for attention_prefill_merge in partO and partML (out unused).
+ */
+@kernel
+trusted fun metal_attention_prefill_tc_split(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    window: int, posPtr: KernelU32Buffer, extent: int, maxCtx: int, scale: f32, tokens: int,
+    splits: int, partO: KernelF32Buffer, partML: KernelF32Buffer) {
+    metalTileTcSplit(q, kCache, vCache, table, nHead, nKvHead, window, posPtr, extent, maxCtx,
+        scale,
+        tokens, splits, partO, partML, false, metalKvF32(), kernelSharedF32(4224),
+        kernelSharedF32(1280))
+}
+
+/** attention_prefill_tc_split over the f32 sliding ring. */
+@kernel
+trusted fun metal_attention_prefill_tc_split_ring(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    window: int, posPtr: KernelU32Buffer, extent: int, maxCtx: int, scale: f32, tokens: int,
+    splits: int, partO: KernelF32Buffer, partML: KernelF32Buffer) {
+    metalTileTcSplit(q, kCache, vCache, table, nHead, nKvHead, window, posPtr, extent, maxCtx,
+        scale,
+        tokens, splits, partO, partML, true, metalKvF32(), kernelSharedF32(4224),
+        kernelSharedF32(1280))
+}
+
+/** attention_prefill_tc_split over an f16 cache. */
+@kernel
+trusted fun metal_attention_prefill_tc_split_f16(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    window: int, posPtr: KernelU32Buffer, extent: int, maxCtx: int, scale: f32, tokens: int,
+    splits: int, partO: KernelF32Buffer, partML: KernelF32Buffer) {
+    metalTileTcSplit(q, kCache, vCache, table, nHead, nKvHead, window, posPtr, extent, maxCtx,
+        scale,
+        tokens, splits, partO, partML, false, metalKvF16(), kernelSharedF32(4224),
+        kernelSharedF32(1280))
+}
+
+/** attention_prefill_tc_split over a q8 cache. */
+@kernel
+trusted fun metal_attention_prefill_tc_split_q8(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    window: int, posPtr: KernelU32Buffer, extent: int, maxCtx: int, scale: f32, tokens: int,
+    splits: int, partO: KernelF32Buffer, partML: KernelF32Buffer) {
+    metalTileTcSplit(q, kCache, vCache, table, nHead, nKvHead, window, posPtr, extent, maxCtx,
+        scale,
+        tokens, splits, partO, partML, false, metalKvQ8(), kernelSharedF32(4224),
+        kernelSharedF32(1280))
+}
+
+/** attention_prefill_tc_split over the f16 sliding ring. */
+@kernel
+trusted fun metal_attention_prefill_tc_split_ring_f16(q: KernelF32Buffer, kCache: KernelU8Buffer,
+    vCache: KernelU8Buffer, table: KernelF32Buffer, out: KernelF32Buffer, nHead: int, nKvHead: int,
+    window: int, posPtr: KernelU32Buffer, extent: int, maxCtx: int, scale: f32, tokens: int,
+    splits: int, partO: KernelF32Buffer, partML: KernelF32Buffer) {
+    metalTileTcSplit(q, kCache, vCache, table, nHead, nKvHead, window, posPtr, extent, maxCtx,
+        scale,
+        tokens, splits, partO, partML, true, metalKvF16(), kernelSharedF32(4224),
+        kernelSharedF32(1280))
+}

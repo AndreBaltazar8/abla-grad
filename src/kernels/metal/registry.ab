@@ -432,6 +432,27 @@ fun metalMoeSortShape(args: KernelArgs, problem: array<int>): bool =
 fun metalMoeCombineBatchShape(args: KernelArgs, problem: array<int>): bool =
     args.words[4] == problem[0] && args.words[6] == problem[1]
 
+// kv_store_batch_ptr (k, v, kCache, vCache, posPtr, nKvHead, dim, maxCtx, tokens): a problem of nKvHead x dim
+// elements x tokens, a head of at least one element.
+fun metalKvStoreBatchShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[5] * args.words[6] == problem[0] && args.words[8] == problem[1] && args.words[6] > 0
+
+// kv_store_batch_ptr_q8: heads of whole q8 blocks besides (as kv_store_q8).
+fun metalQ8KvStoreBatchShape(args: KernelArgs, problem: array<int>): bool =
+    metalKvStoreBatchShape(args, problem) && args.words[6] % 32 == 0
+
+// attention_prefill_rel (q, k, v, table, out, nHead, nKvHead, dim, window, firstPos, extent, maxCtx, scale): a problem
+// of nHead x tokens, KV heads dividing the heads, 1 <= dim <= 256.
+fun metalPrefillAttentionShape(args: KernelArgs, problem: array<int>): bool =
+    metalAttentionHeads(args.words[5], args.words[6], args.words[7], problem)
+
+// attention_prefill_merge (partO, partML, out, nHead, tokens, splits): a problem of nHead x tokens, at least one split.
+fun metalPrefillMergeShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[3] == problem[0] && args.words[4] == problem[1] && args.words[5] > 0
+
+// One group of 128 threads a problem item (a head of 128 elements of a token).
+fun metalHeadGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 1, 128)
+
 // ---- the registry ----
 
 private val metalArgsBinary = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
@@ -587,6 +608,14 @@ private val metalArgsMoeCombineBatch = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, 
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
 private val metalArgsMatmulExactSplit = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
+private val metalArgsKvStoreBatchPtr = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_U32]
+private val metalArgsPrefillAttention = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32]
+private val metalArgsPrefillMerge = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
 // Packed weights and tables are bytes (KernelU8Buffer); the other pointers are f32.
 private val metalBytesFirst = [1]
 private val metalBytesFirstTwo = [1, 1]
@@ -827,6 +856,30 @@ val metalKernelSpecs = [
     // prefill: kv_cache.ab
     metalKernel(metalCheckpointWindowKernel, metalArgsCheckpointWindow, metalCheckpointWindowShape,
         metalWordGeometry),
+    metalKernel(metalKvStoreBatchPtrKernel, metalArgsKvStoreBatchPtr, metalKvStoreBatchShape,
+        metalElementwiseGeometry, 2),
+    metalKernel(metalKvStoreBatchPtrRingKernel, metalArgsKvStoreBatchPtr, metalKvStoreBatchShape,
+        metalElementwiseGeometry, 2),
+    metalKernel(metalKvStoreBatchPtrF16Kernel, metalArgsKvStoreBatchPtr, metalKvStoreBatchShape,
+        metalElementwiseGeometry, 2, elementBytes = metalKvHalves),
+    metalKernel(metalKvStoreBatchPtrRingF16Kernel, metalArgsKvStoreBatchPtr,
+        metalKvStoreBatchShape, metalElementwiseGeometry, 2, elementBytes = metalKvHalves),
+    metalKernel(metalKvStoreBatchPtrQ8Kernel, metalArgsKvStoreBatchPtr, metalQ8KvStoreBatchShape,
+        metalElementwiseGeometry, 2, elementBytes = metalKvBytes),
+    // prefill: attention.ab
+    metalKernel(metalAttentionPrefillRelKernel, metalArgsPrefillAttention,
+        metalPrefillAttentionShape, metalGroupGeometry, 2, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionPrefillRelRingKernel, metalArgsPrefillAttention,
+        metalPrefillAttentionShape, metalGroupGeometry, 2, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionPrefillRelF16Kernel, metalArgsPrefillAttention,
+        metalPrefillAttentionShape, metalGroupGeometry, 2, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionPrefillRelQ8Kernel, metalArgsPrefillAttention,
+        metalPrefillAttentionShape, metalGroupGeometry, 2, elementBytes = metalAttentionBytes),
+    metalKernel(metalAttentionPrefillRelRingF16Kernel, metalArgsPrefillAttention,
+        metalPrefillAttentionShape, metalGroupGeometry, 2, elementBytes = metalAttentionBytes),
+    // prefill: attention_split.ab
+    metalKernel(metalAttentionPrefillMergeKernel, metalArgsPrefillMerge, metalPrefillMergeShape,
+        metalHeadGeometry, 2),
     // prefill: quantize.ab
     metalKernel(metalQuantizeRowsI8Kernel, metalArgsQuantizeRows, metalQuantizeRowsI8Shape,
         metalNarrowGeometry, 2),

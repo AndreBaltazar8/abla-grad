@@ -4,7 +4,8 @@
 // values, not divided by their sum, then its maximum and its sum of weights (-inf and 0 for a split without positions).
 // attention_rel_grouped_step does the same for the three query heads of a KV head (heads == 3 * kvHeads, dim 128) in
 // one threadgroup, which reads each K/V row once for all three. attention_rel_merge and attention_rel_merge_gated fold
-// a head's partials and the sink, a zero logit, into its output.
+// a head's partials and the sink, a zero logit, into its output. attention_prefill_merge does the same for the key
+// splits of the prefill attention attention_prefill_tc_split (tile/attention.ab).
 //
 // A split's threadgroup runs attention.ab's streams (metalAttendStreams): stream t of split s takes position
 // first + s * streams + t, then every (streams * nSplit)-th. The grouped kernel has 8 streams of 32 lanes over the same
@@ -27,6 +28,7 @@ val metalAttentionGroupedF16Kernel = "attention_rel_grouped_step_f16"
 val metalAttentionGroupedQ8Kernel = "attention_rel_grouped_step_q8"
 val metalAttentionMergeKernel = "attention_rel_merge"
 val metalAttentionMergeGatedKernel = "attention_rel_merge_gated"
+val metalAttentionPrefillMergeKernel = "attention_prefill_merge"
 
 /**
  * Element d < dim of the partial at part[at] from a threadgroup's streams: their weighted values (rows of dim floats
@@ -401,4 +403,37 @@ fun metal_attention_rel_merge_gated(part: KernelF32Buffer, out: KernelF32Buffer,
     gate: KernelF32Buffer, nHead: int, dim: int, nSplit: int) {
     val stats = kernelSharedF32(192)
     metalMerge(part, out, gate, true, dim, nSplit, stats)
+}
+
+/**
+ * attention_prefill_merge: out[t][head] (heads of 128) = sum_s e^(m_s - M) o_s / (e^-M + sum_s e^(m_s - M) l_s) over
+ * the splits s of token t and the head, M the largest of 0 (the sink's logit) and the m_s: o_s the unnormalized partial
+ * at partO[((s * tokens + t) * nHead + head) * 128], (m_s, l_s) at partML[((s * tokens + t) * nHead + head) * 2]. A
+ * threadgroup of 128 threads (one an element) for each head (group x) and token (group y).
+ */
+@kernel
+fun metal_attention_prefill_merge(partO: KernelF32Buffer, partML: KernelF32Buffer,
+    out: KernelF32Buffer, nHead: int, tokens: int, splits: int) {
+    val head = kernelGroupId()
+    val t = kernelGroupIdY()
+    val d = kernelLocalId()
+    if (d >= 128) return
+    var largest = f32(0.0)
+    var s = 0
+    while (s < splits) {
+        val m = partML.load(((s * tokens + t) * nHead + head) * 2)
+        if (m > largest) largest = m
+        s += 1
+    }
+    var denominator = kernelExp(-largest)
+    var numerator = f32(0.0)
+    s = 0
+    while (s < splits) {
+        val at = (s * tokens + t) * nHead + head
+        val weight = kernelExp(partML.load(at * 2) - largest)
+        denominator = kernelFma(weight, partML.load(at * 2 + 1), denominator)
+        numerator = kernelFma(weight, partO.load(at * 128 + d), numerator)
+        s += 1
+    }
+    out.store((t * nHead + head) * 128 + d, numerator / denominator)
 }
