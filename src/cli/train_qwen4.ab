@@ -12,6 +12,7 @@ import "../gguf/mapping.ab"
 import "../train/qwen4_train.ab"
 import "../train/nccl.ab"
 import "../train/sft.ab"
+import "abla/process/environment"
 
 private trusted fun q4TokenAt(base: int, index: int): int = ablaUnsafeLoadU32(nativePointerFromAddress(base + index * 4))
 
@@ -81,9 +82,19 @@ trusted fun trainQwen4(platform: Platform, initPath: string, tokensPath: string,
                 targets.append(q4TokenAt(data.address, offset + t + 1) % config.vocab)
             }
         }
+        val timed = step == steps - 1 && steps > 1 && processEnvironmentOr("ABLA_GRAD_TRAIN_TIMES", "") == "1"
+        if (timed) {
+            platform.debugSetAlways(true)
+            platform.debugSetTimeKernels(true)
+        }
         val start = monotonicNanoseconds()
         val loss = model.trainStep(backend, inputs, targets, lr, wd)
         val nanos = monotonicNanoseconds() - start
+        if (timed) {
+            platform.debugSetAlways(false)
+            platform.debugSetTimeKernels(false)
+            trainPrintKernelTimes(platform)
+        }
         if (loss < 0.0) {
             println("train: step $step failed: ${q4TrainLastError()} ${platform.lastDiagnostic()}")
             return 1
@@ -101,4 +112,27 @@ trusted fun trainQwen4(platform: Platform, initPath: string, tokensPath: string,
     }
     if (data.address != 0) mapper.unmap(data.address, data.size)
     0
+}
+
+// The per-kernel wall times recorded so far, largest first, to stderr.
+fun trainPrintKernelTimes(platform: Platform): void {
+    val nanos = platform.debugKernelNanos()
+    val launches = platform.debugLaunchCounts()
+    var total = 0
+    val names: array<string> = []
+    for (name in nanos.keys()) {
+        total = total + (nanos.get(name) ?? 0)
+        var at = names.size
+        names.append(name)
+        while (at > 0 && (nanos.get(names[at - 1]) ?? 0) < (nanos.get(name) ?? 0)) {
+            names[at] = names[at - 1]
+            at = at - 1
+        }
+        names[at] = name
+    }
+    for (name in names) {
+        val ns = nanos.get(name) ?? 0
+        eprintln("train times: $name x${launches.get(name) ?? 0}: ${f64FromInt(ns) / 1000000.0} ms (${f64FromInt(ns) * 100.0 / f64FromInt(total)}%)")
+    }
+    eprintln("train times: total ${f64FromInt(total) / 1000000.0} ms")
 }

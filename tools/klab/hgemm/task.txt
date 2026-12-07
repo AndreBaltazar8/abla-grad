@@ -1,0 +1,25 @@
+# Task: make train_hgemm faster
+
+You are optimizing one CUDA kernel of a training engine, on an NVIDIA RTX 4090 (Ada, sm_89): 128 SMs, 72 MB L2,
+about 1 TB/s of memory bandwidth, about 165 TFLOPS of bf16 tensor-core math with f32 accumulation, 100 KB of shared
+memory per block at most (opt-in above 48 KB needs cudaFuncSetAttribute in launch_candidate).
+
+The kernel computes C = alpha * op(A) op(B) + beta * C for row-major f32 matrices, batched: batch i (0 <= i < batches)
+reads A matrix i / aDiv (element offset (i / aDiv) * sA), B matrix i / bDiv, and writes C matrix i (offset i * sC).
+op(A)(m, k) = transA ? A[k * lda + m] : A[m * lda + k]; op(B)(k, n) = transB ? B[n * ldb + k] : B[k * ldb + n].
+C is M x N with leading dimension ldc; columns n >= N of C must not be written. When beta == 0, C's old values must
+not be read (they may be garbage). The operands are f32 in memory; rounding them to bf16 for the tensor cores is
+allowed, but accumulation must stay f32 and the error may not grow beyond the current kernel's.
+
+The weighted shapes are every matrix product of one training step of a 1.7B-parameter model (1024 token rows,
+hidden size 2048, MLP 6144, attention heads of 128 over 512 positions, a 151936-word output layer benchmarked as a
+16384-column part). Forward products use transB = 1 (x W^T); backward products use transA = transB = 0 (dy W) and
+transA = 1 (dy^T x, accumulated with beta = 1). Irregular shapes are also checked for correctness only: few rows,
+odd sizes, leading dimensions not divisible by 4, K not a multiple of 32, every transpose combination.
+
+Rules:
+- Only kernel.cu changes. It must define `void launch_candidate(...)` with the same parameters as now; you choose
+  the kernels, grid and block sizes inside it. Several kernels (for example one per transpose case) are fine.
+- kernel.cu may not #include anything (the engine compiles kernels with NVRTC, without headers); built-in CUDA types
+  and intrinsics, inline PTX (mma.sync, ldmatrix, cp.async) and templates are fine.
+- No libraries (no cuBLAS, no CUTLASS), no host-side precomputation that persists between calls.

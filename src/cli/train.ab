@@ -21,6 +21,7 @@ import "../train/nccl.ab"
 import "train_qwen4.ab"
 import "../train/sft.ab"
 import "abla/fs"
+import "abla/process/environment"
 
 private fun trainUsage(): int {
     println("usage: abla-grad train --init WEIGHTS.bin --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X] [--save OUT] [--sample N] [--precision f32|bf16]\n       [--moments f32|bf16] [--recompute 1] [--tokens U32FILE] [--eval 1] [--export-gguf OUT.gguf]\n       [--world N --rank R --nccl-id FILE]   (data parallel: one process a GPU, tools/train-ranks.sh)\n       [--shard 1]   (Qwen4: weights and optimizer state split across the ranks)\n       [--sft EXAMPLES.absf]   (fine-tuning examples: loss on their completions only)")
@@ -183,9 +184,20 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
                 targets.append(tokenAt(data.address, offset + t + 1, tokenFile))
             }
         }
+        // ABLA_GRAD_TRAIN_TIMES=1: the last step times every kernel family (each launch between stream syncs)
+        val timed = step == steps - 1 && steps > 1 && processEnvironmentOr("ABLA_GRAD_TRAIN_TIMES", "") == "1"
+        if (timed) {
+            platform.debugSetAlways(true)
+            platform.debugSetTimeKernels(true)
+        }
         val start = monotonicNanoseconds()
         val loss = model.trainStep(backend, inputs, targets, lr, wd)
         val nanos = monotonicNanoseconds() - start
+        if (timed) {
+            platform.debugSetAlways(false)
+            platform.debugSetTimeKernels(false)
+            trainPrintKernelTimes(platform)
+        }
         if (loss < 0.0) {
             println("train: step $step failed: ${trainLastError()} ${platform.lastDiagnostic()}")
             return 1
