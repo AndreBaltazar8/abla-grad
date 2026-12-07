@@ -310,6 +310,77 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_q4k_indexed(const unsign
     if (lane == 0) y[static_cast<unsigned long long>(slot) * rows + row] = sum;
 }
 
+// One lane's part of a Q6_K row . x (ggml dequantize_row_q6_K): per 256-value block, ql[128], qh[64], 16 int8 scales,
+// d. Lanes 0-15 take even blocks and 16-31 odd ones; lane i covers half i / 8, positions 4 * (i % 8) .. + 3 of its 32,
+// i.e. 16 values (4 at each of +0, +32, +64, +96). Blocks are 210 bytes, so loads are 2-byte pairs.
+static __device__ __forceinline__ unsigned q6k_u32(const unsigned char *p) {
+    const unsigned short *h = reinterpret_cast<const unsigned short *>(p);
+    return static_cast<unsigned>(h[0]) | (static_cast<unsigned>(h[1]) << 16);
+}
+
+static __device__ __forceinline__ float q6k_row_dot(const unsigned char *rowp, const float *xs, unsigned blocks, unsigned lane) {
+    const unsigned i = lane % 16, n = i / 8, l0 = (i % 8) * 4, is = l0 / 16;
+    float sum = 0.0f;
+    for (unsigned b = lane / 16; b < blocks; b += 2) {
+        const unsigned char *blk = rowp + static_cast<unsigned long long>(b) * 210;
+        const unsigned a = q6k_u32(blk + n * 64 + l0);
+        const unsigned c = q6k_u32(blk + n * 64 + 32 + l0);
+        const unsigned h = q6k_u32(blk + 128 + n * 32 + l0);
+        const signed char *sc = reinterpret_cast<const signed char *>(blk + 192 + n * 8);
+        const float *xb = xs + static_cast<unsigned long long>(b) * 256 + n * 128 + l0;
+        const float4 x1 = *reinterpret_cast<const float4 *>(xb);
+        const float4 x2 = *reinterpret_cast<const float4 *>(xb + 32);
+        const float4 x3 = *reinterpret_cast<const float4 *>(xb + 64);
+        const float4 x4 = *reinterpret_cast<const float4 *>(xb + 96);
+        const float v1[4] = {x1.x, x1.y, x1.z, x1.w}, v2[4] = {x2.x, x2.y, x2.z, x2.w};
+        const float v3[4] = {x3.x, x3.y, x3.z, x3.w}, v4[4] = {x4.x, x4.y, x4.z, x4.w};
+        float s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+        #pragma unroll
+        for (unsigned k = 0; k < 4; ++k) {
+            const unsigned ba = (a >> (8 * k)) & 255u, bc = (c >> (8 * k)) & 255u, bh = (h >> (8 * k)) & 255u;
+            s1 = fmaf(float(int((ba & 15u) | ((bh & 3u) << 4)) - 32), v1[k], s1);
+            s2 = fmaf(float(int((bc & 15u) | (((bh >> 2) & 3u) << 4)) - 32), v2[k], s2);
+            s3 = fmaf(float(int((ba >> 4) | (((bh >> 4) & 3u) << 4)) - 32), v3[k], s3);
+            s4 = fmaf(float(int((bc >> 4) | (((bh >> 6) & 3u) << 4)) - 32), v4[k], s4);
+        }
+        sum += q4_half(blk + 208) * (float(sc[is]) * s1 + float(sc[is + 2]) * s2 + float(sc[is + 4]) * s3 + float(sc[is + 6]) * s4);
+    }
+    return sum;
+}
+
+// Dense Q4_K and Q6_K matvecs (GGML layouts, cols a multiple of 256): a warp a row, 8 rows a block.
+template <int BITS>
+static __device__ __forceinline__ void q4_mv_k(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols) {
+    const unsigned row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (row >= rows) return;
+    const unsigned blocks = cols / 256;
+    const unsigned char *r = w + static_cast<unsigned long long>(row) * blocks * (BITS == 4 ? 144 : 210);
+    float sum = BITS == 4 ? q4k_row_dot(r, x, blocks, lane) : q6k_row_dot(r, x, blocks, lane);
+    for (unsigned width = 16; width; width /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, width);
+    if (lane == 0) y[row] = sum;
+}
+
+extern "C" __global__ void qwen4_mv_q4k(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols) {
+    q4_mv_k<4>(w, x, y, rows, cols);
+}
+extern "C" __global__ void qwen4_mv_q6k(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols) {
+    q4_mv_k<6>(w, x, y, rows, cols);
+}
+
+// qwen4_q4k_indexed for Q6_K experts.
+extern "C" __global__ void __launch_bounds__(128) qwen4_q6k_indexed(const unsigned char *w, const float *x, float *y,
+    unsigned rows, unsigned cols, const unsigned *ids, unsigned long long stride, unsigned xStride) {
+    const unsigned row = blockIdx.x * 4 + threadIdx.x / 32;
+    const unsigned slot = blockIdx.y;
+    if (row >= rows) return;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned blocks = cols / 256;
+    const unsigned char *rowp = w + static_cast<unsigned long long>(ids[slot]) * stride + static_cast<unsigned long long>(row) * blocks * 210;
+    float sum = q6k_row_dot(rowp, x + static_cast<unsigned long long>(slot) * xStride, blocks, lane);
+    for (unsigned width = 16; width; width /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, width);
+    if (lane == 0) y[static_cast<unsigned long long>(slot) * rows + row] = sum;
+}
+
 // The routed experts' gate and up rows together: act[slot][row] = silu(gate . x) * (up . x), one warp a row.
 extern "C" __global__ void __launch_bounds__(128) qwen4_q4k_gate_up(const unsigned char *gate, const unsigned char *up,
     const float *x, float *act, unsigned rows, unsigned cols, const unsigned *ids, unsigned long long gateStride,

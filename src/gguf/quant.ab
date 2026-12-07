@@ -3,6 +3,8 @@
 // These describe stored weights; kernels unpack them on the GPU.
 val GGML_TYPE_F32 = 0
 val GGML_TYPE_F16 = 1
+val GGML_TYPE_Q5_0 = 6
+val GGML_TYPE_Q5_1 = 7
 val GGML_TYPE_Q8_0 = 8
 val GGML_TYPE_Q4_K = 12
 val GGML_TYPE_Q5_K = 13
@@ -15,6 +17,8 @@ val GGML_TYPE_NVFP4 = 40
 fun ggmlTypeName(type: int): string = when (type) {
     GGML_TYPE_F32 -> "F32"
     GGML_TYPE_F16 -> "F16"
+    GGML_TYPE_Q5_0 -> "Q5_0"
+    GGML_TYPE_Q5_1 -> "Q5_1"
     GGML_TYPE_Q8_0 -> "Q8_0"
     GGML_TYPE_Q4_K -> "Q4_K"
     GGML_TYPE_Q5_K -> "Q5_K"
@@ -28,7 +32,7 @@ fun ggmlTypeName(type: int): string = when (type) {
 // Returns the number of values encoded in a block, or zero for an unknown type.
 fun ggmlBlockElements(type: int): int = when (type) {
     GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 -> 1
-    GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL -> 32
+    GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1 -> 32
     GGML_TYPE_NVFP4 -> 64
     GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K -> 256
     else -> 0
@@ -43,6 +47,10 @@ fun ggmlBlockBytes(type: int): int = when (type) {
     // f16 scale at 0 and 16 nibble pairs at 2: the low nibbles are values 0-15, the high 16-31, each an index into
     // the non-linear table {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}.
     GGML_TYPE_IQ4_NL -> 18
+    // f16 scale at 0, the 32 high bits at 2 (u32), 16 low-nibble pairs at 6 (values 0-15 low, 16-31 high); q - 16.
+    GGML_TYPE_Q5_0 -> 22
+    // f16 scale and min at 0/2, the high bits at 4, nibble pairs at 8; q * d + m.
+    GGML_TYPE_Q5_1 -> 24
     // f16 scale/min at 0/2, 12 packed scale/min bytes at 4, and 128
     // nibble pairs at 16. Each 32-byte strip packs two groups of 32.
     GGML_TYPE_Q4_K -> 144

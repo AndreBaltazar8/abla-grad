@@ -623,8 +623,8 @@ fun qwen4Load(var backend: Backend, path: string, maxCtx: int, mtpPath: string =
     val plan = if (count == 0) full else (planDevice(config, files, offloaded) ?? return null)
     var pinnedBuffers: array<DeviceBuffer> = []
     val pinned = pinExperts(backend, files, config, offloaded, pinnedBuffers) ?? return null
-    if (embd.info.type != GGML_TYPE_Q8_0 && embd.info.type != GGML_TYPE_F32) {
-        qwen4Error = "token_embd.weight is ${ggmlTypeName(embd.info.type)}; the host gather reads Q8_0 or F32"
+    if (!qwen4HostType(embd.info.type)) {
+        qwen4Error = "token_embd.weight is ${ggmlTypeName(embd.info.type)}; the host gather reads ${qwen4HostTypes}"
         return null
     }
     var pleAddress = 0
@@ -636,8 +636,8 @@ fun qwen4Load(var backend: Backend, path: string, maxCtx: int, mtpPath: string =
             qwen4Error = "per_layer_token_embd.weight is missing"
             return null
         }
-        if (table.info.type != GGML_TYPE_IQ4_NL && table.info.type != GGML_TYPE_Q8_0) {
-            qwen4Error = "per_layer_token_embd.weight has type ${table.info.type}; the host gather reads IQ4_NL or Q8_0"
+        if (!qwen4HostType(table.info.type)) {
+            qwen4Error = "per_layer_token_embd.weight is ${ggmlTypeName(table.info.type)}; the host gather reads ${qwen4HostTypes}"
             return null
         }
         if (table.info.dims[0] != config.pleHeadDim) {
@@ -646,9 +646,9 @@ fun qwen4Load(var backend: Backend, path: string, maxCtx: int, mtpPath: string =
         }
         pleAddress = files.files[table.file].tensorAddress(table.info)
         pleType = table.info.type
-        pleRowBytes = config.pleHeadDim / 32 * (if (pleType == GGML_TYPE_IQ4_NL) 18 else 34)
+        pleRowBytes = config.pleHeadDim / ggmlBlockElements(pleType) * ggmlBlockBytes(pleType)
     }
-    val embdRowBytes = if (embd.info.type == GGML_TYPE_Q8_0) config.nEmbd / 32 * 34 else config.nEmbd * 4
+    val embdRowBytes = config.nEmbd / ggmlBlockElements(embd.info.type) * ggmlBlockBytes(embd.info.type)
     val embdAddress = files.files[embd.file].tensorAddress(embd.info)
     val arena = uploadDevice(backend, files, plan) ?? return null
     if (!qwen4RepackQ8(backend, arena, plan)) return null
@@ -735,28 +735,117 @@ private val iq4nlValues = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 
 private trusted fun Qwen4Model.dequantRow(type: int, address: int, count: int, at: int): void =
     this.dequantRowTo(nativePointerAddress(this.host.address) + at * 4, type, address, count)
 
-// Dequantizes `count` values of a Q8_0, IQ4_NL or F32 row at `address` to the host floats at `out`.
+// The table types the host gather (Qwen4Model.dequantRowTo) reads.
+private val qwen4HostTypes = "F32, Q8_0, IQ4_NL, Q5_0, Q5_1, Q4_K or Q6_K"
+private fun qwen4HostType(type: int): bool =
+    type == GGML_TYPE_F32 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 ||
+        type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K
+
+private trusted fun qwen4StoreF32(at: int, value: f32): void = ablaUnsafeStoreU32(nativePointerFromAddress(at), int(f32ToBits(value)))
+private trusted fun qwen4U8(at: int): int = ablaUnsafeLoadU8(nativePointerFromAddress(at))
+private trusted fun qwen4F16(at: int): f32 = f16ToF32(ablaUnsafeLoadU16(nativePointerFromAddress(at)))
+
+// Dequantizes `count` values of a row at `address` (one of qwen4HostTypes, ggml's dequantize_row_* layouts) to the
+// host floats at `out`.
 private trusted fun Qwen4Model.dequantRowTo(out: int, type: int, address: int, count: int): void {
     if (type == GGML_TYPE_F32) {
         ablaUnsafeCopyMemory(out, address, count * 4)
         return
     }
+    if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
+        for (block in 0 until count / 256) {
+            val y = out + block * 256 * 4
+            if (type == GGML_TYPE_Q4_K) {
+                val base = address + block * 144
+                val d = qwen4F16(base)
+                val dmin = qwen4F16(base + 2)
+                for (g in 0 until 4) {
+                    // get_scale_min_k4 for groups 2g and 2g + 1, the low and high nibbles of 32 bytes
+                    for (half in 0 until 2) {
+                        val j = 2 * g + half
+                        var sc = 0
+                        var m = 0
+                        if (j < 4) {
+                            sc = qwen4U8(base + 4 + j) & 63
+                            m = qwen4U8(base + 4 + j + 4) & 63
+                        } else {
+                            sc = (qwen4U8(base + 4 + j + 4) & 15) | ((qwen4U8(base + 4 + j - 4) >> 6) << 4)
+                            m = (qwen4U8(base + 4 + j + 4) >> 4) | ((qwen4U8(base + 4 + j) >> 6) << 4)
+                        }
+                        val d1 = d * f32FromInt(sc)
+                        val m1 = dmin * f32FromInt(m)
+                        for (l in 0 until 32) {
+                            val q = qwen4U8(base + 16 + g * 32 + l)
+                            val nibble = if (half == 0) q & 15 else q >> 4
+                            qwen4StoreF32(y + (g * 64 + half * 32 + l) * 4, d1 * f32FromInt(nibble) - m1)
+                        }
+                    }
+                }
+            } else {
+                val base = address + block * 210
+                val d = qwen4F16(base + 208)
+                for (n in 0 until 2) {
+                    val ql = base + n * 64
+                    val qh = base + 128 + n * 32
+                    val sc = base + 192 + n * 8
+                    for (l in 0 until 32) {
+                        val is = l / 16
+                        val h = qwen4U8(qh + l)
+                        val q1 = ((qwen4U8(ql + l) & 15) | ((h & 3) << 4)) - 32
+                        val q2 = ((qwen4U8(ql + l + 32) & 15) | (((h >> 2) & 3) << 4)) - 32
+                        val q3 = ((qwen4U8(ql + l) >> 4) | (((h >> 4) & 3) << 4)) - 32
+                        val q4 = ((qwen4U8(ql + l + 32) >> 4) | (((h >> 6) & 3) << 4)) - 32
+                        val s1 = qwen4U8(sc + is)
+                        val s3 = qwen4U8(sc + is + 2)
+                        val s5 = qwen4U8(sc + is + 4)
+                        val s7 = qwen4U8(sc + is + 6)
+                        val base128 = y + (n * 128 + l) * 4
+                        qwen4StoreF32(base128, d * f32FromInt((if (s1 >= 128) s1 - 256 else s1) * q1))
+                        qwen4StoreF32(base128 + 32 * 4, d * f32FromInt((if (s3 >= 128) s3 - 256 else s3) * q2))
+                        qwen4StoreF32(base128 + 64 * 4, d * f32FromInt((if (s5 >= 128) s5 - 256 else s5) * q3))
+                        qwen4StoreF32(base128 + 96 * 4, d * f32FromInt((if (s7 >= 128) s7 - 256 else s7) * q4))
+                    }
+                }
+            }
+        }
+        return
+    }
     for (block in 0 until count / 32) {
+        val y = out + block * 32 * 4
         if (type == GGML_TYPE_Q8_0) {
             val base = address + block * 34
-            val d = f16ToF32(ablaUnsafeLoadU16(nativePointerFromAddress(base)))
+            val d = qwen4F16(base)
             for (j in 0 until 32) {
-                var q = ablaUnsafeLoadU8(nativePointerFromAddress(base + 2 + j))
+                var q = qwen4U8(base + 2 + j)
                 if (q >= 128) q = q - 256
-                ablaUnsafeStoreU32(nativePointerFromAddress(out + (block * 32 + j) * 4), int(f32ToBits(d * f32FromInt(q))))
+                qwen4StoreF32(y + j * 4, d * f32FromInt(q))
+            }
+        } else if (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1) {
+            val one = type == GGML_TYPE_Q5_1
+            val base = address + block * (if (one) 24 else 22)
+            val d = qwen4F16(base)
+            val m = if (one) qwen4F16(base + 2) else f32FromInt(0)
+            val hAt = base + (if (one) 4 else 2)
+            val qh = qwen4U8(hAt) | (qwen4U8(hAt + 1) << 8) | (qwen4U8(hAt + 2) << 16) | (qwen4U8(hAt + 3) << 24)
+            for (j in 0 until 16) {
+                val q = qwen4U8(hAt + 4 + j)
+                val x0 = (q & 15) | (((qh >> j) << 4) & 16)
+                val x1 = (q >> 4) | ((qh >> (j + 12)) & 16)
+                if (one) {
+                    qwen4StoreF32(y + j * 4, f32FromInt(x0) * d + m)
+                    qwen4StoreF32(y + (j + 16) * 4, f32FromInt(x1) * d + m)
+                } else {
+                    qwen4StoreF32(y + j * 4, f32FromInt(x0 - 16) * d)
+                    qwen4StoreF32(y + (j + 16) * 4, f32FromInt(x1 - 16) * d)
+                }
             }
         } else {
             val base = address + block * 18
-            val d = f16ToF32(ablaUnsafeLoadU16(nativePointerFromAddress(base)))
+            val d = qwen4F16(base)
             for (j in 0 until 16) {
-                val q = ablaUnsafeLoadU8(nativePointerFromAddress(base + 2 + j))
-                ablaUnsafeStoreU32(nativePointerFromAddress(out + (block * 32 + j) * 4), int(f32ToBits(d * f32FromInt(iq4nlValues[q & 15]))))
-                ablaUnsafeStoreU32(nativePointerFromAddress(out + (block * 32 + j + 16) * 4), int(f32ToBits(d * f32FromInt(iq4nlValues[q >> 4]))))
+                val q = qwen4U8(base + 2 + j)
+                qwen4StoreF32(y + j * 4, d * f32FromInt(iq4nlValues[q & 15]))
+                qwen4StoreF32(y + (j + 16) * 4, d * f32FromInt(iq4nlValues[q >> 4]))
             }
         }
     }
@@ -815,6 +904,8 @@ private fun qwen4FastKind(w: WeightRef): string =
         GGML_TYPE_Q8_0 -> if (w.cols <= 8192) "q8r" else ""
         GGML_TYPE_BF16 -> "bf16"
         GGML_TYPE_F32 -> "f32"
+        GGML_TYPE_Q4_K -> "q4k"
+        GGML_TYPE_Q6_K -> "q6k"
         else -> ""
     }
 
@@ -844,6 +935,11 @@ private fun Qwen4Model.mvPair(var backend: Backend, a: WeightRef, b: WeightRef, 
 
 private fun Qwen4Model.mv(var backend: Backend, w: WeightRef, xOffset: int, yOffset: int): bool {
     val fast = qwen4FastKind(w)
+    if (fast == "q4k" || fast == "q6k") {
+        return backend.launch("qwen4_mv_$fast",
+            kernelArgs().pointer(this.arena, w.offset).pointer(this.scratch, xOffset).pointer(this.scratch, yOffset).u32(w.rows).u32(w.cols),
+            [w.rows])
+    }
     if (fast != "") {
         return backend.launch("qwen4_mv_${fast}_${qwen4ThreadsPerRow(w.rows)}",
             kernelArgs().pointer(this.arena, w.offset).pointer(this.scratch, xOffset).pointer(this.scratch, yOffset).u32(w.rows).u32(w.cols),
@@ -1022,12 +1118,13 @@ private fun Qwen4Model.experts(var backend: Backend, w: WeightRef, buf: int, xOf
     val kind = weightKind(w.type)
     val nUsed = this.config.nExpertUsed
     val rows = w.rows / this.config.nExpert
-    if (w.type == GGML_TYPE_Q4_K) {
-        // the vectorized Q4_K expert kernel (src/kernels/qwen4.ab)
-        if (buf < 0) return backend.launch("qwen4_q4k_indexed",
+    if ((w.type == GGML_TYPE_Q4_K || w.type == GGML_TYPE_Q6_K) && w.cols % 256 == 0) {
+        // the vectorized Q4_K / Q6_K expert kernels (src/kernels/qwen4.ab)
+        val name = if (w.type == GGML_TYPE_Q4_K) "qwen4_q4k_indexed" else "qwen4_q6k_indexed"
+        if (buf < 0) return backend.launch(name,
             kernelArgs().pointer(this.arena, w.offset).pointer(this.scratch, xOffset).pointer(this.scratch, yOffset).u32(rows).u32(w.cols)
                 .pointer(this.scratch, this.s.ids).u64(stride).u32(xStride), [rows, nUsed])
-        return backend.launch("qwen4_q4k_indexed",
+        return backend.launch(name,
             kernelArgs().pointer(this.pinned[buf], w.offset).pointer(this.scratch, xOffset).pointer(this.scratch, yOffset).u32(rows).u32(w.cols)
                 .pointer(this.scratch, this.s.ids).u64(stride).u32(xStride), [rows, nUsed])
     }
@@ -1224,6 +1321,11 @@ private fun Qwen4Model.mm(var backend: Backend, w: WeightRef, x: int, xStride: i
             kernelArgs().pointer(this.arena, w.offset).pointer(this.bscratch, this.b.xq).pointer(this.bscratch, this.b.xd).pointer(this.bscratch, y)
                 .u32(w.rows).u32(w.cols).u32(T).u32(yStride), [w.rows])
     }
+    if (kind == "q4k" || kind == "q6k") {
+        return backend.launch("qwen4_mm_$kind",
+            kernelArgs().pointer(this.arena, w.offset).pointer(this.bscratch, x).pointer(this.bscratch, y).u32(w.rows).u32(w.cols)
+                .u32(T).u32(xStride).u32(yStride), [w.rows])
+    }
     backend.launch("qwen4_mm_${kind}_${qwen4ThreadsPerRow(w.rows)}",
         kernelArgs().pointer(this.arena, w.offset).pointer(this.bscratch, x).pointer(this.bscratch, y).u32(w.rows).u32(w.cols)
             .u32(T).u32(xStride).u32(yStride), [w.rows])
@@ -1404,7 +1506,8 @@ private fun Qwen4Model.moeB(var backend: Backend, layer: Qwen4Layer, T: int): bo
                 b.downE + t * nUsed * n * 4, d.rows / c.nExpert, d.cols, this.bscratch, b.ids + t * nUsed * 4, nUsed, d.bytes / c.nExpert, ff,
                 this.bscratch, 0, false)
         }
-    } else if (g.type != GGML_TYPE_Q4_K || u.type != GGML_TYPE_Q4_K || d.type != GGML_TYPE_Q4_K || layer.gateBuf != layer.upBuf || layer.upBuf != layer.downBuf) {
+    } else if (g.type != GGML_TYPE_Q4_K || u.type != GGML_TYPE_Q4_K || (d.type != GGML_TYPE_Q4_K && d.type != GGML_TYPE_Q6_K) ||
+        layer.gateBuf != layer.upBuf || layer.upBuf != layer.downBuf) {
         qwen4Error = "the batched MoE needs Q4_K experts kept in one place"
         return false
     } else if (layer.gateBuf < 0) {
@@ -1412,7 +1515,7 @@ private fun Qwen4Model.moeB(var backend: Backend, layer: Qwen4Layer, T: int): bo
             kernelArgs().pointer(this.arena, g.offset).pointer(this.arena, u.offset).pointer(this.bscratch, b.mixed).pointer(this.bscratch, b.actE)
                 .u32(rows).u32(g.cols).pointer(this.bscratch, b.ids).u64(g.bytes / c.nExpert).u64(u.bytes / c.nExpert).u32(nUsed).u32(n),
             [rows, nUsed * T])
-        ok = ok && backend.launch("qwen4_q4k_indexed",
+        ok = ok && backend.launch(if (d.type == GGML_TYPE_Q4_K) "qwen4_q4k_indexed" else "qwen4_q6k_indexed",
             kernelArgs().pointer(this.arena, d.offset).pointer(this.bscratch, b.actE).pointer(this.bscratch, b.downE).u32(d.rows / c.nExpert)
                 .u32(d.cols).pointer(this.bscratch, b.ids).u64(d.bytes / c.nExpert).u32(c.nFfExp), [d.rows / c.nExpert, nUsed * T])
     } else {
@@ -1420,7 +1523,7 @@ private fun Qwen4Model.moeB(var backend: Backend, layer: Qwen4Layer, T: int): bo
             kernelArgs().pointer(this.pinned[layer.gateBuf], g.offset).pointer(this.pinned[layer.upBuf], u.offset).pointer(this.bscratch, b.mixed)
                 .pointer(this.bscratch, b.actE).u32(rows).u32(g.cols).pointer(this.bscratch, b.ids).u64(g.bytes / c.nExpert)
                 .u64(u.bytes / c.nExpert).u32(nUsed).u32(n), [rows, nUsed * T])
-        ok = ok && backend.launch("qwen4_q4k_indexed",
+        ok = ok && backend.launch(if (d.type == GGML_TYPE_Q4_K) "qwen4_q4k_indexed" else "qwen4_q6k_indexed",
             kernelArgs().pointer(this.pinned[layer.downBuf], d.offset).pointer(this.bscratch, b.actE).pointer(this.bscratch, b.downE)
                 .u32(d.rows / c.nExpert).u32(d.cols).pointer(this.bscratch, b.ids).u64(d.bytes / c.nExpert).u32(c.nFfExp),
             [d.rows / c.nExpert, nUsed * T])

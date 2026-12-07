@@ -777,6 +777,12 @@ private fun q4MvShape(args: KernelArgs, problem: array<int>): bool =
     args.words[3] == problem[0] && args.words[4] > 0 && args.words[4] % 256 == 0 && args.words[0] % 16 == 0 && args.words[1] % 16 == 0
 private fun q4RepackShape(args: KernelArgs, problem: array<int>): bool =
     problem[0] > 0 && args.words[1] > 0 && args.words[1] % 256 == 0 && args.words[1] <= 8192 && args.words[0] % 16 == 0
+// Q4_K/Q6_K rows: cols a multiple of 256, x 16-byte aligned, the weights 4- (Q4_K) or 2-byte (Q6_K) aligned
+private fun q4MvKShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[3] == problem[0] && args.words[4] > 0 && args.words[4] % 256 == 0 && args.words[0] % 4 == 0 && args.words[1] % 16 == 0
+private fun q4Q6kIndexedShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[3] == problem[0] && args.words[4] > 0 && args.words[4] % 256 == 0 && problem[1] >= 1 &&
+        args.words[0] % 2 == 0 && args.words[1] % 16 == 0 && args.words[6] % 2 == 0 && args.words[7] % 4 == 0
 private val q4MvArgs = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32]
 private fun q4HcUpPreShape(args: KernelArgs, problem: array<int>): bool =
     args.words[4] == problem[0] && args.words[5] > 0 && args.words[5] % 256 == 0 && args.words[5] <= 1024 && args.words[0] % 16 == 0
@@ -803,6 +809,8 @@ private fun q4Mm8Shape(args: KernelArgs, problem: array<int>): bool =
         args.words[0] % 16 == 0 && args.words[1] % 16 == 0
 private val cudaQwen4BatchKernels = [
     CudaKernelSpec("qwen4_mm_q8r_32", kernelQwen4Batch, 8, 256, q4MmArgs, q4MmShape),
+    CudaKernelSpec("qwen4_mm_q4k", kernelQwen4Batch, 8, 256, q4MmArgs, { args, problem -> q4MvKShape(args, problem) && q4T(args.words[5]) && args.words[6] % 4 == 0 }),
+    CudaKernelSpec("qwen4_mm_q6k", kernelQwen4Batch, 8, 256, q4MmArgs, { args, problem -> q4MvKShape(args, problem) && q4T(args.words[5]) && args.words[6] % 4 == 0 }),
     CudaKernelSpec("qwen4_mm_q8r_128", kernelQwen4Batch, 2, 256, q4MmArgs, q4MmShape),
     CudaKernelSpec("qwen4_mm_q8r_256", kernelQwen4Batch, 1, 256, q4MmArgs, q4MmShape),
     CudaKernelSpec("qwen4_mm_bf16_32", kernelQwen4Batch, 8, 256, q4MmArgs, q4MmShape),
@@ -870,6 +878,9 @@ private val cudaQwen4Kernels = [
     CudaKernelSpec("qwen4_hc_post_norm", kernelQwen4, 1, 1024, [q4P, q4P, q4P, q4P, q4P, q4F, q4U, q4F, q4U], q4HcPostNormShape),
     CudaKernelSpec("qwen4_q8_repack", kernelQwen4, 1, 256, [KERNEL_ARG_POINTER, KERNEL_ARG_U32], q4RepackShape),
     CudaKernelSpec("qwen4_mv_q8r_32", kernelQwen4, 8, 256, q4MvArgs, q4MvShape),
+    CudaKernelSpec("qwen4_mv_q4k", kernelQwen4, 8, 256, q4MvArgs, q4MvKShape),
+    CudaKernelSpec("qwen4_mv_q6k", kernelQwen4, 8, 256, q4MvArgs, q4MvKShape),
+    CudaKernelSpec("qwen4_q6k_indexed", kernelQwen4, 4, 128, [q4P, q4P, q4P, q4U, q4U, q4P, KERNEL_ARG_U64, q4U], q4Q6kIndexedShape, 2),
     CudaKernelSpec("qwen4_mv_q8r_128", kernelQwen4, 2, 256, q4MvArgs, q4MvShape),
     CudaKernelSpec("qwen4_mv_q8r_256", kernelQwen4, 1, 256, q4MvArgs, q4MvShape),
     CudaKernelSpec("qwen4_mv_bf16_32", kernelQwen4, 8, 256, q4MvArgs, q4MvShape),

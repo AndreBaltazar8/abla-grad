@@ -169,6 +169,26 @@ Q4_MM8(qwen4_mm8_q8r_32, 32)
 Q4_MM8(qwen4_mm8_q8r_128, 128)
 Q4_MM8(qwen4_mm8_q8r_256, 256)
 
+// y[t][row] = W[row] . x[t] for Q4_K or Q6_K W: a warp a row, the row's chunks re-read (from L1) for each token.
+template <int BITS>
+static __device__ __forceinline__ void q4_mm_k(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols,
+    unsigned T, unsigned xStride, unsigned yStride) {
+    const unsigned row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (row >= rows) return;
+    const unsigned blocks = cols / 256;
+    const unsigned char *r = w + static_cast<unsigned long long>(row) * blocks * (BITS == 4 ? 144 : 210);
+    for (unsigned t = 0; t < T; ++t) {
+        const float *xt = x + static_cast<unsigned long long>(t) * xStride;
+        float sum = BITS == 4 ? q4k_row_dot(r, xt, blocks, lane) : q6k_row_dot(r, xt, blocks, lane);
+        for (unsigned width = 16; width; width /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, width);
+        if (lane == 0) y[static_cast<unsigned long long>(t) * yStride + row] = sum;
+    }
+}
+extern "C" __global__ void qwen4_mm_q4k(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols, unsigned T,
+    unsigned xStride, unsigned yStride) { q4_mm_k<4>(w, x, y, rows, cols, T, xStride, yStride); }
+extern "C" __global__ void qwen4_mm_q6k(const unsigned char *w, const float *x, float *y, unsigned rows, unsigned cols, unsigned T,
+    unsigned xStride, unsigned yStride) { q4_mm_k<6>(w, x, y, rows, cols, T, xStride, yStride); }
+
 // res[t][c][i] = emb[t][i].
 extern "C" __global__ void qwen4_hc_init_b(const float *emb, float *res, unsigned n, unsigned hc, unsigned T, unsigned embStride) {
     const unsigned long long item = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
