@@ -1335,6 +1335,9 @@ trusted fun Qwen4Model.readLogits(var backend: Backend): array<f32>? {
 // and from the decode path's numerics, which a draft verification should match.
 private val qwen4Int8Activations = processEnvironmentOr("ABLA_GRAD_QWEN4_INT8_ACT", "") != ""
 
+// ABLA_GRAD_QWEN4_Q4K_MM=old keeps the batched Q4_K matmul on the decode-once kernel (q4_mm_k), for comparison.
+private val qwen4Q4kKernels = processEnvironmentOr("ABLA_GRAD_QWEN4_Q4K_MM", "") != "old"
+
 // y[t] = W . x[t] over the batch scratch, for t < T (token strides in floats).
 private fun Qwen4Model.mm(var backend: Backend, w: WeightRef, x: int, xStride: int, y: int, yStride: int, T: int): bool {
     val kind = qwen4FastKind(w)
@@ -1350,6 +1353,15 @@ private fun Qwen4Model.mm(var backend: Backend, w: WeightRef, x: int, xStride: i
         return ok && backend.launch("qwen4_mm8_q8r_${qwen4ThreadsPerRow(w.rows)}",
             kernelArgs().pointer(this.arena, w.offset).pointer(this.bscratch, this.b.xq).pointer(this.bscratch, this.b.xd).pointer(this.bscratch, y)
                 .u32(w.rows).u32(w.cols).u32(T).u32(yStride), [w.rows])
+    }
+    if (kind == "q4k" && qwen4Q4kKernels) {
+        // CUDA cores (Qwen4's own kernel) for tall matrices and few tokens, where a tensor-core tile of 8 tokens wastes most
+        // of its columns; tensor cores elsewhere (measured on the uncensored GGUF's shapes at T = 2, 3, 4 and 8)
+        val name = if (T == 1 || (w.rows >= 8192 && T == 2) || (w.rows >= 12288 && T == 3)) "qwen4_mm_q4k_cc$T"
+            else if (w.cols >= 4096 || w.rows <= 1024) "qwen4_mm_q4k_tc16" else "qwen4_mm_q4k_tc8"
+        return backend.launch(name,
+            kernelArgs().pointer(this.arena, w.offset).pointer(this.bscratch, x).pointer(this.bscratch, y).u32(w.rows).u32(w.cols)
+                .u32(T).u32(xStride).u32(yStride), [w.rows])
     }
     if (kind == "q4k" || kind == "q6k") {
         return backend.launch("qwen4_mm_$kind",

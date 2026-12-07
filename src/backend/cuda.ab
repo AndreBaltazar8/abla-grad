@@ -803,12 +803,21 @@ private fun q4MmShape(args: KernelArgs, problem: array<int>): bool =
 private val q4MmArgs = [q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4U]
 private fun q4Any(args: KernelArgs, problem: array<int>): bool = problem[0] > 0
 private fun q4Tokens2(args: KernelArgs, problem: array<int>): bool = q4T(problem[1])
+// the tensor-core Q4_K matmul: 8-byte quant and 16-byte x loads (rows 8-byte aligned), x token stride a multiple of 4
+private fun q4MmQ4kTcShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[3] == problem[0] && args.words[4] > 0 && args.words[4] % 256 == 0 && q4T(args.words[5]) &&
+        args.words[0] % 8 == 0 && args.words[1] % 16 == 0 && args.words[6] % 4 == 0
 private val q4Mm8Args = [q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4U]
 private fun q4Mm8Shape(args: KernelArgs, problem: array<int>): bool =
     args.words[4] == problem[0] && args.words[5] > 0 && args.words[5] % 256 == 0 && q4T(args.words[6]) &&
         args.words[0] % 16 == 0 && args.words[1] % 16 == 0
 private val cudaQwen4BatchKernels = [
     CudaKernelSpec("qwen4_mm_q8r_32", kernelQwen4Batch, 8, 256, q4MmArgs, q4MmShape),
+    CudaKernelSpec("qwen4_mm_q4k_tc8", kernelQwen4Batch, 16, 256, q4MmArgs, q4MmQ4kTcShape),
+    CudaKernelSpec("qwen4_mm_q4k_tc16", kernelQwen4Batch, 16, 512, q4MmArgs, q4MmQ4kTcShape),
+    CudaKernelSpec("qwen4_mm_q4k_cc1", kernelQwen4Batch, 8, 256, q4MmArgs, { args, problem -> q4MvKShape(args, problem) && args.words[5] == 1 }),
+    CudaKernelSpec("qwen4_mm_q4k_cc2", kernelQwen4Batch, 8, 256, q4MmArgs, { args, problem -> q4MvKShape(args, problem) && args.words[5] == 2 }),
+    CudaKernelSpec("qwen4_mm_q4k_cc3", kernelQwen4Batch, 8, 256, q4MmArgs, { args, problem -> q4MvKShape(args, problem) && args.words[5] == 3 }),
     CudaKernelSpec("qwen4_mm_q4k", kernelQwen4Batch, 8, 256, q4MmArgs, { args, problem -> q4MvKShape(args, problem) && q4T(args.words[5]) && args.words[6] % 4 == 0 }),
     CudaKernelSpec("qwen4_mm_q6k", kernelQwen4Batch, 8, 256, q4MmArgs, { args, problem -> q4MvKShape(args, problem) && q4T(args.words[5]) && args.words[6] % 4 == 0 }),
     CudaKernelSpec("qwen4_mm_q8r_128", kernelQwen4Batch, 2, 256, q4MmArgs, q4MmShape),
