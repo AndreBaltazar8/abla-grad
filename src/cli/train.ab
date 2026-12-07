@@ -1,0 +1,101 @@
+// `abla-grad train --init WEIGHTS --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X]`: trains the small
+// Llama-style model of tools/train_ref.py from its weight file on a text file's bytes, printing each step's loss.
+import "abla/io"
+import "abla/text"
+import "abla/integer"
+import "abla/float"
+import "abla/float/text"
+import "abla/process/time"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "../backend/backend.ab"
+import "../backend/platform.ab"
+import "../gguf/mapping.ab"
+import "../train/llama_train.ab"
+
+private fun trainUsage(): int {
+    println("usage: abla-grad train --init WEIGHTS.bin --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X]")
+    2
+}
+
+private trusted fun u32At(address: int): int = ablaUnsafeLoadU32(nativePointerFromAddress(address))
+private trusted fun f32At(address: int): f32 = f32FromBits(u32(ablaUnsafeLoadU32(nativePointerFromAddress(address))))
+private trusted fun byteAt(address: int): int = ablaUnsafeLoadU8(nativePointerFromAddress(address))
+
+trusted fun cmdTrain(platform: Platform, args: array<string>): int {
+    var initPath = ""
+    var dataPath = ""
+    var steps = 20
+    var batch = 4
+    var seq = 64
+    var lr = 0.001
+    var wd = 0.1
+    var i = 0
+    while (i + 1 < args.size) {
+        val flag = args[i]
+        val value = args[i + 1]
+        when (flag) {
+            "--init" -> initPath = value
+            "--data" -> dataPath = value
+            "--steps" -> steps = value.parseInt() ?? -1
+            "--batch" -> batch = value.parseInt() ?? -1
+            "--seq" -> seq = value.parseInt() ?? -1
+            "--lr" -> lr = f64Parse(value)
+            "--wd" -> wd = f64Parse(value)
+            else -> return trainUsage()
+        }
+        i += 2
+    }
+    if (i != args.size || initPath == "" || dataPath == "" || steps < 1 || batch < 1 || seq < 2) return trainUsage()
+    val mapper = platform.fileMapper()
+    val init = mapper.map(initPath, 36)
+    if (init.address == 0) {
+        println("train: cannot map $initPath (${init.failed})")
+        return 1
+    }
+    val data = mapper.map(dataPath, seq + 2)
+    if (data.address == 0) {
+        println("train: cannot map $dataPath (${data.failed})")
+        return 1
+    }
+    if (u32At(init.address) != 0x52544241 || u32At(init.address + 4) != 1) {
+        println("train: $initPath is not an ABTR version 1 weight file")
+        return 1
+    }
+    val config = TrainConfig(u32At(init.address + 8), u32At(init.address + 12), u32At(init.address + 16), u32At(init.address + 20),
+        u32At(init.address + 24), f32At(init.address + 28), f32At(init.address + 32), batch, seq)
+    if (config.vocab != 256 || config.dim % config.heads != 0 || config.headDim() % 2 != 0) {
+        println("train: the weight file's configuration is not one this trainer handles (byte vocabulary, even head size)")
+        return 1
+    }
+    var backend = platform.createBackend(0) ?? return 1
+    val created = trainModelCreate(backend, config, init.address + 36, init.size - 36)
+    if (created == null) println("train: ${trainLastError()} ${platform.lastDiagnostic()}")
+    var model = move(created) ?? return 1
+    val span = data.size - seq - 1
+    var total = 0
+    for (step in 0 until steps) {
+        val inputs: array<int> = []
+        val targets: array<int> = []
+        for (b in 0 until batch) {
+            val offset = ((step * batch + b) * seq) % span
+            for (t in 0 until seq) {
+                inputs.append(byteAt(data.address + offset + t))
+                targets.append(byteAt(data.address + offset + t + 1))
+            }
+        }
+        val start = monotonicNanoseconds()
+        val loss = model.trainStep(backend, inputs, targets, lr, wd)
+        val nanos = monotonicNanoseconds() - start
+        if (loss < 0.0) {
+            println("train: step $step failed: ${trainLastError()} ${platform.lastDiagnostic()}")
+            return 1
+        }
+        if (step > 0) total += nanos
+        println("step $step loss $loss (${f64FromInt(nanos) / 1000000.0} ms)")
+    }
+    if (steps > 1) eprintln("train: ${f64FromInt(total) / 1000000.0 / f64FromInt(steps - 1)} ms a step after the first")
+    mapper.unmap(init.address, init.size)
+    mapper.unmap(data.address, data.size)
+    0
+}

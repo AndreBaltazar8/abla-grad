@@ -16,6 +16,7 @@ import "cli/spec_check.ab"
 import "cli/chat_session.ab"
 import "serve/server.ab"
 import "cli/decode_bench.ab"
+import "cli/train.ab"
 
 // Commands: compare, info; tokenize and logits arrive with the tokenizer (ablac-90) and the model graph.
 fun appMain(platform: Platform): int {
@@ -40,6 +41,7 @@ fun appMain(platform: Platform): int {
     if (command == "serve") return cmdServe(platform, args)
     if (command == "decode-bench") return cmdDecodeBench(platform, args)
     if (command == "compare-tensors") return cmdCompareTensors(args)
+    if (command == "train") return cmdTrain(platform, args)
     println("abla-grad: commands: compare <oracle.grdl> <ours.grdl> [--tolerances file]\n       abla-grad info <model.gguf>   (tokenize, logits, generate; see README.md)")
     if (command == "") 0 else 2
 }
