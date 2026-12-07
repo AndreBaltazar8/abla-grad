@@ -537,4 +537,110 @@ extern "C" __global__ void q4t_add3(const float *a, const float *b, const float 
     const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = a[i] + b[i] + c[i];
 }
+// ---- QSA past the indexer's budget: each query attends to its top-k 4-token blocks (by the indexer) and the tail of
+// its incomplete block. The indexer only selects (no gradient), as in transformers.
+static __device__ __forceinline__ void q4t_rope_half(float *x, unsigned rd, unsigned pos, float base) {
+    // rotate-half over the first rd values, in place (the caller syncs)
+    const unsigned half = rd / 2;
+    for (unsigned p = threadIdx.x; p < half; p += blockDim.x) {
+        const float angle = float(pos) / powf(base, float(2 * p) / float(rd));
+        const float c = cosf(angle), s = sinf(angle);
+        const float a = x[p], b = x[p + half];
+        x[p] = a * c - b * s;
+        x[p + half] = b * c + a * s;
+    }
+}
+
+// pooled[b, j] = rope_{j * ratio}(rmsnorm(mean of the raw keys of block j) (1 + w)); raw keys at rawk + n * stride
+extern "C" __global__ void q4t_qsa_pool(const float *rawk, const float *w, float *pooled, unsigned T, unsigned stride, unsigned ratio,
+    unsigned d, float eps, float base, unsigned rd) {
+    __shared__ float x[256];
+    __shared__ float scratch[33];
+    const unsigned blocks = T / ratio, b = blockIdx.x / blocks, j = blockIdx.x % blocks;
+    float sq = 0.0f;
+    for (unsigned i = threadIdx.x; i < d; i += blockDim.x) {
+        float sum = 0.0f;
+        for (unsigned r = 0; r < ratio; ++r) sum += rawk[((unsigned long long)b * T + j * ratio + r) * stride + i];
+        x[i] = sum / float(ratio);
+        sq += x[i] * x[i];
+    }
+    const float rs = rsqrtf(q4t_block_sum(sq, scratch) / float(d) + eps);
+    for (unsigned i = threadIdx.x; i < d; i += blockDim.x) x[i] = x[i] * rs * (1.0f + w[i]);
+    __syncthreads();
+    q4t_rope_half(x, rd, j * ratio, base);
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < d; i += blockDim.x) pooled[((unsigned long long)b * blocks + j) * d + i] = x[i];
+}
+
+// a block per (sequence, query t): the indexer's scores of the complete blocks (sum over its heads of relu(q_h . k_j),
+// over sqrt(d)), the top `topk` of them and the tail into mask[b, t, :] (1: attend). Ties (blocks whose every dot is
+// negative score exactly 0) go to the lower block; torch's topk leaves their order unspecified.
+extern "C" __global__ void q4t_qsa_select(const float *qn, const float *pooled, float *scores, unsigned char *mask, unsigned T,
+    unsigned heads, unsigned d, unsigned ratio, unsigned topk, float base, unsigned rd) {
+    __shared__ float q[1024];
+    const unsigned b = blockIdx.x / T, t = blockIdx.x % T, blocks = T / ratio, complete = (t + 1) / ratio;
+    const unsigned long long n = (unsigned long long)b * T + t;
+    for (unsigned i = threadIdx.x; i < heads * d; i += blockDim.x) q[i] = qn[n * heads * d + i];
+    __syncthreads();
+    for (unsigned h = 0; h < heads; ++h) {
+        q4t_rope_half(q + h * d, rd, t, base);
+        __syncthreads();
+    }
+    float *sc = scores + n * blocks;
+    for (unsigned j = threadIdx.x; j < complete; j += blockDim.x) {
+        const float *k = pooled + ((unsigned long long)b * blocks + j) * d;
+        float sum = 0.0f;
+        for (unsigned h = 0; h < heads; ++h) {
+            float dot = 0.0f;
+            for (unsigned i = 0; i < d; ++i) dot += q[h * d + i] * k[i];
+            sum += fmaxf(dot, 0.0f);
+        }
+        sc[j] = sum / sqrtf(float(d));
+    }
+    __syncthreads();
+    unsigned char *row = mask + n * T;
+    for (unsigned s = threadIdx.x; s < T; s += blockDim.x) {
+        unsigned char keep = 0;
+        if (s <= t) {
+            const unsigned j = s / ratio;
+            if (j >= complete || complete <= topk) {
+                keep = 1;
+            } else {
+                // the block's rank among the complete blocks
+                unsigned rank = 0;
+                const float mine = sc[j];
+                for (unsigned i = 0; i < complete && rank < topk; ++i) rank += sc[i] > mine || (sc[i] == mine && i < j);
+                keep = rank < topk;
+            }
+        }
+        row[s] = keep;
+    }
+}
+
+// softmax in place over rows of T scores (row (b * H + h) * T + i) where mask[b, i, :] allows
+extern "C" __global__ void q4t_softmax_masked(float *S, const unsigned char *mask, unsigned T, unsigned H) {
+    __shared__ float scratch[33];
+    const unsigned long long r = blockIdx.x;
+    const unsigned i = r % T, b = r / ((unsigned long long)H * T);
+    float *row = S + r * T;
+    const unsigned char *mk = mask + ((unsigned long long)b * T + i) * T;
+    float m = -3.402823466e38f;
+    for (unsigned j = threadIdx.x; j < T; j += blockDim.x) if (mk[j]) m = fmaxf(m, row[j]);
+    for (unsigned width = 16; width; width /= 2) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, width));
+    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    __syncthreads();
+    if (lane == 0) scratch[warp] = m;
+    __syncthreads();
+    if (warp == 0) {
+        m = lane < blockDim.x / 32 ? scratch[lane] : -3.402823466e38f;
+        for (unsigned width = 16; width; width /= 2) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, width));
+        if (lane == 0) scratch[32] = m;
+    }
+    __syncthreads();
+    m = scratch[32];
+    float sum = 0.0f;
+    for (unsigned j = threadIdx.x; j < T; j += blockDim.x) if (mk[j]) sum += expf(row[j] - m);
+    sum = q4t_block_sum(sum, scratch);
+    for (unsigned j = threadIdx.x; j < T; j += blockDim.x) row[j] = mk[j] ? expf(row[j] - m) / sum : 0.0f;
+}
 """

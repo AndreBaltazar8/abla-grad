@@ -31,7 +31,9 @@ class Q4Config(val vocab: int, val dim: int, val layers: int, val heads: int, va
     // pleHeadDim, the conv width, each head's vocabulary and first table row, the table's rows and shards, the EOS id;
     // the hash multipliers come from the checkpoint at load
     val pleLayer: int, val ngram: int, val pleDim: int, val pleHeads: int, val pleHeadDim: int, val pleConvK: int, val pleVocab: array<int>,
-    val pleOffsets: array<int>, val pleRows: int, val pleParts: int, val eos: int, val pleMultipliers: array<int>)
+    val pleOffsets: array<int>, val pleRows: int, val pleParts: int, val eos: int, val pleMultipliers: array<int>,
+    // QSA: the indexer's query heads and head size, its token budget and block size (its key heads: one)
+    val idxHeads: int, val idxDim: int, val budget: int, val ratio: int)
 
 // the DeltaNet's chunk for saving the recurrent state in the forward
 val Q4_GDN_CHUNK = 64
@@ -42,6 +44,9 @@ fun Q4Config.linKey(): int = this.linKeyHeads * this.linKeyDim
 fun Q4Config.linValue(): int = this.linValueHeads * this.linValueDim
 fun Q4Config.convDim(): int = 2 * this.linKey() + this.linValue()
 fun Q4Config.chunks(): int = (this.seq + Q4_GDN_CHUNK - 1) / Q4_GDN_CHUNK
+// sequences past the budget attend sparsely (at most, every earlier token is selected)
+fun Q4Config.sparse(): bool = this.seq > this.budget
+fun Q4Config.idxBlocks(): int = this.seq / this.ratio
 
 private var q4Error = ""
 fun q4TrainLastError(): string = q4Error
@@ -105,8 +110,9 @@ fun q4TrainConfig(dir: string, batch: int, seq: int): Q4Config? {
     val headDim = c.getInt("head_dim")
     val partial = if (rope.has("partial_rotary_factor")) q4Number(rope.get("partial_rotary_factor")) else 1.0
     val budget = c.getInt("indexer_budget")
-    if (seq > budget) {
-        q4Error = "sequences of more than indexer_budget ($budget) tokens need the sparse attention, not trained yet"
+    val ratio = c.getInt("indexer_compress_ratio")
+    if (seq > budget && (c.getInt("indexer_kv_heads") != 1 || seq % ratio != 0)) {
+        q4Error = "sparse attention needs one indexer key head and sequences a multiple of $ratio tokens"
         return null
     }
     Q4Config(c.getInt("vocab_size"), c.getInt("hidden_size"), layers, c.getInt("num_attention_heads"), c.getInt("num_key_value_heads"),
@@ -116,7 +122,7 @@ fun q4TrainConfig(dir: string, batch: int, seq: int): Q4Config? {
         batch, seq, c.getInt("linear_num_key_heads"), c.getInt("linear_num_value_heads"), c.getInt("linear_key_head_dim"),
         c.getInt("linear_value_head_dim"), c.getInt("linear_conv_kernel_dim"), pleLayer, ngram, pleDim, pleHeads,
         if (pleHeads > 0) pleDim / pleHeads else 0, c.getInt("ple_conv_kernel_size"), pleVocab, pleOffsets, pleRows, c.getInt("split_ngram_parts"),
-        eos, [])
+        eos, [], c.getInt("indexer_n_heads"), c.getInt("indexer_head_dim"), budget, ratio)
 }
 
 private fun q4IsPrime(value: int): bool {
@@ -178,7 +184,9 @@ private fun Q4Registry.addExperts(name: string, experts: int, per: int, hfPrefix
 // A hyper-connection mixer's weights: the grouped norm, the low-rank gate's down and up, the stream injection.
 class Q4Mixer(val norm: int, val down: int, val up: int, val inject: int)
 
-class Q4AttnParams(val q: int, val k: int, val v: int, val o: int, val qNorm: int, val kNorm: int)
+// idx*: the QSA indexer's weights, in the frozen buffer (-1 when the sequences fit the budget)
+class Q4AttnParams(val q: int, val k: int, val v: int, val o: int, val qNorm: int, val kNorm: int, val idxQK: int, val idxQNorm: int,
+    val idxKNorm: int)
 
 class Q4MoeParams(val router: int, val w1: int, val w3: int, val w2: int, val s1: int, val s3: int, val s2: int, val sGate: int)
 
@@ -217,7 +225,9 @@ class Q4LayerActs(val ra: int, val rb: int, val a: Q4MixActs, val b: Q4MixActs,
     val beta: int, val gg: int, val lo: int, val rg: int, val yo: int, val states: int,
     // PLE
     val e: int, val pkey: int, val pkeyN: int, val rpk: int, val pvalue: int, val pqN: int, val rpq: int, val graw: int, val gv: int, val gvn: int,
-    val rpc: int, val cpre: int, val cy: int)
+    val rpc: int, val cpre: int, val cy: int,
+    // QSA selection: the indexer's queries and keys, the normed queries and their 1/rms, pooled block keys, scores, the mask
+    val iq: int, val ik: int, val iqn: int, val irq: int, val pooled: int, val iscores: int, val mask: int)
 
 class Q4Scratch(val dR: int, val dxn: int, val du: int, val ds: int, val dlo: int, val dinj: int, val dv: int, val dmixed: int, val dout: int,
     val da: int, val dO: int, val dgate: int, val doh: int, val dp: int, val dqh: int, val dkFull: int, val dvFull: int, val dkh: int,
@@ -262,6 +272,8 @@ resource class Q4TrainModel(
     val logits: int,
     val s: Q4Scratch,
     val params: DeviceBuffer,
+    val frozen: DeviceBuffer,
+    val frozenSlots: array<HfSlot>,
     val gradEmbed: DeviceBuffer,
     val gradTail: DeviceBuffer,
     val gradLayer: DeviceBuffer,
@@ -294,6 +306,8 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
     val F = c.ffn
     val Fs = c.sharedFfn
     var r = Q4Registry(0, Map(), [])
+    // weights that only select (the QSA indexer): loaded, never trained
+    var fr = Q4Registry(0, Map(), [])
     val embed = r.add("embed", c.vocab * D, "model.embed_tokens.weight")
     val layers: array<Q4LayerParams> = []
     var largestLayer = 0
@@ -319,12 +333,15 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
                 r.add("$l.ple_norm_conv", HD, pp + "norm_conv.weight"), r.add("$l.ple_conv", HD * c.pleConvK, pp + "conv1d.weight"))
         }
         val attnMix = addMixer(r, "$l.attn_hc", at + "attn_hyper_connection", c, true)
-        var attn = Q4AttnParams(-1, -1, -1, -1, -1, -1)
+        var attn = Q4AttnParams(-1, -1, -1, -1, -1, -1, -1, -1, -1)
         var lin = Q4LinParams(-1, -1, -1, -1, -1, -1, -1, -1, -1)
         if (c.attention[l]) {
             attn = Q4AttnParams(r.add("$l.q", 2 * H * hd * D, at + "self_attn.q_proj.weight"), r.add("$l.k", KV * hd * D, at + "self_attn.k_proj.weight"),
                 r.add("$l.v", KV * hd * D, at + "self_attn.v_proj.weight"), r.add("$l.o", D * H * hd, at + "self_attn.o_proj.weight"),
-                r.add("$l.q_norm", hd, at + "self_attn.q_norm.weight"), r.add("$l.k_norm", hd, at + "self_attn.k_norm.weight"))
+                r.add("$l.q_norm", hd, at + "self_attn.q_norm.weight"), r.add("$l.k_norm", hd, at + "self_attn.k_norm.weight"),
+                if (c.sparse()) fr.add("$l.idx_qk", (c.idxHeads + 1) * c.idxDim * D, at + "self_attn.indexer.index_qk_proj.weight") else -1,
+                if (c.sparse()) fr.add("$l.idx_q_norm", c.idxDim, at + "self_attn.indexer.q_layernorm.weight") else -1,
+                if (c.sparse()) fr.add("$l.idx_k_norm", c.idxDim, at + "self_attn.indexer.k_layernorm.weight") else -1)
         } else {
             val lp = at + "linear_attn."
             val Hv = c.linValueHeads
@@ -365,7 +382,11 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
         a.take(N * c.linValueHeads), a.take(N * c.linValueHeads), a.take(N * c.linValue()), a.take(N * c.linValueHeads), a.take(N * c.linValue()),
         a.take(c.batch * c.linValueHeads * c.chunks() * c.linKeyDim * c.linValueDim),
         a.take(N * c.pleDim), a.take(N * HD), a.take(N * HD), a.take(N * c.hc), a.take(N * D), a.take(N * HD), a.take(N * c.hc), a.take(N * c.hc),
-        a.take(N * HD), a.take(N * HD), a.take(N * c.hc), a.take(N * HD), a.take(N * HD))
+        a.take(N * HD), a.take(N * HD), a.take(N * c.hc), a.take(N * HD), a.take(N * HD),
+        a.take(if (c.sparse()) N * c.idxHeads * c.idxDim else 0), a.take(if (c.sparse()) N * c.idxDim else 0),
+        a.take(if (c.sparse()) N * c.idxHeads * c.idxDim else 0), a.take(if (c.sparse()) N * c.idxHeads else 0),
+        a.take(if (c.sparse()) c.batch * c.idxBlocks() * c.idxDim else 0), a.take(if (c.sparse()) N * c.idxBlocks() else 0),
+        a.take(if (c.sparse()) (N * c.seq + 3) / 4 else 0))
     val fmix = mixActs(a, c)
     val logits = a.take(N * c.vocab)
     var k = Q4Cursor()
@@ -384,6 +405,7 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
         k.take(N * P), k.take(N * HD), k.take(N * HD), k.take(N * HD), k.take(N * D), k.take(N * HD), k.take(N * HD), k.take(N * HD), k.take(N * c.pleDim))
 
     val params = allocateBuffer(backend, bytes, "parameters", { message -> q4Error = message }) ?? return null
+    val frozen = allocateBuffer(backend, if (fr.at > 0) fr.at else 256, "indexer weights", { message -> q4Error = message }) ?? return null
     val gradEmbed = allocateBuffer(backend, c.vocab * D * 4, "embedding gradients", { message -> q4Error = message }) ?? return null
     val gradTail = allocateBuffer(backend, bytes - tailStart, "output gradients", { message -> q4Error = message }) ?? return null
     val gradLayer = allocateBuffer(backend, largestLayer, "layer gradients", { message -> q4Error = message }) ?? return null
@@ -396,7 +418,7 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
     if (hostBytes < c.vocab * 4) hostBytes = c.vocab * 4
     if (hostBytes < E * 4) hostBytes = E * 4
     var model = Q4TrainModel(c, TrainOps(tensorCores), bytes / 4, embed, layers, tailStart, finalMix, head, r.slots, rin, rfinal, la, fmix,
-        logits, s, move(params), move(gradEmbed), move(gradTail), move(gradLayer), move(m), move(v), move(act), move(scr),
+        logits, s, move(params), move(frozen), fr.slots, move(gradEmbed), move(gradTail), move(gradLayer), move(m), move(v), move(act), move(scr),
         nativeByteBuffer(hostBytes), [])
     if (!trainFill(backend, model.m, 0, bytes / 4) || !trainFill(backend, model.v, 0, bytes / 4)) return q4Fail("clearing the moments failed")
     model
@@ -404,7 +426,8 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
 
 // Fills the parameters from the checkpoint in `dir`.
 fun Q4TrainModel.load(var backend: Backend, dir: string, mapper: FileMapper): bool {
-    if (!hfLoadSlots(backend, dir, mapper, this.params, this.slots)) {
+    if (!hfLoadSlots(backend, dir, mapper, this.params, this.slots) ||
+        (this.frozenSlots.size > 0 && !hfLoadSlots(backend, dir, mapper, this.frozen, this.frozenSlots))) {
         q4Error = hfLastError()
         return false
     }
@@ -549,7 +572,12 @@ private fun Q4TrainModel.attnFwd(var backend: Backend, l: int): bool {
     ok = ok && this.rope(backend, this.scr, s.dvr, this.act, a.vh, KV, 0, true)
     ok = ok && this.ops.gemm(backend, this.act, a.qh, this.act, a.kh, this.act, a.p, T, T, hd, hd, hd, T, false, true,
         f64ToF32(1.0 / sqrt(f64FromInt(hd))), 0.0, bh, T * hd, T * hd, T * T, 1, H / KV)
-    ok = ok && backend.launch("train_softmax_causal", kernelArgs().pointer(this.act, a.p).u32(T), [bh * T])
+    if (c.sparse()) {
+        ok = ok && this.qsaSelect(backend, l)
+        ok = ok && backend.launch("q4t_softmax_masked", kernelArgs().pointer(this.act, a.p).pointer(this.act, a.mask).u32(T).u32(H), [bh * T])
+    } else {
+        ok = ok && backend.launch("train_softmax_causal", kernelArgs().pointer(this.act, a.p).u32(T), [bh * T])
+    }
     ok = ok && this.ops.gemm(backend, this.act, a.p, this.act, a.vh, this.scr, s.doh, T, hd, T, T, hd, hd, false, false, 1.0, 0.0, bh,
         T * T, T * hd, T * hd, 1, H / KV)
     ok = ok && this.rope(backend, this.scr, s.doh, this.act, a.o, H, 0, false)
@@ -1001,4 +1029,39 @@ fun Q4TrainModel.save(var backend: Backend, src: string, out: string, mapper: Fi
     if (hfSaveLike(backend, src, out, mapper, this.params, this.slots)) return true
     q4Error = hfLastError()
     false
+}
+
+// The QSA indexer's selection for layer l into la.mask, from the attention mixer's output.
+private fun Q4TrainModel.qsaSelect(var backend: Backend, l: int): bool {
+    val c = this.config
+    val N = c.rows()
+    val D = c.dim
+    val nh = c.idxHeads
+    val d = c.idxDim
+    val p = this.layers[l].attn
+    val a = this.la
+    val x = a.a.mixed
+    // index_qk_proj's rows: the heads' queries, then the one key
+    var ok = this.ops.linear(backend, this.act, x, this.frozen, p.idxQK, this.act, a.iq, N, D, nh * d, false)
+    ok = ok && this.ops.linear(backend, this.act, x, this.frozen, p.idxQK + nh * d * D * 4, this.act, a.ik, N, D, d, false)
+    ok = ok && trainNormFwd(backend, this.act, a.iq, this.frozen, p.idxQNorm, this.act, a.iqn, this.act, a.irq, N * nh, d, c.eps, 1, 1.0)
+    ok = ok && backend.launch("q4t_qsa_pool", kernelArgs().pointer(this.act, a.ik).pointer(this.frozen, p.idxKNorm).pointer(this.act, a.pooled)
+        .u32(c.seq).u32(d).u32(c.ratio).u32(d).f32(c.eps).f32(c.base).u32(c.rotary), [c.batch * c.idxBlocks()])
+    ok = ok && backend.launch("q4t_qsa_select", kernelArgs().pointer(this.act, a.iqn).pointer(this.act, a.pooled).pointer(this.act, a.iscores)
+        .pointer(this.act, a.mask).u32(c.seq).u32(nh).u32(d).u32(c.ratio).u32(c.budget / c.ratio).f32(c.base).u32(c.rotary), [N])
+    ok && this.dumpMask(backend, l)
+}
+
+// ABLA_GRAD_TRAIN_DUMP=DIR: the first step's selection masks too (DIR/mask-<layer>.bin, [N, seq] bytes)
+private trusted fun Q4TrainModel.dumpMask(var backend: Backend, l: int): bool {
+    val dir = processEnvironmentOr("ABLA_GRAD_TRAIN_DUMP", "")
+    if (dir == "" || this.step != 1) return true
+    val bytes = this.config.rows() * this.config.seq
+    val host = nativeByteBuffer(bytes)
+    val at = nativePointerAddress(host.address)
+    if (!backend.download(this.act, this.la.mask, at, bytes)) return false
+    val file = trainFileCreate("$dir/mask-$l.bin") ?? return false
+    val ok = file.write(at, bytes)
+    file.close()
+    ok
 }

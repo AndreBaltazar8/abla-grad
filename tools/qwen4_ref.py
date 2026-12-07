@@ -24,8 +24,8 @@ def toy_config(a):
         linear_num_value_heads=4, moe_intermediate_size=32, shared_expert_intermediate_size=48, num_experts_per_tok=a.top_k,
         num_experts=a.experts, layer_types=types, hc_count=4, hc_lowrank=16, ple_layer_ids=[a.ple_layer] if a.ple_layer else [], ple_embed_dim=32,
         ple_conv_kernel_size=4, ngram_size=3, heads_per_ngram=2, ngram_vocab_size_base=1000,
-        make_ngram_vocab_size_divisible_by=8, indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=16,
-        indexer_budget=256, indexer_compress_ratio=4, eos_token_id=1, bos_token_id=1, tie_word_embeddings=False,
+        make_ngram_vocab_size_divisible_by=8, indexer_n_heads=a.idx_heads, indexer_kv_heads=1, indexer_head_dim=16,
+        indexer_budget=a.budget, indexer_compress_ratio=4, eos_token_id=1, bos_token_id=1, tie_word_embeddings=False,
         max_position_embeddings=4096, rms_norm_eps=1e-6)
 
 
@@ -47,6 +47,9 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--recurrent", action="store_true", help="the DeltaNet recurrence token by token, as abla-grad runs it, "
                     "instead of transformers' chunked form (equal math, other rounding)")
+    ap.add_argument("--idx-heads", type=int, default=2, help="the QSA indexer's query heads (few heads give exact zero-score ties, "
+                    "whose topk order torch leaves unspecified)")
+    ap.add_argument("--budget", type=int, default=256, help="the QSA indexer's token budget (top budget / 4 blocks)")
     ap.add_argument("--experts", type=int, default=8)
     ap.add_argument("--top-k", type=int, default=2)
     ap.add_argument("--attn-every", type=int, default=4, help="every n-th layer is QSA attention, the rest Gated DeltaNet")
