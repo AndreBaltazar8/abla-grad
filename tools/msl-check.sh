@@ -2,7 +2,8 @@
 # Type-checks the metal kernel set's MSL against the stub metal_stdlib of the ablac tree that has the MSL emitter:
 #   tools/msl-check.sh <compiler>
 # <compiler> must provide kernelMsl() (the ablac branch's build/ablac; the installed ablac has none). A small program
-# importing src/kernels/metal/registry.ab prints kernelMsl() and the registry's entries; every entry must be a kernel
+# importing src/kernels/metal/registry.ab and installing the tile-intrinsic specs (src/kernels/metal/tile/, which need
+# that same branch) prints kernelMsl() and the whole set's entries; every entry must be a kernel
 # of that MSL whose argument struct MetalBackend can fill from the entry's launch arguments (src/backend/metal_args.ab),
 # and clang++ -fsyntax-only with the stub (device, constant and threadgroup address spaces, no double)
 # must accept it. The stub is <compiler's tree>/tools/msl unless ABLA_MSL_STUB names its directory. Without a clang++
@@ -34,11 +35,13 @@ import "abla/io"
 import "abla/kernel"
 import "$root/src/backend/metal_args.ab"
 import "$root/src/kernels/metal/registry.ab"
+import "$root/src/kernels/metal/tile/registry.ab"
 
 fun main {
+    metalInstallTileSpecs(metalTileKernelSpecs)
     val msl = kernelMsl()
     print(msl)
-    for (spec in metalKernelSpecs) {
+    for (spec in metalAllKernelSpecs()) {
         println("// metal-registry \${spec.entry}")
         val mismatch = metalArgsLayoutCheck(metalArgsLayout(msl, spec.entry), spec)
         if (mismatch != "") println("// metal-layout-error \$mismatch")

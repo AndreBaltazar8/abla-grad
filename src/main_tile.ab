@@ -1,0 +1,14 @@
+// The Linux entry with the tile-intrinsic kernels (src/kernels/metal/tile/): the program (app.ab) on the CUDA
+// platform, as src/main.ab, with the tile kernels' specs installed in the metal kernel set. It builds only with the
+// ablac branch that has the SIMD-group tile intrinsics (services.yaml: grad-build-branch), so the metal set's gates
+// and benches run the full set; src/main.ab stays buildable with the installed ablac and reaches no tile file
+// (architecture.md 3.6, tests/entry_imports_test.sh).
+import "app.ab"
+import "backend/cuda_platform.ab"
+import "kernels/metal/registry.ab"
+import "kernels/metal/tile/registry.ab"
+
+fun main: int {
+    metalInstallTileSpecs(metalTileKernelSpecs)
+    appMain(cudaPlatform())
+}

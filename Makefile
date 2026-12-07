@@ -45,6 +45,7 @@ test-gpu:
 test-gpu-metal:
 	mkdir -p $(BUILD)
 	count=0; for name in $$(sed 's/#.*//' tests/kernels/metal-tests.txt); do \
-		$(COMPILER) build tests/kernels/$$name.ab -o $(BUILD)/$$name --fast --no-cache && ABLA_GRAD_KERNELS=metal $(BUILD)/$$name || exit 1; \
+		out=$(BUILD)/$$(basename $$name); \
+		$(COMPILER) build tests/kernels/$$name.ab -o $$out --fast --no-cache && ABLA_GRAD_KERNELS=metal $$out || exit 1; \
 		count=$$((count + 1)); \
 	done; echo "metal kernel set: $$count kernel tests passed"

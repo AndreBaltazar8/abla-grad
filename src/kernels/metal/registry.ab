@@ -641,9 +641,29 @@ val metalKernelSpecs = [
     metalKernel(metalQuantizeRowsI8Kernel, metalArgsQuantizeRows, metalQuantizeRowsI8Shape, metalNarrowGeometry, 2)
 ]
 
+// Tile-intrinsic kernels (src/kernels/metal/tile/) need the ablac branch's tile intrinsics, which the installed ablac
+// lacks, so nothing built with the installed compiler may import them (architecture.md 3.6). The branch-built entries
+// (src/main_tile.ab, macos/main.ab), the tile kernel tests and tools/msl-check.sh's program install their specs here;
+// every other program installs none, and a launch name only the tile kernels have fails loudly as before.
+private var metalInstalledTileSpecs: array<MetalKernelSpec> = []
+
+fun metalInstallTileSpecs(specs: array<MetalKernelSpec>): void {
+    metalInstalledTileSpecs = specs
+}
+
 fun metalKernelSpec(name: string): MetalKernelSpec? {
     for (spec in metalKernelSpecs) if (spec.name == name) return spec
+    for (spec in metalInstalledTileSpecs) if (spec.name == name) return spec
     null
+}
+
+// Every spec of the set this program has: the base registry's and the tile specs it installed (none in a program the
+// installed ablac builds). The MSL stub check (tools/msl-check.sh) walks these.
+fun metalAllKernelSpecs(): array<MetalKernelSpec> {
+    val specs: array<MetalKernelSpec> = []
+    for (spec in metalKernelSpecs) specs.append(spec)
+    for (spec in metalInstalledTileSpecs) specs.append(spec)
+    specs
 }
 
 fun metalMissingKernelMessage(name: string): string = "the metal kernel set has no kernel $name"

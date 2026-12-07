@@ -166,6 +166,31 @@ fun registry(): string {
     ""
 }
 
+// The tile-spec install hook (architecture.md 3.6): entries built with the branch compiler install the
+// tile-intrinsic kernels' specs (src/kernels/metal/tile/) through metalInstallTileSpecs; programs built with the
+// installed compiler install none, and a launch name only tile kernels have fails loudly.
+fun tileHook(): string {
+    val fake = metalKernel("tile_fake", [P, U], anyShape, oneGroup)
+    if (metalKernelSpec("tile_fake") != null) return "an uninstalled tile spec is already visible"
+    if (metalLaunchCheck("tile_fake", KernelArgs([P, U], [4096, 3], [16, 0]), [1]).spec != null)
+        return "a launch of an uninstalled tile kernel is accepted"
+    metalInstallTileSpecs([fake])
+    val spec = metalKernelSpec("tile_fake") ?? return "an installed tile spec is not found"
+    if (spec.entry != "metal_tile_fake") return "the installed spec's entry is ${spec.entry}"
+    val checked = metalLaunchCheck("tile_fake", KernelArgs([P, U], [4096, 3], [16, 0]), [1])
+    val geometry = checked.geometry
+    if (checked.spec == null || geometry == null || checked.error != "")
+        return "a launch of an installed tile kernel is refused: ${checked.error}"
+    if (geometry.gridX != 1 || geometry.gridY != 1 || geometry.threads != 32)
+        return "the installed spec's geometry is not used"
+    val missing = metalLaunchCheck("kv_store_step_fp8", KernelArgs([P], [4096], [16]), [1])
+    if (missing.spec != null || missing.error != "the metal kernel set has no kernel kv_store_step_fp8")
+        return "a missing launch name no longer fails loudly: \"${missing.error}\""
+    metalInstallTileSpecs([])
+    if (metalKernelSpec("tile_fake") != null) return "an uninstalled tile spec stays visible"
+    ""
+}
+
 val U64 = KERNEL_ARG_U64
 
 // matvec_<kind>_indexed (w, x, y, rows, cols, ids, nUsed, expertStride, xStride, scales) with `rows` rows of `cols`
@@ -285,7 +310,7 @@ fun fused(): string {
 }
 
 fun main: int {
-    for (check in [parsing(), expansion(), shapes(), registry(), indexed(), fused()]) if (check != "") return fail(check)
+    for (check in [parsing(), expansion(), shapes(), registry(), indexed(), fused(), tileHook()]) if (check != "") return fail(check)
     println("kernel set test passed (${metalKernelSpecs.size} metal kernels)")
     0
 }

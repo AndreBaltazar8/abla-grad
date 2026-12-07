@@ -1,0 +1,58 @@
+// matmul_f32 of the metal set's tile-intrinsic kernels (src/kernels/metal/tile/matmul.ab) against an f64 CPU
+// reference. The test installs the tile specs itself (metalInstallTileSpecs) and lives outside the tests/kernels/
+// *_test.ab glob, so only make test-gpu-metal (the branch compiler) builds it; the shapes cover whole 8 x 8 tiles and
+// the scalar edges (fewer than 8 tokens or 8 rows left, more than one 64-token tile).
+import "../../../src/backend/backend.ab"
+import "../../../src/kernels/metal/registry.ab"
+import "../../../src/kernels/metal/tile/registry.ab"
+import "../device_test_support.ab"
+import "abla/float"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+// y[token][row] = row `row` of w (rows x cols) dot token `token` of x (tokens x cols), within the f32 rounding of the
+// f64 reference sum.
+trusted fun testTileMatmul(backend: Backend, rows: int, cols: int, tokens: int): bool {
+    val w = nativeByteBuffer(rows * cols * 4)
+    val x = nativeByteBuffer(tokens * cols * 4)
+    val y = nativeByteBuffer(tokens * rows * 4)
+    val wa = nativePointerAddress(w.address)
+    val xa = nativePointerAddress(x.address)
+    val ya = nativePointerAddress(y.address)
+    for (i in 0 until rows * cols) testStoreFloat(wa, i, f32FromInt((i * 13 + i / 5) % 41 - 20) / 16.0)
+    for (i in 0 until tokens * cols) testStoreFloat(xa, i, f32FromInt((i * 23 + i / 7) % 37 - 18) / 32.0)
+    val dw = backend.allocate(w.capacity)
+    val dx = backend.allocate(x.capacity)
+    val dy = backend.allocate(y.capacity)
+    if (dw == null || dx == null || dy == null) return false
+    if (!backend.upload(dw, 0, wa, w.capacity) || !backend.upload(dx, 0, xa, x.capacity) ||
+        !backend.launch("matmul_f32", kernelArgs().pointer(dw).pointer(dx).pointer(dy).u32(rows).u32(cols).u32(tokens),
+            [rows, (tokens + 63) / 64]) ||
+        !backend.download(dy, 0, ya, y.capacity)) return false
+    for (token in 0 until tokens) {
+        for (row in 0 until rows) {
+            var expected = 0.0
+            var magnitude = 0.0
+            for (col in 0 until cols) {
+                val term = f32ToF64(testLoadFloat(wa, row * cols + col)) * f32ToF64(testLoadFloat(xa, token * cols + col))
+                expected += term
+                magnitude += if (term < 0.0) -term else term
+            }
+            if (!testNear("matmul_f32 ${rows}x${cols}x${tokens} token $token", row,
+                testLoadFloat(ya, token * rows + row), expected, 0.0, 0.000001 * magnitude + 0.00001)) return false
+        }
+    }
+    true
+}
+
+fun verify(backend: Backend): bool =
+    testTileMatmul(backend, 16, 32, 8) &&
+    testTileMatmul(backend, 10, 64, 5) &&
+    testTileMatmul(backend, 6, 32, 3) &&
+    testTileMatmul(backend, 24, 96, 70) &&
+    testTileMatmul(backend, 8, 128, 64)
+
+fun main: int {
+    metalInstallTileSpecs(metalTileKernelSpecs)
+    runCudaKernelTest("matmul_f32 (tile intrinsics)", verify)
+}

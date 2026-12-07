@@ -1,0 +1,33 @@
+// The metal kernel set's tile-intrinsic kernels: the specs of the kernels under this directory, installed into the
+// base registry (../registry.ab) with metalInstallTileSpecs by the programs built with the ablac branch that has the
+// SIMD-group tile intrinsics - src/main_tile.ab, macos/main.ab, tools/msl-check.sh's check program and the tile kernel
+// tests (architecture.md 3.6). The installed ablac lacks the intrinsics, so no program it builds may reach this
+// directory: src/main.ab and the tests and benches of make test-host / make test-gpu import only the base registry,
+// and a launch name only these kernels have fails loudly there, as any other missing name does.
+import "../../../backend/backend.ab"
+import "../registry.ab"
+import "matmul.ab"
+
+// matmul_<t>(w, x, y, rows, cols, tokens) of the CUDA registry, problem [rows, ceil(tokens / 64)].
+private val metalArgsTileMatmul = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_U32, KERNEL_ARG_U32]
+
+// The CUDA registry's invariants for a dense prefill matmul of rows in whole blocks of `elements` columns
+// (cudaPrefillMatmulShape): even rows, a token tile of 64, and the byte alignments its loads need.
+private fun metalTileMatmulShape(args: KernelArgs, problem: array<int>, elements: int): bool {
+    val rows = args.words[3]
+    val cols = args.words[4]
+    val tokens = args.words[5]
+    rows == problem[0] && rows % 2 == 0 && cols > 0 && cols % elements == 0 && tokens > 0 &&
+        problem[1] == (tokens + 63) / 64 && args.words[0] % 4 == 0 && args.words[1] % 16 == 0 && args.words[2] % 8 == 0
+}
+
+private fun metalTileMatmulF32Shape(args: KernelArgs, problem: array<int>): bool =
+    metalTileMatmulShape(args, problem, 32) && args.words[0] % 16 == 0
+
+// One SIMD group of 8 output rows, the problem's 64-token tiles along y.
+fun metalTileRowsGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 8, 32)
+
+val metalTileKernelSpecs = [
+    metalKernel(metalTileMatmulF32Kernel, metalArgsTileMatmul, metalTileMatmulF32Shape, metalTileRowsGeometry, 2)
+]

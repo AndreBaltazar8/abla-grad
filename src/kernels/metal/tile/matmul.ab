@@ -1,0 +1,70 @@
+// The tile-intrinsic matmul of the metal kernel set, under the CUDA registry's `matmul_f32` launch name
+// (src/backend/cuda.ab): w (rows x cols f32), x (tokens x cols), y (tokens x rows). One SIMD group holds an 8 x 8
+// output tile of 8 tokens by 8 rows, the k loop walking 8 columns a step; a block of tokens or rows shorter than 8 at
+// the end takes the scalar path, since a partial tile load reads zeros and a partial store writes nothing.
+// The whole group runs every tile call: every condition around one is the same for all 32 lanes (group ids and
+// launch arguments only).
+import "abla/kernel"
+
+// The launch name of the kernel below (its entry is metal_<name>).
+val metalTileMatmulF32Kernel = "matmul_f32"
+
+// y[(tokenBase + t) * rows + rowBase + r] = row rowBase + r of w dot token tokenBase + t of x, for the whole 8 x 8
+// tile (its 8 tokens and 8 rows inside the problem).
+private trusted fun metalTileMatmulTile(w: KernelF32Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rowBase: int, tokenBase: int, rows: int, cols: int) {
+    var acc = kernelTileFillF32(f32(0.0))
+    var k = 0
+    while (k < cols) {
+        val a = x.loadTile(tokenBase * cols + k, cols, false)
+        val b = w.loadTile(rowBase * cols + k, cols, true)
+        acc = kernelTileMmaF32(a, b, acc)
+        k += 8
+    }
+    y.storeTile(tokenBase * rows + rowBase, rows, acc)
+}
+
+// The same block when fewer than 8 tokens or 8 rows of it are inside the problem: a lane a column of one dot product,
+// the group's sums met by kernelSubgroupSum.
+private trusted fun metalTileMatmulEdge(w: KernelF32Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rowBase: int, tokenBase: int, rows: int, cols: int, tokens: int) {
+    val tokenEnd = if (tokenBase + 8 < tokens) tokenBase + 8 else tokens
+    val rowEnd = if (rowBase + 8 < rows) rowBase + 8 else rows
+    var token = tokenBase
+    while (token < tokenEnd) {
+        var row = rowBase
+        while (row < rowEnd) {
+            var sum = f32(0.0)
+            var col = kernelSubgroupLane()
+            while (col < cols) {
+                sum = kernelFma(w.load(row * cols + col), x.load(token * cols + col), sum)
+                col += 32
+            }
+            val total = kernelSubgroupSum(sum)
+            if (kernelSubgroupLane() == 0) y.store(token * rows + row, total)
+            row += 1
+        }
+        token += 1
+    }
+}
+
+/** y[token][row] = row `row` of the f32 matrix `w` (rows x cols) dot token `token` of x (tokens x cols), a SIMD group
+ *  8 rows of the 64 tokens of its problem tile. */
+@kernel
+trusted fun metal_matmul_f32(w: KernelF32Buffer, x: KernelF32Buffer, y: KernelF32Buffer,
+    rows: int, cols: int, tokens: int) {
+    val rowBase = kernelGroupId() * 8
+    if (rowBase >= rows) return
+    val first = kernelGroupIdY() * 64
+    var sub = 0
+    while (sub < 64) {
+        val tokenBase = first + sub
+        if (tokenBase >= tokens) return
+        if (tokenBase + 8 <= tokens && rowBase + 8 <= rows) {
+            metalTileMatmulTile(w, x, y, rowBase, tokenBase, rows, cols)
+        } else {
+            metalTileMatmulEdge(w, x, y, rowBase, tokenBase, rows, cols, tokens)
+        }
+        sub += 8
+    }
+}

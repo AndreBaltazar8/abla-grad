@@ -1,7 +1,10 @@
 #!/bin/sh
 # The import closures of the entries stay apart: the macOS entries (macos/main.ab and the Metal probe,
 # macos/probe/main.ab) reach no CUDA backend (src/backend/cuda.ab, abla/kernel/cuda) and no Linux-only service
-# (abla/sys/linux, src/cache_hash.ab), and the Linux entry (src/main.ab) reaches none of the macOS-only files.
+# (abla/sys/linux, src/cache_hash.ab), and the Linux entries (src/main.ab, src/main_tile.ab) reach none of the
+# macOS-only files. The tile-intrinsic kernels (src/kernels/metal/tile/) need the ablac branch's intrinsics, so the
+# entry the installed compiler builds (src/main.ab) reaches none of them, while the branch-only entries
+# (src/main_tile.ab, macos/main.ab) do (architecture.md 3.6).
 # Usage: tests/entry_imports_test.sh
 set -eu
 cd "$(dirname "$0")/.."
@@ -57,18 +60,32 @@ macos_only() {
     grep -qxF "$root/src/backend/metal.ab" "$2.files" || fail "$1 does not reach MetalBackend"
 }
 
+# How many files of src/kernels/metal/tile/ the closure in $1 reaches.
+tile_files() { grep -c "^$root/src/kernels/metal/tile/" "$1.files" || true; }
+
+# $1 (a Linux entry, closure in $2) reaches the CUDA backend and nothing macOS-only.
+linux_only() {
+    for forbidden in macos/main.ab macos/probe/main.ab macos/probe/probe_add.ab src/backend/metal_platform.ab src/backend/metal.ab src/backend/macos/objc.ab src/gguf/mapping_macos.ab; do
+        grep -qxF "$root/$forbidden" "$2.files" && fail "$1 reaches $forbidden"
+    done
+    grep -qxF "$root/src/backend/cuda.ab" "$2.files" || fail "$1 does not reach the CUDA backend"
+}
+
 closure macos/main.ab "$work/macos"
 macos_only macos/main.ab "$work/macos"
 grep -qxF "$root/src/app.ab" "$work/macos.files" || fail "macos/main.ab does not reach src/app.ab"
+[ "$(tile_files "$work/macos")" -gt 0 ] || fail "macos/main.ab does not reach src/kernels/metal/tile/"
 
 closure macos/probe/main.ab "$work/probe"
 macos_only macos/probe/main.ab "$work/probe"
 
 closure src/main.ab "$work/linux"
-for forbidden in macos/main.ab macos/probe/main.ab macos/probe/probe_add.ab src/backend/metal_platform.ab src/backend/metal.ab src/backend/macos/objc.ab src/gguf/mapping_macos.ab; do
-    grep -qxF "$root/$forbidden" "$work/linux.files" && fail "src/main.ab reaches $forbidden"
-done
-grep -qxF "$root/src/backend/cuda.ab" "$work/linux.files" || fail "src/main.ab does not reach the CUDA backend"
+linux_only src/main.ab "$work/linux"
+[ "$(tile_files "$work/linux")" -eq 0 ] || fail "src/main.ab reaches src/kernels/metal/tile/"
+
+closure src/main_tile.ab "$work/tile"
+linux_only src/main_tile.ab "$work/tile"
+[ "$(tile_files "$work/tile")" -gt 0 ] || fail "src/main_tile.ab does not reach src/kernels/metal/tile/"
 
 [ "$failed" = 0 ] || exit 1
-echo "entry imports test passed: macOS entry $(wc -l < "$work/macos.files") files, Metal probe $(wc -l < "$work/probe.files") files, Linux entry $(wc -l < "$work/linux.files") files"
+echo "entry imports test passed: macOS entry $(wc -l < "$work/macos.files") files, Metal probe $(wc -l < "$work/probe.files") files, Linux entry $(wc -l < "$work/linux.files") files, tile entry $(wc -l < "$work/tile.files") files ($(tile_files "$work/tile") tile)"

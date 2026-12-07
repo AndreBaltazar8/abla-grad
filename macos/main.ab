@@ -1,7 +1,14 @@
 // The macOS entry: the program (src/app.ab) on the Metal platform. Built from Linux with
 // `ablac build macos/main.ab --target arm64-macos` (services.yaml: macos-build); it must never import the CUDA
 // backend (src/backend/cuda.ab, abla/kernel/cuda) or Linux-only services (abla/sys/linux, src/cache_hash.ab).
+// macOS builds always use the ablac branch with the tile intrinsics, so this entry installs the tile kernels' specs
+// (src/kernels/metal/tile/) and the Mac binary has the whole metal set.
 import "../src/app.ab"
 import "../src/backend/metal_platform.ab"
+import "../src/kernels/metal/registry.ab"
+import "../src/kernels/metal/tile/registry.ab"
 
-fun main: int = appMain(metalPlatform())
+fun main: int {
+    metalInstallTileSpecs(metalTileKernelSpecs)
+    appMain(metalPlatform())
+}
