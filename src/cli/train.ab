@@ -15,6 +15,8 @@ import "../backend/backend.ab"
 import "../backend/platform.ab"
 import "../gguf/mapping.ab"
 import "../train/llama_train.ab"
+import "../train/safetensors.ab"
+import "abla/fs"
 
 private fun trainUsage(): int {
     println("usage: abla-grad train --init WEIGHTS.bin --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X] [--save OUT] [--sample N] [--precision f32|bf16]\n       [--moments f32|bf16] [--recompute 1] [--tokens U32FILE]")
@@ -68,36 +70,50 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
     if (moments != "f32" && moments != "bf16") return trainUsage()
     if (i != args.size || initPath == "" || dataPath == "" || steps < 0 || batch < 1 || seq < 2 || sample < 0 || (precision != "f32" && precision != "bf16")) return trainUsage()
     val mapper = platform.fileMapper()
-    val init = mapper.map(initPath, TRAIN_HEADER_BYTES)
-    if (init.address == 0) {
-        println("train: cannot map $initPath (${init.failed})")
-        return 1
-    }
     val width = if (tokenFile) 4 else 1
     val data = mapper.map(dataPath, (seq + 2) * width)
     if (data.address == 0) {
         println("train: cannot map $dataPath (${data.failed})")
         return 1
     }
-    if (u32At(init.address) != 0x52544241 || u32At(init.address + 4) != 2) {
-        println("train: $initPath is not an ABTR version 2 weight file (tools/train_ref.py init)")
-        return 1
+    // a Hugging Face checkpoint directory, or a weight file of tools/train_ref.py
+    val hf = Path(initPath + "/config.json").readTextResult().succeeded
+    var init = FileMapping(0, 0)
+    var configured: TrainConfig? = null
+    if (hf) {
+        configured = hfTrainConfig(initPath, batch, seq)
+        if (configured == null) println("train: ${hfLastError()}")
+    } else {
+        init = mapper.map(initPath, TRAIN_HEADER_BYTES)
+        if (init.address == 0) {
+            println("train: cannot map $initPath (${init.failed})")
+            return 1
+        }
+        if (u32At(init.address) != 0x52544241 || u32At(init.address + 4) != 2) {
+            println("train: $initPath is not an ABTR version 2 weight file (tools/train_ref.py init)")
+            return 1
+        }
+        val h = init.address + 8
+        configured = TrainConfig(u32At(h), u32At(h + 4), u32At(h + 8), u32At(h + 12), u32At(h + 16), u32At(h + 20), u32At(h + 24),
+            u32At(h + 28), f32At(h + 32), f32At(h + 36), batch, seq)
     }
-    val h = init.address + 8
-    val config = TrainConfig(u32At(h), u32At(h + 4), u32At(h + 8), u32At(h + 12), u32At(h + 16), u32At(h + 20), u32At(h + 24),
-        u32At(h + 28), f32At(h + 32), f32At(h + 36), batch, seq)
+    val config = configured ?? return 1
     if ((!tokenFile && config.vocab != 256) || config.kvHeads < 1 || config.heads % config.kvHeads != 0 || config.headDim % 2 != 0) {
-        println("train: the weight file's configuration is not one this trainer handles (a byte vocabulary for text data, whole k/v groups, even head size)")
+        println("train: the configuration is not one this trainer handles (a byte vocabulary for text data, whole k/v groups, even head size)")
         return 1
     }
     var backend = platform.createBackend(0) ?? return 1
     val created = trainModelCreate(backend, config, TrainOptions(precision == "bf16", recompute, moments == "bf16"))
     if (created == null) println("train: ${trainLastError()} ${platform.lastDiagnostic()}")
     var model = move(created) ?? return 1
-    if (!model.uploadParameters(backend, init.address + TRAIN_HEADER_BYTES, init.size - TRAIN_HEADER_BYTES)) {
-        println("train: ${trainLastError()} ${platform.lastDiagnostic()}")
+    val loadStart = monotonicNanoseconds()
+    val loaded = if (hf) model.loadHf(backend, initPath, mapper)
+        else model.uploadParameters(backend, init.address + TRAIN_HEADER_BYTES, init.size - TRAIN_HEADER_BYTES)
+    if (!loaded) {
+        println("train: ${if (hf) hfLastError() else trainLastError()} ${platform.lastDiagnostic()}")
         return 1
     }
+    if (hf) eprintln("train: loaded $initPath (${config.parameters()} parameters) in ${f64FromInt(monotonicNanoseconds() - loadStart) / 1000000000.0} s")
     val count = data.size / width
     val span = count - seq - 1
     var total = 0
@@ -159,7 +175,7 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
         }
         println("sample: $text")
     }
-    mapper.unmap(init.address, init.size)
+    if (!hf) mapper.unmap(init.address, init.size)
     mapper.unmap(data.address, data.size)
     0
 }

@@ -100,6 +100,9 @@ private fun trainFail(message: string): TrainModel? {
     null
 }
 
+// The parameter count of `config`.
+fun TrainConfig.parameters(): int = trainParameterBytes(this) / 4
+
 // The parameters `config` has, in bytes of f32, in the weight file's order.
 fun trainParameterBytes(config: TrainConfig): int {
     val D = config.dim

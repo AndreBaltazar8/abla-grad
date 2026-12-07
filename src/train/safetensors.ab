@@ -1,0 +1,201 @@
+// Hugging Face checkpoints for training: config.json describes a Llama or Qwen3 decoder, and its safetensors shards
+// (model.safetensors, or those model.safetensors.index.json names) hold the tensors, bf16 or f32, which become the
+// model's f32 master weights.
+import "abla/fs"
+import "abla/array"
+import "abla/process"
+import "abla/json"
+import "abla/text"
+import "abla/float"
+import "abla/float/text"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "../backend/backend.ab"
+import "../gguf/mapping.ab"
+import "llama_train.ab"
+
+private var hfError = ""
+fun hfLastError(): string = hfError
+
+private fun hfNumber(value: Json): f64 = f64Parse(value.asNumber().text)
+
+// The training configuration a checkpoint directory's config.json gives, with `batch` sequences of `seq` tokens a step.
+fun hfTrainConfig(dir: string, batch: int, seq: int): TrainConfig? {
+    val read = Path(dir + "/config.json").readTextResult()
+    if (!read.succeeded) {
+        hfError = "cannot read $dir/config.json"
+        return null
+    }
+    val parsed = jsonParse(read.text)
+    if (!parsed.succeeded) {
+        hfError = "$dir/config.json is not JSON"
+        return null
+    }
+    val c = parsed.value
+    val kind = c.getString("model_type")
+    if (kind != "qwen3" && kind != "llama") {
+        hfError = "model_type '$kind' is not one this trainer handles (qwen3, llama)"
+        return null
+    }
+    if (!c.get("rope_scaling").isNull()) {
+        hfError = "rope_scaling is not supported yet"
+        return null
+    }
+    val dim = c.getInt("hidden_size")
+    val heads = c.getInt("num_attention_heads")
+    val kvHeads = if (c.has("num_key_value_heads")) c.getInt("num_key_value_heads") else heads
+    val headDim = if (c.has("head_dim") && !c.get("head_dim").isNull()) c.getInt("head_dim") else dim / heads
+    var flags = 0
+    if (kind == "qwen3") flags = flags + TRAIN_QK_NORM
+    if (c.get("tie_word_embeddings").asBoolean()) flags = flags + TRAIN_TIED
+    val base = if (c.has("rope_theta")) hfNumber(c.get("rope_theta")) else 10000.0
+    TrainConfig(c.getInt("vocab_size"), dim, c.getInt("num_hidden_layers"), heads, kvHeads, headDim, c.getInt("intermediate_size"), flags,
+        f64ToF32(base), f64ToF32(hfNumber(c.get("rms_norm_eps"))), batch, seq)
+}
+
+// One tensor of a mapped shard.
+private class HfTensor(val name: string, val dtype: string, val count: int, val address: int)
+
+private trusted fun hfU64At(address: int): int = ablaUnsafeLoadI64(nativePointerFromAddress(address))
+
+private trusted fun hfText(address: int, length: int): string {
+    val buffer = nativeByteBuffer(length + 1)
+    ablaUnsafeCopyMemory(nativePointerAddress(buffer.address), address, length)
+    buffer.adoptString(length)
+}
+
+// The tensors of the shard mapped at `address` (`size` bytes), appended to `out`; false when its header is malformed.
+private fun hfShardTensors(address: int, size: int, var out: array<HfTensor>): bool {
+    if (size < 8) return false
+    val headerBytes = hfU64At(address)
+    if (headerBytes <= 0 || 8 + headerBytes > size) return false
+    val parsed = jsonParse(hfText(address + 8, headerBytes))
+    if (!parsed.succeeded) return false
+    val header = parsed.value
+    val data = address + 8 + headerBytes
+    for (i in 0 until header.keys.size) {
+        val name = header.keys[i]
+        if (name == "__metadata__") continue
+        val info = header.values[i]
+        val shape = info.get("shape")
+        var count = 1
+        for (d in 0 until shape.size()) count = count * shape.at(d).asInt()
+        val offsets = info.get("data_offsets")
+        val begin = offsets.at(0).asInt()
+        val end = offsets.at(1).asInt()
+        val dtype = info.getString("dtype")
+        val width = if (dtype == "BF16") 2 else if (dtype == "F32") 4 else 0
+        if (width == 0 || end - begin != count * width || data + end > address + size) {
+            hfError = "tensor $name: dtype $dtype, $count values in ${end - begin} bytes is not usable"
+            return false
+        }
+        out.append(HfTensor(name, dtype, count, data + begin))
+    }
+    true
+}
+
+// The shard file names of a checkpoint directory.
+private fun hfShards(dir: string): array<string> {
+    val names: array<string> = []
+    val index = Path(dir + "/model.safetensors.index.json").readTextResult()
+    if (!index.succeeded) {
+        names.append("model.safetensors")
+        return names
+    }
+    val parsed = jsonParse(index.text)
+    if (!parsed.succeeded) return names
+    val map = parsed.value.get("weight_map")
+    for (i in 0 until map.values.size) {
+        val file = map.values[i].asString()
+        if (!names.contains(file)) names.append(file)
+    }
+    names
+}
+
+// The checkpoint's name for each of the model's tensors, with its byte offset and value count.
+private class HfSlot(val name: string, val offset: int, val count: int)
+
+private fun hfSlots(model: TrainModel): array<HfSlot> {
+    val c = model.config
+    val D = c.dim
+    val slots: array<HfSlot> = []
+    slots.append(HfSlot("model.embed_tokens.weight", model.wte, c.vocab * D))
+    for (l in 0 until c.layers) {
+        val p = model.layers[l]
+        val at = "model.layers.$l."
+        slots.append(HfSlot(at + "input_layernorm.weight", p.attnNorm, D))
+        slots.append(HfSlot(at + "self_attn.q_proj.weight", p.wq, c.qDim() * D))
+        slots.append(HfSlot(at + "self_attn.k_proj.weight", p.wk, c.kvDim() * D))
+        slots.append(HfSlot(at + "self_attn.v_proj.weight", p.wv, c.kvDim() * D))
+        slots.append(HfSlot(at + "self_attn.o_proj.weight", p.wo, D * c.qDim()))
+        if (c.qkNorm()) {
+            slots.append(HfSlot(at + "self_attn.q_norm.weight", p.qNorm, c.headDim))
+            slots.append(HfSlot(at + "self_attn.k_norm.weight", p.kNorm, c.headDim))
+        }
+        slots.append(HfSlot(at + "post_attention_layernorm.weight", p.mlpNorm, D))
+        slots.append(HfSlot(at + "mlp.gate_proj.weight", p.w1, c.ffn * D))
+        slots.append(HfSlot(at + "mlp.up_proj.weight", p.w3, c.ffn * D))
+        slots.append(HfSlot(at + "mlp.down_proj.weight", p.w2, D * c.ffn))
+    }
+    slots.append(HfSlot("model.norm.weight", model.finalNorm, D))
+    if (!c.tied()) slots.append(HfSlot("lm_head.weight", model.wout, c.vocab * D))
+    slots
+}
+
+// Fills the model's parameters from the checkpoint in `dir`; false (see hfLastError) when a tensor is missing or of
+// another size.
+fun TrainModel.loadHf(var backend: Backend, dir: string, mapper: FileMapper): bool {
+    hfError = ""
+    val mappings: array<FileMapping> = []
+    val tensors: array<HfTensor> = []
+    var ok = true
+    for (file in hfShards(dir)) {
+        val mapping = mapper.map(dir + "/" + file, 8)
+        if (mapping.address == 0) {
+            hfError = "cannot map $dir/$file (${mapping.failed})"
+            ok = false
+            break
+        }
+        mappings.append(mapping)
+        if (!hfShardTensors(mapping.address, mapping.size, tensors)) {
+            if (hfError == "") hfError = "$dir/$file has a malformed safetensors header"
+            ok = false
+            break
+        }
+    }
+    val slots = hfSlots(this)
+    var largest = 0
+    for (slot in slots) if (slot.count > largest) largest = slot.count
+    if (ok) ok = this.uploadHfTensors(backend, slots, tensors, largest)
+    for (mapping in mappings) mapper.unmap(mapping.address, mapping.size)
+    ok
+}
+
+private fun TrainModel.uploadHfTensors(var backend: Backend, slots: array<HfSlot>, tensors: array<HfTensor>, largest: int): bool {
+    val staging = backend.allocate(largest * 2)
+    if (staging == null) hfError = "cannot allocate a ${largest * 2}-byte staging buffer"
+    val stage = move(staging) ?? return false
+    for (slot in slots) {
+        var found: HfTensor? = null
+        for (t in tensors) if (t.name == slot.name) found = t
+        val tensor = found
+        if (tensor == null) {
+            hfError = "the checkpoint has no tensor ${slot.name}"
+            return false
+        }
+        if (tensor.count != slot.count) {
+            hfError = "${slot.name} holds ${tensor.count} values, the configuration needs ${slot.count}"
+            return false
+        }
+        val ok = if (tensor.dtype == "F32") backend.upload(this.params, slot.offset, tensor.address, slot.count * 4)
+            else backend.upload(stage, 0, tensor.address, slot.count * 2) &&
+                backend.launch("train_bf16_to_f32_copy", kernelArgs().pointer(stage).pointer(this.params, slot.offset).u64(slot.count),
+                    [slot.count]) &&
+                backend.synchronize()
+        if (!ok) {
+            hfError = "uploading ${slot.name} failed"
+            return false
+        }
+    }
+    true
+}
