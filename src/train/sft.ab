@@ -1,0 +1,45 @@
+// Fine-tuning data (`abla-grad train --sft FILE`, written by tools/rsi/build_sft.py): examples padded to rows of `len`
+// tokens, with a mask marking the tokens to learn (a completion's; the prompt's and padding's are not counted).
+//   "ABSF", u32 version 1, u32 len, u32 count; count * len u32 token ids; count * len u8 mask (1: learn this token)
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "../gguf/mapping.ab"
+
+class SftData(val mapping: FileMapping, val len: int, val count: int)
+
+private var sftError = ""
+fun sftLastError(): string = sftError
+
+private trusted fun sftU32(address: int): int = ablaUnsafeLoadU32(nativePointerFromAddress(address))
+private trusted fun sftU8(address: int): int = ablaUnsafeLoadU8(nativePointerFromAddress(address))
+
+fun sftOpen(mapper: FileMapper, path: string): SftData? {
+    val mapping = mapper.map(path, 16)
+    if (mapping.address == 0) {
+        sftError = "cannot map $path (${mapping.failed})"
+        return null
+    }
+    val a = mapping.address
+    if (sftU32(a) != 0x46534241 || sftU32(a + 4) != 1) {
+        sftError = "$path is not an ABSF version 1 file"
+        return null
+    }
+    val len = sftU32(a + 8)
+    val count = sftU32(a + 12)
+    if (len < 2 || count < 1 || 16 + count * len * 5 > mapping.size) {
+        sftError = "$path: $count rows of $len tokens do not fit its ${mapping.size} bytes"
+        return null
+    }
+    SftData(mapping, len, count)
+}
+
+// The model's rows (len - 1 tokens): example e's inputs, and its targets (-1 where not learned).
+fun SftData.example(e: int, var inputs: array<int>, var targets: array<int>): void {
+    val i = e % this.count
+    val tokens = this.mapping.address + 16 + i * this.len * 4
+    val mask = this.mapping.address + 16 + this.count * this.len * 4 + i * this.len
+    for (t in 0 until this.len - 1) {
+        inputs.append(sftU32(tokens + t * 4))
+        targets.append(if (sftU8(mask + t + 1) != 0) sftU32(tokens + (t + 1) * 4) else -1)
+    }
+}

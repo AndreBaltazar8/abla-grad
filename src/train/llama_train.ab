@@ -108,7 +108,9 @@ resource class TrainModel(
     var stepSize: f64 = 0.0,
     var bc2sqrt: f64 = 1.0,
     // data parallelism: gradients are summed across the ranks before each AdamW, which averages them
-    var nccl: Nccl? = null
+    var nccl: Nccl? = null,
+    // 1 / the step's counted targets (targets of -1, fine-tuning prompts, are not counted)
+    var lossScale: f32 = 1.0
 )
 
 private var trainError = ""
@@ -351,6 +353,9 @@ trusted fun TrainModel.trainStep(var backend: Backend, inputs: array<int>, targe
         b1t = b1t * 0.9
         b2t = b2t * 0.95
     }
+    var counted = 0
+    for (t in targets) if (t >= 0) counted += 1
+    this.lossScale = f64ToF32(1.0 / f64FromInt(if (counted > 0) counted else 1))
     this.lr = lr
     this.weightDecay = weightDecay
     this.stepSize = lr / (1.0 - b1t)
@@ -373,18 +378,21 @@ trusted fun TrainModel.trainStep(var backend: Backend, inputs: array<int>, targe
     }
     var sum = 0.0
     for (i in 0 until N) sum = sum + f32ToF64(f32FromBits(u32(ablaUnsafeLoadU32(nativePointerFromAddress(base + i * 4)))))
-    sum / f64FromInt(N * world)
+    sum * f32ToF64(this.lossScale) / f64FromInt(world)
 }
 
 // The mean loss on `inputs` -> `targets` without training; negative on failure.
 trusted fun TrainModel.evalLoss(var backend: Backend, inputs: array<int>, targets: array<int>): f64 {
     val N = this.config.rows()
+    var counted = 0
+    for (t in targets) if (t >= 0) counted += 1
+    this.lossScale = f64ToF32(1.0 / f64FromInt(if (counted > 0) counted else 1))
     if (!this.uploadBatch(backend, inputs, targets) || !this.forward(backend)) return -1.0
     val base = nativePointerAddress(this.host.address)
     if (!backend.download(this.scratch, this.s.loss, base, N * 4)) return -1.0
     var sum = 0.0
     for (i in 0 until N) sum = sum + f32ToF64(f32FromBits(u32(ablaUnsafeLoadU32(nativePointerFromAddress(base + i * 4)))))
-    sum / f64FromInt(N)
+    sum * f32ToF64(this.lossScale)
 }
 
 // The logits after `inputs` (rows() tokens) at row `row`, into `out` (vocab floats); false on failure.
@@ -416,7 +424,7 @@ private fun TrainModel.forward(var backend: Backend): bool {
     ok = ok && this.linear(backend, this.actBuffer, this.fn, this.wout, this.actBuffer, this.logits, N, D, c.vocab, false)
     ok && backend.launch("train_xent",
         kernelArgs().pointer(this.actBuffer, this.logits).pointer(this.scratch, this.s.targets).pointer(this.scratch, this.s.dlogits)
-            .pointer(this.scratch, this.s.loss).u32(c.vocab).u32(N), [N])
+            .pointer(this.scratch, this.s.loss).u32(c.vocab).u32(N).f32(this.lossScale), [N])
 }
 
 // Layer l from its input xin[l] to the next layer's input (or xfinal), keeping its activations.

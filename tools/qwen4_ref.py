@@ -45,6 +45,7 @@ def main():
     ap.add_argument("--dim", type=int, default=64)
     ap.add_argument("--vocab", type=int, default=1024)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--sft", default="", help="fine-tuning examples (tools/rsi/build_sft.py) in place of TOKENS")
     ap.add_argument("--recurrent", action="store_true", help="the DeltaNet recurrence token by token, as abla-grad runs it, "
                     "instead of transformers' chunked form (equal math, other rounding)")
     ap.add_argument("--idx-heads", type=int, default=2, help="the QSA indexer's query heads (few heads give exact zero-score ties, "
@@ -85,14 +86,24 @@ def main():
     model = Qwen4ExpForCausalLM.from_pretrained(a.paths[0], torch_dtype=torch.float32)
     model.train()
     vocab = model.config.vocab_size
-    data = (np.fromfile(a.paths[1], dtype="<u4").astype(np.int64) % vocab)
+    data = (np.fromfile(a.paths[1], dtype="<u4").astype(np.int64) % vocab) if not a.sft else None
+    if a.sft:
+        raw = open(a.sft, "rb").read()
+        _, length, count = np.frombuffer(raw[4:16], dtype="<u4")
+        toks = np.frombuffer(raw, "<u4", count * length, 16).reshape(count, length).astype(np.int64)
+        mask = np.frombuffer(raw, np.uint8, count * length, 16 + 4 * count * length).reshape(count, length)
     params = [p for p in model.parameters()]
     opt = torch.optim.AdamW(params, lr=a.lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=a.wd, foreach=False)
     for step in range(a.steps):
-        x, y = batch(data, step, a.batch, a.seq)
+        if a.sft:
+            rows = [(step * a.batch + b) % count for b in range(a.batch)]
+            x = torch.tensor(toks[rows, :-1])
+            y = torch.tensor(np.where(mask[rows, 1:] != 0, toks[rows, 1:], -100))
+        else:
+            x, y = batch(data, step, a.batch, a.seq)
         opt.zero_grad(set_to_none=False)
         logits = model(input_ids=x, use_cache=False).logits
-        loss = torch.nn.functional.cross_entropy(logits.reshape(-1, vocab).float(), y.reshape(-1))
+        loss = torch.nn.functional.cross_entropy(logits.reshape(-1, vocab).float(), y.reshape(-1), ignore_index=-100)
         loss.backward()
         opt.step()
         print(f"step {step} loss {loss.item():.7f}", flush=True)

@@ -505,9 +505,11 @@ extern "C" __global__ void train_swiglu_bwd(const float *dg, const float *a, con
     db[i] = dg[i] * a[i] * s;
 }
 
-// ---- cross-entropy, a block per row: loss[r] = logsumexp(logits) - logits[target]; dlogits = (softmax - onehot) / rows
+// ---- cross-entropy, a block per row: loss[r] = logsumexp(logits) - logits[target]; dlogits = (softmax - onehot) * scale
+// (scale: 1 / the number of counted rows). A target of 0xffffffff is not counted: loss and gradient 0 (a prompt token
+// in fine-tuning data).
 extern "C" __global__ void train_xent(const float *logits, const unsigned *targets, float *dlogits, float *loss, unsigned vocab,
-    unsigned rows) {
+    unsigned rows, float scale) {
     __shared__ float scratch[33];
     const unsigned long long base = (unsigned long long)blockIdx.x * vocab;
     float m = -3.402823466e38f;
@@ -517,9 +519,14 @@ extern "C" __global__ void train_xent(const float *logits, const unsigned *targe
     for (unsigned j = threadIdx.x; j < vocab; j += blockDim.x) sum += expf(logits[base + j] - m);
     sum = train_block_sum(sum, scratch);
     const unsigned target = targets[blockIdx.x];
+    if (target == 0xffffffffu) {
+        for (unsigned j = threadIdx.x; j < vocab; j += blockDim.x) dlogits[base + j] = 0.0f;
+        if (threadIdx.x == 0) loss[blockIdx.x] = 0.0f;
+        return;
+    }
     for (unsigned j = threadIdx.x; j < vocab; j += blockDim.x) {
         const float p = expf(logits[base + j] - m) / sum;
-        dlogits[base + j] = (p - (j == target ? 1.0f : 0.0f)) / float(rows);
+        dlogits[base + j] = (p - (j == target ? 1.0f : 0.0f)) * scale;
     }
     if (threadIdx.x == 0) loss[blockIdx.x] = logf(sum) + m - logits[base + target];
 }

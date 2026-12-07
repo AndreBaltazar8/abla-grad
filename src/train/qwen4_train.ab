@@ -305,7 +305,9 @@ resource class Q4TrainModel(
     val regionFloats: array<int> = [],
     val chunk: array<int> = [],
     val masterAt: array<int> = [],
-    var current: int = 0
+    var current: int = 0,
+    // 1 / the step's counted targets (targets of -1, fine-tuning prompts, are not counted)
+    var lossScale: f32 = 1.0
 )
 
 private fun q4Fail(message: string): Q4TrainModel? {
@@ -896,7 +898,7 @@ private fun Q4TrainModel.forward(var backend: Backend): bool {
     ok = ok && this.mixFwd(backend, this.rfinal, this.finalMix, this.fmix)
     ok = ok && this.ops.linear(backend, this.act, this.fmix.mixed, this.pbuf(), this.po(this.head), this.act, this.logits, N, D, c.vocab, false)
     ok && backend.launch("train_xent", kernelArgs().pointer(this.act, this.logits).pointer(this.scr, s.targets).pointer(this.scr, s.dlogits)
-        .pointer(this.scr, s.loss).u32(c.vocab).u32(N), [N])
+        .pointer(this.scr, s.loss).u32(c.vocab).u32(N).f32(this.lossScale), [N])
 }
 
 private fun Q4TrainModel.backward(var backend: Backend): bool {
@@ -961,6 +963,9 @@ trusted fun Q4TrainModel.trainStep(var backend: Backend, inputs: array<int>, tar
         b1t = b1t * 0.9
         b2t = b2t * 0.95
     }
+    var counted = 0
+    for (t in targets) if (t >= 0) counted += 1
+    this.lossScale = f64ToF32(1.0 / f64FromInt(if (counted > 0) counted else 1))
     this.lr = lr
     this.weightDecay = weightDecay
     this.stepSize = lr / (1.0 - b1t)
@@ -979,7 +984,7 @@ trusted fun Q4TrainModel.trainStep(var backend: Backend, inputs: array<int>, tar
     if (!backend.download(this.scr, this.s.loss, base, N * 4)) return -1.0
     var sum = 0.0
     for (i in 0 until N) sum = sum + f32ToF64(f32FromBits(u32(ablaUnsafeLoadU32(nativePointerFromAddress(base + i * 4)))))
-    sum / f64FromInt(N * world)
+    sum * f32ToF64(this.lossScale) / f64FromInt(world)
 }
 
 // ---- Gated DeltaNet, on the attention mixer's output into outA

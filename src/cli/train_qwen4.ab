@@ -11,20 +11,33 @@ import "../backend/platform.ab"
 import "../gguf/mapping.ab"
 import "../train/qwen4_train.ab"
 import "../train/nccl.ab"
+import "../train/sft.ab"
 
 private trusted fun q4TokenAt(base: int, index: int): int = ablaUnsafeLoadU32(nativePointerFromAddress(base + index * 4))
 
 trusted fun trainQwen4(platform: Platform, initPath: string, tokensPath: string, steps: int, batch: int, seq: int, lr: f64, wd: f64,
-    tensorCores: bool, savePath: string, bf16Moments: bool, rank: int, world: int, ncclId: string, shard: bool): int {
-    val configured = q4TrainConfig(initPath, batch, seq)
+    tensorCores: bool, savePath: string, bf16Moments: bool, rank: int, world: int, ncclId: string, shard: bool, sftPath: string): int {
+    // fine-tuning examples set the sequence length
+    var sft: SftData? = null
+    var seqLen = seq
+    if (sftPath != "") {
+        sft = sftOpen(platform.fileMapper(), sftPath)
+        val opened = sft
+        if (opened == null) {
+            println("train: ${sftLastError()}")
+            return 1
+        }
+        seqLen = opened.len - 1
+    }
+    val configured = q4TrainConfig(initPath, batch, seqLen)
     if (configured == null) {
         println("train: ${q4TrainLastError()}")
         return 1
     }
     val config = configured
     val mapper = platform.fileMapper()
-    val data = mapper.map(tokensPath, (seq + 2) * 4)
-    if (data.address == 0) {
+    val data = if (sftPath != "") FileMapping(0, 0) else mapper.map(tokensPath, (seq + 2) * 4)
+    if (sftPath == "" && data.address == 0) {
         println("train: cannot map $tokensPath (${data.failed})")
         return 1
     }
@@ -56,7 +69,13 @@ trusted fun trainQwen4(platform: Platform, initPath: string, tokensPath: string,
         val inputs: array<int> = []
         val targets: array<int> = []
         for (b in 0 until batch) {
-            val offset = (((step * world + rank) * batch + b) * seq) % span
+            val row = ((step * world + rank) * batch + b)
+            val examples = sft
+            if (examples != null) {
+                examples.example(row, inputs, targets)
+                continue
+            }
+            val offset = (row * seq) % span
             for (t in 0 until seq) {
                 inputs.append(q4TokenAt(data.address, offset + t) % config.vocab)
                 targets.append(q4TokenAt(data.address, offset + t + 1) % config.vocab)
@@ -80,6 +99,6 @@ trusted fun trainQwen4(platform: Platform, initPath: string, tokensPath: string,
         }
         if (rank == 0) eprintln("train: saved $savePath")
     }
-    mapper.unmap(data.address, data.size)
+    if (data.address != 0) mapper.unmap(data.address, data.size)
     0
 }
