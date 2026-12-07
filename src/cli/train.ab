@@ -98,7 +98,8 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
             println("train: a Qwen4 checkpoint trains on --tokens")
             return 1
         }
-        return trainQwen4(platform, initPath, tokensPath, steps, batch, seq, lr, wd, precision == "bf16", savePath)
+        return trainQwen4(platform, initPath, tokensPath, steps, batch, seq, lr, wd, precision == "bf16", savePath, moments == "bf16",
+            rank, world, ncclId)
     }
     var init = FileMapping(0, 0)
     var configured: TrainConfig? = null

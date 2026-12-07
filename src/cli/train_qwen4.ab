@@ -10,11 +10,12 @@ import "../backend/backend.ab"
 import "../backend/platform.ab"
 import "../gguf/mapping.ab"
 import "../train/qwen4_train.ab"
+import "../train/nccl.ab"
 
 private trusted fun q4TokenAt(base: int, index: int): int = ablaUnsafeLoadU32(nativePointerFromAddress(base + index * 4))
 
 trusted fun trainQwen4(platform: Platform, initPath: string, tokensPath: string, steps: int, batch: int, seq: int, lr: f64, wd: f64,
-    tensorCores: bool, savePath: string): int {
+    tensorCores: bool, savePath: string, bf16Moments: bool, rank: int, world: int, ncclId: string): int {
     val configured = q4TrainConfig(initPath, batch, seq)
     if (configured == null) {
         println("train: ${q4TrainLastError()}")
@@ -27,15 +28,23 @@ trusted fun trainQwen4(platform: Platform, initPath: string, tokensPath: string,
         println("train: cannot map $tokensPath (${data.failed})")
         return 1
     }
-    var backend = platform.createBackend(0) ?? return 1
-    val created = q4TrainModelCreate(backend, config, tensorCores)
+    var backend = platform.createBackend(rank) ?? return 1
+    val created = q4TrainModelCreate(backend, config, tensorCores, bf16Moments)
     if (created == null) println("train: ${q4TrainLastError()} ${platform.lastDiagnostic()}")
     var model = move(created) ?? return 1
     if (!model.load(backend, initPath, mapper)) {
         println("train: ${q4TrainLastError()} ${platform.lastDiagnostic()}")
         return 1
     }
-    eprintln("train: Qwen4 checkpoint $initPath, ${model.paramCount} parameters")
+    if (ncclId != "") {
+        val group = ncclJoin(rank, world, ncclId)
+        if (group == null) {
+            println("train: ${ncclLastError()}")
+            return 1
+        }
+        model.nccl = group
+    }
+    if (rank == 0) eprintln("train: Qwen4 checkpoint $initPath, ${model.paramCount} parameters, $world rank(s)")
     val count = data.size / 4
     val span = count - seq - 1
     var total = 0
@@ -43,7 +52,7 @@ trusted fun trainQwen4(platform: Platform, initPath: string, tokensPath: string,
         val inputs: array<int> = []
         val targets: array<int> = []
         for (b in 0 until batch) {
-            val offset = ((step * batch + b) * seq) % span
+            val offset = (((step * world + rank) * batch + b) * seq) % span
             for (t in 0 until seq) {
                 inputs.append(q4TokenAt(data.address, offset + t) % config.vocab)
                 targets.append(q4TokenAt(data.address, offset + t + 1) % config.vocab)
@@ -57,10 +66,10 @@ trusted fun trainQwen4(platform: Platform, initPath: string, tokensPath: string,
             return 1
         }
         if (step > 0) total += nanos
-        println("step $step loss $loss (${f64FromInt(nanos) / 1000000.0} ms)")
+        if (rank == 0) println("step $step loss $loss (${f64FromInt(nanos) / 1000000.0} ms)")
     }
     if (steps > 1) eprintln("train: ${f64FromInt(total) / 1000000.0 / f64FromInt(steps - 1)} ms a step after the first")
-    if (savePath != "") {
+    if (savePath != "" && rank == 0) {
         if (!model.save(backend, initPath, savePath, mapper)) {
             println("train: ${q4TrainLastError()}")
             return 1

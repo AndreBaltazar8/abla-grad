@@ -20,6 +20,7 @@ import "../gguf/mapping.ab"
 import "ops.ab"
 import "safetensors.ab"
 import "files.ab"
+import "nccl.ab"
 import "abla/process/environment"
 
 class Q4Config(val vocab: int, val dim: int, val layers: int, val heads: int, val kvHeads: int, val headDim: int, val rotary: int,
@@ -287,7 +288,11 @@ resource class Q4TrainModel(
     var lr: f64 = 0.0,
     var weightDecay: f64 = 0.0,
     var stepSize: f64 = 0.0,
-    var bc2sqrt: f64 = 1.0
+    var bc2sqrt: f64 = 1.0,
+    // AdamW's moments as bf16 (half the memory)
+    val bf16Moments: bool = false,
+    // data parallelism: gradients summed across the ranks before each AdamW
+    var nccl: Nccl? = null
 )
 
 private fun q4Fail(message: string): Q4TrainModel? {
@@ -295,7 +300,7 @@ private fun q4Fail(message: string): Q4TrainModel? {
     null
 }
 
-fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4TrainModel? {
+fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool, bf16Moments: bool = false): Q4TrainModel? {
     val D = c.dim
     val HD = c.hcDim()
     val H = c.heads
@@ -409,8 +414,9 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
     val gradEmbed = allocateBuffer(backend, c.vocab * D * 4, "embedding gradients", { message -> q4Error = message }) ?? return null
     val gradTail = allocateBuffer(backend, bytes - tailStart, "output gradients", { message -> q4Error = message }) ?? return null
     val gradLayer = allocateBuffer(backend, largestLayer, "layer gradients", { message -> q4Error = message }) ?? return null
-    val m = allocateBuffer(backend, bytes, "first moments", { message -> q4Error = message }) ?? return null
-    val v = allocateBuffer(backend, bytes, "second moments", { message -> q4Error = message }) ?? return null
+    val momentBytes = if (bf16Moments) bytes / 2 else bytes
+    val m = allocateBuffer(backend, momentBytes, "first moments", { message -> q4Error = message }) ?? return null
+    val v = allocateBuffer(backend, momentBytes, "second moments", { message -> q4Error = message }) ?? return null
     val act = allocateBuffer(backend, a.at, "activations", { message -> q4Error = message }) ?? return null
     val scr = allocateBuffer(backend, k.at, "backward scratch", { message -> q4Error = message }) ?? return null
     var hostBytes = N * 8 + 16
@@ -419,8 +425,10 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
     if (hostBytes < E * 4) hostBytes = E * 4
     var model = Q4TrainModel(c, TrainOps(tensorCores), bytes / 4, embed, layers, tailStart, finalMix, head, r.slots, rin, rfinal, la, fmix,
         logits, s, move(params), move(frozen), fr.slots, move(gradEmbed), move(gradTail), move(gradLayer), move(m), move(v), move(act), move(scr),
-        nativeByteBuffer(hostBytes), [])
-    if (!trainFill(backend, model.m, 0, bytes / 4) || !trainFill(backend, model.v, 0, bytes / 4)) return q4Fail("clearing the moments failed")
+        nativeByteBuffer(hostBytes), [], 0, 0.0, 0.0, 0.0, 1.0, bf16Moments)
+    if (!trainFill(backend, model.m, 0, momentBytes / 4) || !trainFill(backend, model.v, 0, momentBytes / 4)) {
+        return q4Fail("clearing the moments failed")
+    }
     model
 }
 
@@ -474,12 +482,20 @@ private trusted fun Q4TrainModel.dumpGrads(var backend: Backend, offset: int, gr
     ok
 }
 
-private fun Q4TrainModel.adamw(var backend: Backend, offset: int, grads: DeviceBuffer, gradOffset: int, count: int): bool =
-    this.dumpGrads(backend, offset, grads, gradOffset, count) &&
-    backend.launch("train_adamw",
-        kernelArgs().pointer(this.params, offset).pointer(grads, gradOffset).pointer(this.m, offset).pointer(this.v, offset)
+private fun Q4TrainModel.adamw(var backend: Backend, offset: int, grads: DeviceBuffer, gradOffset: int, count: int): bool {
+    val group = this.nccl
+    var world = 1
+    if (group != null) {
+        if (!group.sum(backend, grads, gradOffset, count)) return false
+        world = group.world
+    }
+    if (!this.dumpGrads(backend, offset, grads, gradOffset, count)) return false
+    val momentOffset = if (this.bf16Moments) offset / 2 else offset
+    backend.launch(if (this.bf16Moments) "train_adamw_bf16m" else "train_adamw",
+        kernelArgs().pointer(this.params, offset).pointer(grads, gradOffset).pointer(this.m, momentOffset).pointer(this.v, momentOffset)
             .u64(count).f32(f64ToF32(1.0 - this.lr * this.weightDecay)).f32(f64ToF32(0.9)).f32(f64ToF32(0.95))
-            .f32(f64ToF32(0.00000001)).f32(f64ToF32(this.stepSize)).f32(f64ToF32(this.bc2sqrt)).f32(1.0), [count])
+            .f32(f64ToF32(0.00000001)).f32(f64ToF32(this.stepSize)).f32(f64ToF32(this.bc2sqrt)).f32(f64ToF32(1.0 / f64FromInt(world))), [count])
+}
 
 // ---- the hyper-connection mixer
 
@@ -871,10 +887,16 @@ trusted fun Q4TrainModel.trainStep(var backend: Backend, inputs: array<int>, tar
         return -1.0
     }
     val base = nativePointerAddress(this.host.address)
+    val group = this.nccl
+    var world = 1
+    if (group != null) {
+        world = group.world
+        if (!group.sum(backend, this.scr, this.s.loss, N)) return -1.0
+    }
     if (!backend.download(this.scr, this.s.loss, base, N * 4)) return -1.0
     var sum = 0.0
     for (i in 0 until N) sum = sum + f32ToF64(f32FromBits(u32(ablaUnsafeLoadU32(nativePointerFromAddress(base + i * 4)))))
-    sum / f64FromInt(N)
+    sum / f64FromInt(N * world)
 }
 
 // ---- Gated DeltaNet, on the attention mixer's output into outA
