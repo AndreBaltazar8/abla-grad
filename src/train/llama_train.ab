@@ -12,6 +12,7 @@ import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 import "../backend/backend.ab"
 import "files.ab"
+import "nccl.ab"
 
 val TRAIN_QK_NORM = 1
 val TRAIN_TIED = 2
@@ -105,7 +106,9 @@ resource class TrainModel(
     var lr: f64 = 0.0,
     var weightDecay: f64 = 0.0,
     var stepSize: f64 = 0.0,
-    var bc2sqrt: f64 = 1.0
+    var bc2sqrt: f64 = 1.0,
+    // data parallelism: gradients are summed across the ranks before each AdamW, which averages them
+    var nccl: Nccl? = null
 )
 
 private var trainError = ""
@@ -307,11 +310,17 @@ private fun TrainModel.normBwd(var backend: Backend, dout: DeviceBuffer, doutOff
 
 // AdamW on `count` parameters from byte `offset` with their gradients at (grads, gradOffset).
 private fun TrainModel.adamw(var backend: Backend, offset: int, grads: DeviceBuffer, gradOffset: int, count: int): bool {
+    val group = this.nccl
+    var world = 1
+    if (group != null) {
+        if (!group.sum(backend, grads, gradOffset, count)) return false
+        world = group.world
+    }
     val momentOffset = if (this.options.bf16Moments) offset / 2 else offset
     backend.launch(if (this.options.bf16Moments) "train_adamw_bf16m" else "train_adamw",
         kernelArgs().pointer(this.params, offset).pointer(grads, gradOffset).pointer(this.m, momentOffset).pointer(this.v, momentOffset)
             .u64(count).f32(f64ToF32(1.0 - this.lr * this.weightDecay)).f32(f64ToF32(0.9)).f32(f64ToF32(0.95))
-            .f32(f64ToF32(0.00000001)).f32(f64ToF32(this.stepSize)).f32(f64ToF32(this.bc2sqrt)), [count])
+            .f32(f64ToF32(0.00000001)).f32(f64ToF32(this.stepSize)).f32(f64ToF32(this.bc2sqrt)).f32(f64ToF32(1.0 / f64FromInt(world))), [count])
 }
 
 // ---- one training step
@@ -351,13 +360,20 @@ trusted fun TrainModel.trainStep(var backend: Backend, inputs: array<int>, targe
         return -1.0
     }
     val base = nativePointerAddress(this.host.address)
+    // the loss over every rank's tokens
+    val group = this.nccl
+    var world = 1
+    if (group != null) {
+        world = group.world
+        if (!group.sum(backend, this.scratch, this.s.loss, N)) return -1.0
+    }
     if (!backend.download(this.scratch, this.s.loss, base, N * 4)) {
         trainError = "downloading the loss failed"
         return -1.0
     }
     var sum = 0.0
     for (i in 0 until N) sum = sum + f32ToF64(f32FromBits(u32(ablaUnsafeLoadU32(nativePointerFromAddress(base + i * 4)))))
-    sum / f64FromInt(N)
+    sum / f64FromInt(N * world)
 }
 
 // The mean loss on `inputs` -> `targets` without training; negative on failure.

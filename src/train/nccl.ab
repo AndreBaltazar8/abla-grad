@@ -1,0 +1,108 @@
+// Data-parallel training across GPUs through NCCL, loaded at run time (dlopen), so the program needs libnccl only when
+// it trains on more than one rank. Each rank is a process with its own GPU; rank 0 makes the communicator's unique id
+// and writes it to a file the other ranks wait for. Collectives run on the backend's stream, ordered with its kernels.
+import "abla/fs"
+import "abla/text"
+import "abla/process/time"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "abla/unsafe/native"
+import "../backend/backend.ab"
+
+private trusted noescape extern:"c" fun dlopen(path: cstring, flags: i32): i64*
+private trusted noescape extern:"c" fun dlsym(handle: i64*, name: cstring): i64*
+private trusted noescape extern:"c" fun dlerror(): i64*
+
+private val NCCL_UNIQUE_ID_BYTES = 128
+private val NCCL_FLOAT32 = 7
+private val NCCL_SUM = 0
+
+class Nccl(val rank: int, val world: int, val comm: int, val allReduceAt: int, val destroyAt: int, val errorAt: int)
+
+private var ncclError = ""
+fun ncclLastError(): string = ncclError
+
+private trusted fun symbol(handle: i64*, name: string): int {
+    val address = nativePointerAddress(dlsym(handle, name))
+    if (address == 0) ncclError = "libnccl has no $name"
+    address
+}
+
+private trusted fun idFileReady(path: string): bool = Path(path).readTextResult().text.size == NCCL_UNIQUE_ID_BYTES * 2
+
+private fun hex(value: int): string = "0123456789abcdef".slice(value, value + 1)
+
+private fun unhex(c: int): int = if (c >= 97) c - 87 else c - 48
+
+// Joins rank `rank` of `world` to the communicator whose unique id rank 0 writes (hex) to `idPath`; null on failure
+// (see ncclLastError). A world of one needs no other process.
+trusted fun ncclJoin(rank: int, world: int, idPath: string): Nccl? {
+    val handle = dlopen("libnccl.so.2", 2) // RTLD_NOW
+    if (nativePointerAddress(handle) == 0) {
+        ncclError = "cannot load libnccl.so.2 (set LD_LIBRARY_PATH): ${nativeCString(dlerror())}"
+        return null
+    }
+    val getUniqueId = symbol(handle, "ncclGetUniqueId")
+    val initScalable = symbol(handle, "ncclCommInitRankScalable")
+    val allReduce = symbol(handle, "ncclAllReduce")
+    val destroy = symbol(handle, "ncclCommDestroy")
+    val errorString = symbol(handle, "ncclGetErrorString")
+    if (getUniqueId == 0 || initScalable == 0 || allReduce == 0 || destroy == 0 || errorString == 0) return null
+    val id = nativeByteBuffer(NCCL_UNIQUE_ID_BYTES)
+    val idAddress = nativePointerAddress(id.address)
+    if (rank == 0) {
+        val result = ablaUnsafeCallI32Pointer(getUniqueId, nativePointerFromAddress(idAddress))
+        if (result != 0) {
+            ncclError = "ncclGetUniqueId failed ($result)"
+            return null
+        }
+        val parts: array<string> = []
+        for (i in 0 until NCCL_UNIQUE_ID_BYTES) {
+            val b = ablaUnsafeLoadU8(nativePointerFromAddress(idAddress + i))
+            parts.append(hex(b / 16) + hex(b % 16))
+        }
+        if (world > 1 && !Path(idPath).writeTextAtomic(textJoin(parts, ""))) {
+            ncclError = "cannot write the unique id to $idPath"
+            return null
+        }
+    } else {
+        // rank 0 writes the id; wait up to five minutes
+        val start = monotonicNanoseconds()
+        while (!idFileReady(idPath)) {
+            if (monotonicNanoseconds() - start > 300000000000) {
+                ncclError = "no unique id appeared at $idPath"
+                return null
+            }
+            sleep(100)
+        }
+        val text = Path(idPath).readTextResult().text
+        for (i in 0 until NCCL_UNIQUE_ID_BYTES) {
+            ablaUnsafeStoreU8(nativePointerFromAddress(idAddress + i), unhex(text[2 * i]) * 16 + unhex(text[2 * i + 1]))
+        }
+    }
+    val comm = nativePointerCell(nativeNullPointer())
+    // ncclCommInitRankScalable(comm*, nranks, myrank, nId, ids*, config* = NULL)
+    val result = ablaUnsafeCallI32PointerI64I32I32PointerPointer(initScalable, comm.address, world, rank, 1,
+        nativePointerFromAddress(idAddress), nativeNullPointer())
+    if (result != 0) {
+        ncclError = "ncclCommInitRankScalable failed: ${nativeCString(nativePointerFromAddress(ablaUnsafeCallI64I32(errorString, result)))}"
+        return null
+    }
+    Nccl(rank, world, nativePointerAddress(comm.load()), allReduce, destroy, errorString)
+}
+
+// Sums `count` floats at (buffer, offset) across the ranks, in place, on `backend`'s stream.
+trusted fun Nccl.sum(var backend: Backend, buffer: DeviceBuffer, offset: int, count: int): bool {
+    if (count == 0) return true
+    val at = nativePointerFromAddress(buffer.handle + offset)
+    // ncclAllReduce(send, recv, count, ncclFloat32, ncclSum, comm, stream)
+    val result = ablaUnsafeCallI32PointerI64I64I32PointerPointerPointer(this.allReduceAt, at, buffer.handle + offset, count, NCCL_FLOAT32,
+        nativePointerFromAddress(NCCL_SUM), nativePointerFromAddress(this.comm), nativePointerFromAddress(backend.nativeStream()))
+    if (result != 0) ncclError = "ncclAllReduce failed: ${nativeCString(nativePointerFromAddress(ablaUnsafeCallI64I32(this.errorAt, result)))}"
+    result == 0
+}
+
+trusted fun Nccl.close(): void {
+    ablaUnsafeCallI32Pointer(this.destroyAt, nativePointerFromAddress(this.comm))
+    return
+}

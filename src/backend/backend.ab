@@ -96,6 +96,9 @@ interface Backend {
     fun launch(kernel: string, args: KernelArgs, problem: array<int>): bool
     // Waits for all queued work.
     fun synchronize(): bool
+    // The native queue launches go to (CUDA: the CUstream; 0 when there is none), for libraries that enqueue work beside
+    // the backend's own, such as NCCL's collectives.
+    fun nativeStream(): int = 0
     // Bytes of device memory still free.
     fun freeMemory(): int
     // Start recording launches instead of running them (copies and synchronize are not allowed meanwhile); false when the backend cannot.

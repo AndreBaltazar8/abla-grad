@@ -925,10 +925,10 @@ private val cudaTrainKernels = [
     CudaKernelSpec("train_swiglu_fwd", kernelTrain, 256, 256, [trP, trP, trP, trW], trainCountAt(3)),
     CudaKernelSpec("train_swiglu_bwd", kernelTrain, 256, 256, [trP, trP, trP, trP, trP, trW], trainCountAt(5)),
     CudaKernelSpec("train_xent", kernelTrain, 1, 256, [trP, trP, trP, trP, trU, trU], { args: KernelArgs, problem: array<int> -> args.words[5] == problem[0] }),
-    CudaKernelSpec("train_adamw_bf16m", kernelTrain, 256, 256, [trP, trP, trP, trP, trW, trF, trF, trF, trF, trF, trF], trainCountAt(4)),
+    CudaKernelSpec("train_adamw_bf16m", kernelTrain, 256, 256, [trP, trP, trP, trP, trW, trF, trF, trF, trF, trF, trF, trF], trainCountAt(4)),
     CudaKernelSpec("train_f32_to_bf16_copy", kernelTrain, 256, 256, [trP, trP, trW], trainCountAt(2)),
     CudaKernelSpec("train_bf16_to_f32_copy", kernelTrain, 256, 256, [trP, trP, trW], trainCountAt(2)),
-    CudaKernelSpec("train_adamw", kernelTrain, 256, 256, [trP, trP, trP, trP, trW, trF, trF, trF, trF, trF, trF], trainCountAt(4))
+    CudaKernelSpec("train_adamw", kernelTrain, 256, 256, [trP, trP, trP, trP, trW, trF, trF, trF, trF, trF, trF, trF], trainCountAt(4))
 ]
 
 private val cudaQwen4Kernels = [
@@ -1463,6 +1463,11 @@ class CudaBackend(
     // Launches come from the metal kernel set (ABLA_GRAD_KERNELS=metal), which has no FP8 KV kernels.
     val metalKernels: bool = false
 ) : Backend {
+    fun nativeStream(): int {
+        this.ensureStream()
+        this.stream
+    }
+
     fun name(): string = "cuda"
     fun supportsFp8Kv(): bool = !this.metalKernels && this.architecture == "compute_89"
 

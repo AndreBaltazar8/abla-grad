@@ -17,10 +17,11 @@ import "../gguf/mapping.ab"
 import "../train/llama_train.ab"
 import "../train/safetensors.ab"
 import "../train/gguf_export.ab"
+import "../train/nccl.ab"
 import "abla/fs"
 
 private fun trainUsage(): int {
-    println("usage: abla-grad train --init WEIGHTS.bin --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X] [--save OUT] [--sample N] [--precision f32|bf16]\n       [--moments f32|bf16] [--recompute 1] [--tokens U32FILE] [--eval 1] [--export-gguf OUT.gguf]")
+    println("usage: abla-grad train --init WEIGHTS.bin --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X] [--save OUT] [--sample N] [--precision f32|bf16]\n       [--moments f32|bf16] [--recompute 1] [--tokens U32FILE] [--eval 1] [--export-gguf OUT.gguf]\n       [--world N --rank R --nccl-id FILE]   (data parallel: one process a GPU, tools/train-ranks.sh)")
     2
 }
 
@@ -46,6 +47,9 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
     var tokensPath = ""
     var exportPath = ""
     var evaluate = false
+    var rank = 0
+    var world = 1
+    var ncclId = ""
     var i = 0
     while (i + 1 < args.size) {
         val flag = args[i]
@@ -66,6 +70,9 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
             "--tokens" -> tokensPath = value
             "--export-gguf" -> exportPath = value
             "--eval" -> evaluate = value == "1"
+            "--rank" -> rank = value.parseInt() ?? -1
+            "--world" -> world = value.parseInt() ?? 0
+            "--nccl-id" -> ncclId = value
             else -> return trainUsage()
         }
         i += 2
@@ -73,6 +80,7 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
     if (dataPath == "" && tokensPath != "") dataPath = tokensPath
     val tokenFile = tokensPath != ""
     if (moments != "f32" && moments != "bf16") return trainUsage()
+    if (world < 1 || rank < 0 || rank >= world || (world > 1 && ncclId == "")) return trainUsage()
     if (i != args.size || initPath == "" || dataPath == "" || steps < 0 || batch < 1 || seq < 2 || sample < 0 || (precision != "f32" && precision != "bf16")) return trainUsage()
     val mapper = platform.fileMapper()
     val width = if (tokenFile) 4 else 1
@@ -108,7 +116,8 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
         println("train: the configuration is not one this trainer handles (a byte vocabulary for text data, whole k/v groups, even head size)")
         return 1
     }
-    var backend = platform.createBackend(0) ?? return 1
+    // rank r trains on GPU r
+    var backend = platform.createBackend(rank) ?? return 1
     val created = trainModelCreate(backend, config, TrainOptions(precision == "bf16", recompute, moments == "bf16"))
     if (created == null) println("train: ${trainLastError()} ${platform.lastDiagnostic()}")
     var model = move(created) ?? return 1
@@ -120,6 +129,15 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
         return 1
     }
     if (hf) eprintln("train: loaded $initPath (${config.parameters()} parameters) in ${f64FromInt(monotonicNanoseconds() - loadStart) / 1000000000.0} s")
+    if (ncclId != "") {
+        val group = ncclJoin(rank, world, ncclId)
+        if (group == null) {
+            println("train: ${ncclLastError()}")
+            return 1
+        }
+        model.nccl = group
+        if (rank == 0) eprintln("train: data parallel over $world ranks")
+    }
     val count = data.size / width
     val span = count - seq - 1
     var total = 0
@@ -127,7 +145,8 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
         val inputs: array<int> = []
         val targets: array<int> = []
         for (b in 0 until batch) {
-            val offset = ((step * batch + b) * seq) % span
+            // the global batch is world * batch sequences; this rank takes its own slice
+            val offset = (((step * world + rank) * batch + b) * seq) % span
             for (t in 0 until seq) {
                 inputs.append(tokenAt(data.address, offset + t, tokenFile))
                 targets.append(tokenAt(data.address, offset + t + 1, tokenFile))
@@ -141,7 +160,7 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
             return 1
         }
         if (step > 0) total += nanos
-        println("step $step loss $loss (${f64FromInt(nanos) / 1000000.0} ms)")
+        if (rank == 0) println("step $step loss $loss (${f64FromInt(nanos) / 1000000.0} ms)")
     }
     if (steps > 1) eprintln("train: ${f64FromInt(total) / 1000000.0 / f64FromInt(steps - 1)} ms a step after the first")
     if (savePath != "") {
