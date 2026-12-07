@@ -890,10 +890,12 @@ private val trF = KERNEL_ARG_F32
 private fun trainAny(args: KernelArgs, problem: array<int>): bool = problem[0] > 0
 private fun trainCountAt(index: int): (KernelArgs, array<int>) -> bool = { args: KernelArgs, problem: array<int> -> args.words[index] == problem[0] }
 private fun trainGemmShape(args: KernelArgs, problem: array<int>): bool =
-    args.words[4] == problem[0] && args.words[16] == (args.words[3] + 63) / 64 && problem[1] % args.words[16] == 0 && args.words[5] > 0
+    args.words[4] == problem[0] && args.words[16] == (args.words[3] + 63) / 64 && problem[1] % args.words[16] == 0 && args.words[5] > 0 &&
+    args.words[17] > 0 && args.words[18] > 0
 private val cudaTrainKernels = [
-    CudaKernelSpec("train_sgemm", kernelTrain, 64, 256, [trP, trP, trP, trU, trU, trU, trU, trU, trU, trU, trU, trW, trW, trW, trF, trF, trU],
+    CudaKernelSpec("train_sgemm", kernelTrain, 64, 256, [trP, trP, trP, trU, trU, trU, trU, trU, trU, trU, trU, trW, trW, trW, trF, trF, trU, trU, trU],
         trainGemmShape, 2),
+    CudaKernelSpec("train_group_sum", kernelTrain, 256, 256, [trP, trP, trW, trU, trW], trainCountAt(4)),
     CudaKernelSpec("train_fill", kernelTrain, 256, 256, [trP, trF, trW], trainCountAt(2)),
     CudaKernelSpec("train_copy", kernelTrain, 256, 256, [trP, trP, trW], trainCountAt(2)),
     CudaKernelSpec("train_embed_fwd", kernelTrain, 256, 256, [trP, trP, trP, trU, trU],

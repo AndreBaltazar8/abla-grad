@@ -1,0 +1,26 @@
+// Writing binary files (training checkpoints) on Linux: open, write from a host address, close.
+import "abla/sys/linux"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+class TrainFile(val descriptor: int)
+
+// Creates or truncates `path` for writing; null when it cannot be opened.
+trusted fun trainFileCreate(path: string): TrainFile? {
+    val descriptor = linuxSyscall4(257, -100, nativeCStringAddress(path), 524865, 0o644) // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC
+    if (descriptor < 0) null else TrainFile(descriptor)
+}
+
+// Writes `bytes` bytes at host `address`; false on an error.
+trusted fun TrainFile.write(address: int, bytes: int): bool {
+    var written = 0
+    while (written < bytes) {
+        var amount = linuxSyscall3(1, this.descriptor, address + written, bytes - written)
+        while (amount == -4) amount = linuxSyscall3(1, this.descriptor, address + written, bytes - written)
+        if (amount <= 0) return false
+        written = written + amount
+    }
+    true
+}
+
+trusted fun TrainFile.close(): bool = linuxSyscall1(3, this.descriptor) == 0

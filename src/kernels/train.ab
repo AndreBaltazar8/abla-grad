@@ -1,17 +1,19 @@
 // Training kernels (stage 1: a small Llama-style model in f32, src/train/llama_train.ab). Each forward kernel has
 // its backward next to it; the math follows tools/train_ref.py (PyTorch) so losses match step for step.
 val kernelTrain = """
-// ---- C = alpha * op(A) op(B) + beta * C, row-major, batched by blockIdx.y / mTiles with element strides sA, sB, sC.
+// ---- C = alpha * op(A) op(B) + beta * C, row-major, batched by blockIdx.y / mTiles with element strides sA, sB, sC;
+// batch i reads A matrix i / aDiv and B matrix i / bDiv (grouped-query attention shares a k/v head among query heads).
 // op(A)(m, k) = transA ? A[k * lda + m] : A[m * lda + k]; op(B)(k, n) = transB ? B[n * ldb + k] : B[k * ldb + n].
 // 64x64 output tiles, 16-deep k slices staged in shared memory, 256 threads with a 4x4 block each.
 extern "C" __global__ void __launch_bounds__(256) train_sgemm(const float *A, const float *B, float *C,
     unsigned M, unsigned N, unsigned K, unsigned lda, unsigned ldb, unsigned ldc, unsigned transA, unsigned transB,
-    unsigned long long sA, unsigned long long sB, unsigned long long sC, float alpha, float beta, unsigned mTiles) {
+    unsigned long long sA, unsigned long long sB, unsigned long long sC, float alpha, float beta, unsigned mTiles,
+    unsigned aDiv, unsigned bDiv) {
     __shared__ float As[16][65];
     __shared__ float Bs[16][65];
     const unsigned batch = blockIdx.y / mTiles, m0 = (blockIdx.y % mTiles) * 64, n0 = blockIdx.x * 64;
-    A += batch * sA;
-    B += batch * sB;
+    A += (batch / aDiv) * sA;
+    B += (batch / bDiv) * sB;
     C += batch * sC;
     const unsigned tid = threadIdx.x, tx = tid % 16, ty = tid / 16;
     float acc[4][4];
@@ -168,6 +170,17 @@ extern "C" __global__ void train_rope_move(const float *in, float *out, unsigned
     }
     out[dst + p] = x1 * c - x2 * s;
     out[dst + p + half] = x2 * c + x1 * s;
+}
+
+// ---- out[b, kv] = sum of in[b, kv * group + j] over j < group, matrices of `size` floats (gradients of shared k/v heads)
+extern "C" __global__ void train_group_sum(const float *in, float *out, unsigned long long size, unsigned group,
+    unsigned long long n) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const unsigned long long head = i / size, at = i % size;
+    float sum = 0.0f;
+    for (unsigned j = 0; j < group; ++j) sum += in[(head * group + j) * size + at];
+    out[i] = sum;
 }
 
 // ---- causal softmax in place over each row of T scores (row i keeps columns 0..i), a block per row

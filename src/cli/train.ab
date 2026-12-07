@@ -1,8 +1,11 @@
-// `abla-grad train --init WEIGHTS --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X]`: trains the small
-// Llama-style model of tools/train_ref.py from its weight file on a text file's bytes, printing each step's loss.
+// `abla-grad train --init WEIGHTS --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X] [--save OUT]
+// [--sample N]`: trains the Llama/Qwen3-style model of tools/train_ref.py's weight file on a text file's bytes, printing
+// each step's loss; --save writes the trained weights in the same format, --sample prints N greedy bytes after the
+// data's first line.
 import "abla/io"
 import "abla/text"
 import "abla/integer"
+import "abla/bytes"
 import "abla/float"
 import "abla/float/text"
 import "abla/process/time"
@@ -14,7 +17,7 @@ import "../gguf/mapping.ab"
 import "../train/llama_train.ab"
 
 private fun trainUsage(): int {
-    println("usage: abla-grad train --init WEIGHTS.bin --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X]")
+    println("usage: abla-grad train --init WEIGHTS.bin --data TEXT [--steps N] [--batch B] [--seq T] [--lr X] [--wd X] [--save OUT] [--sample N]")
     2
 }
 
@@ -25,9 +28,11 @@ private trusted fun byteAt(address: int): int = ablaUnsafeLoadU8(nativePointerFr
 trusted fun cmdTrain(platform: Platform, args: array<string>): int {
     var initPath = ""
     var dataPath = ""
+    var savePath = ""
     var steps = 20
     var batch = 4
     var seq = 64
+    var sample = 0
     var lr = 0.001
     var wd = 0.1
     var i = 0
@@ -37,18 +42,20 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
         when (flag) {
             "--init" -> initPath = value
             "--data" -> dataPath = value
+            "--save" -> savePath = value
             "--steps" -> steps = value.parseInt() ?? -1
             "--batch" -> batch = value.parseInt() ?? -1
             "--seq" -> seq = value.parseInt() ?? -1
+            "--sample" -> sample = value.parseInt() ?? -1
             "--lr" -> lr = f64Parse(value)
             "--wd" -> wd = f64Parse(value)
             else -> return trainUsage()
         }
         i += 2
     }
-    if (i != args.size || initPath == "" || dataPath == "" || steps < 1 || batch < 1 || seq < 2) return trainUsage()
+    if (i != args.size || initPath == "" || dataPath == "" || steps < 0 || batch < 1 || seq < 2 || sample < 0) return trainUsage()
     val mapper = platform.fileMapper()
-    val init = mapper.map(initPath, 36)
+    val init = mapper.map(initPath, TRAIN_HEADER_BYTES)
     if (init.address == 0) {
         println("train: cannot map $initPath (${init.failed})")
         return 1
@@ -58,18 +65,19 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
         println("train: cannot map $dataPath (${data.failed})")
         return 1
     }
-    if (u32At(init.address) != 0x52544241 || u32At(init.address + 4) != 1) {
-        println("train: $initPath is not an ABTR version 1 weight file")
+    if (u32At(init.address) != 0x52544241 || u32At(init.address + 4) != 2) {
+        println("train: $initPath is not an ABTR version 2 weight file (tools/train_ref.py init)")
         return 1
     }
-    val config = TrainConfig(u32At(init.address + 8), u32At(init.address + 12), u32At(init.address + 16), u32At(init.address + 20),
-        u32At(init.address + 24), f32At(init.address + 28), f32At(init.address + 32), batch, seq)
-    if (config.vocab != 256 || config.dim % config.heads != 0 || config.headDim() % 2 != 0) {
-        println("train: the weight file's configuration is not one this trainer handles (byte vocabulary, even head size)")
+    val h = init.address + 8
+    val config = TrainConfig(u32At(h), u32At(h + 4), u32At(h + 8), u32At(h + 12), u32At(h + 16), u32At(h + 20), u32At(h + 24),
+        u32At(h + 28), f32At(h + 32), f32At(h + 36), batch, seq)
+    if (config.vocab != 256 || config.kvHeads < 1 || config.heads % config.kvHeads != 0 || config.headDim % 2 != 0) {
+        println("train: the weight file's configuration is not one this trainer handles (byte vocabulary, whole k/v groups, even head size)")
         return 1
     }
     var backend = platform.createBackend(0) ?? return 1
-    val created = trainModelCreate(backend, config, init.address + 36, init.size - 36)
+    val created = trainModelCreate(backend, config, init.address + TRAIN_HEADER_BYTES, init.size - TRAIN_HEADER_BYTES)
     if (created == null) println("train: ${trainLastError()} ${platform.lastDiagnostic()}")
     var model = move(created) ?? return 1
     val span = data.size - seq - 1
@@ -95,6 +103,43 @@ trusted fun cmdTrain(platform: Platform, args: array<string>): int {
         println("step $step loss $loss (${f64FromInt(nanos) / 1000000.0} ms)")
     }
     if (steps > 1) eprintln("train: ${f64FromInt(total) / 1000000.0 / f64FromInt(steps - 1)} ms a step after the first")
+    if (savePath != "") {
+        if (!model.save(backend, savePath)) {
+            println("train: ${trainLastError()}")
+            return 1
+        }
+        eprintln("train: saved $savePath")
+    }
+    if (sample > 0) {
+        // greedy bytes after the data's first line, in a window of seq tokens (batch row 0; causal, so the padding after
+        // the last real token does not matter)
+        val context: array<int> = []
+        var at = 0
+        while (at < data.size && at < seq / 2) {
+            val byte = byteAt(data.address + at)
+            context.append(byte)
+            at += 1
+            if (byte == 10) break
+        }
+        val logits: array<f32> = []
+        var text = ""
+        for (n in 0 until sample) {
+            val window: array<int> = []
+            val first = if (context.size > seq) context.size - seq else 0
+            for (t in first until context.size) window.append(context[t])
+            val row = window.size - 1
+            while (window.size < config.rows()) window.append(0)
+            if (!model.logitsAt(backend, window, row, logits)) {
+                println("train: sampling failed: ${platform.lastDiagnostic()}")
+                return 1
+            }
+            var best = 0
+            for (v in 1 until logits.size) if (logits[v] > logits[best]) best = v
+            context.append(best)
+            text = text + byteEncode(best)
+        }
+        println("sample: $text")
+    }
     mapper.unmap(init.address, init.size)
     mapper.unmap(data.address, data.size)
     0
