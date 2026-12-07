@@ -19,6 +19,8 @@ import "../backend/backend.ab"
 import "../gguf/mapping.ab"
 import "ops.ab"
 import "safetensors.ab"
+import "files.ab"
+import "abla/process/environment"
 
 class Q4Config(val vocab: int, val dim: int, val layers: int, val heads: int, val kvHeads: int, val headDim: int, val rotary: int,
     val base: f32, val eps: f32, val attention: array<bool>, val experts: int, val topK: int, val ffn: int, val sharedFfn: int,
@@ -430,7 +432,27 @@ private fun Q4TrainModel.rope(var backend: Backend, src: DeviceBuffer, srcOffset
             .i32(rotate).u32(if (toHeads) 1 else 0).u32(c.rotary), [c.rows() * heads * c.headDim / 2])
 }
 
+// ABLA_GRAD_TRAIN_DUMP=DIR: the first step writes each gradient buffer before its AdamW (DIR/grad-<param offset>.bin)
+// and the parameter map (DIR/slots.txt: checkpoint name, byte offset, values), for tools/qwen4_grad_check.py.
+private trusted fun Q4TrainModel.dumpGrads(var backend: Backend, offset: int, grads: DeviceBuffer, gradOffset: int, count: int): bool {
+    val dir = processEnvironmentOr("ABLA_GRAD_TRAIN_DUMP", "")
+    if (dir == "" || this.step != 1) return true
+    if (offset == this.tailStart) {
+        val lines: array<string> = []
+        for (slot in this.slots) lines.append("${slot.name} ${slot.offset} ${slot.count}")
+        Path(dir + "/slots.txt").writeText(textJoin(lines, "\n") + "\n")
+    }
+    val host = nativeByteBuffer(count * 4)
+    val at = nativePointerAddress(host.address)
+    if (!backend.download(grads, gradOffset, at, count * 4)) return false
+    val file = trainFileCreate("$dir/grad-$offset.bin") ?? return false
+    val ok = file.write(at, count * 4)
+    file.close()
+    ok
+}
+
 private fun Q4TrainModel.adamw(var backend: Backend, offset: int, grads: DeviceBuffer, gradOffset: int, count: int): bool =
+    this.dumpGrads(backend, offset, grads, gradOffset, count) &&
     backend.launch("train_adamw",
         kernelArgs().pointer(this.params, offset).pointer(grads, gradOffset).pointer(this.m, offset).pointer(this.v, offset)
             .u64(count).f32(f64ToF32(1.0 - this.lr * this.weightDecay)).f32(f64ToF32(0.9)).f32(f64ToF32(0.95))
