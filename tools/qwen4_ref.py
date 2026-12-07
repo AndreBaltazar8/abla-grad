@@ -21,8 +21,8 @@ def toy_config(a):
         head_dim=32, rope_parameters={"rope_type": "default", "rope_theta": 1000000.0, "partial_rotary_factor": 0.25,
                                       "mrope_section": [2, 1, 1], "mrope_interleaved": True},
         linear_conv_kernel_dim=4, linear_key_head_dim=16, linear_value_head_dim=16, linear_num_key_heads=2,
-        linear_num_value_heads=4, moe_intermediate_size=32, shared_expert_intermediate_size=48, num_experts_per_tok=2,
-        num_experts=8, layer_types=types, hc_count=4, hc_lowrank=16, ple_layer_ids=[a.ple_layer] if a.ple_layer else [], ple_embed_dim=32,
+        linear_num_value_heads=4, moe_intermediate_size=32, shared_expert_intermediate_size=48, num_experts_per_tok=a.top_k,
+        num_experts=a.experts, layer_types=types, hc_count=4, hc_lowrank=16, ple_layer_ids=[a.ple_layer] if a.ple_layer else [], ple_embed_dim=32,
         ple_conv_kernel_size=4, ngram_size=3, heads_per_ngram=2, ngram_vocab_size_base=1000,
         make_ngram_vocab_size_divisible_by=8, indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=16,
         indexer_budget=256, indexer_compress_ratio=4, eos_token_id=1, bos_token_id=1, tie_word_embeddings=False,
@@ -45,6 +45,10 @@ def main():
     ap.add_argument("--dim", type=int, default=64)
     ap.add_argument("--vocab", type=int, default=1024)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--recurrent", action="store_true", help="the DeltaNet recurrence token by token, as abla-grad runs it, "
+                    "instead of transformers' chunked form (equal math, other rounding)")
+    ap.add_argument("--experts", type=int, default=8)
+    ap.add_argument("--top-k", type=int, default=2)
     ap.add_argument("--attn-every", type=int, default=4, help="every n-th layer is QSA attention, the rest Gated DeltaNet")
     ap.add_argument("--ple-layer", type=int, default=2, help="the 1-based layer with the PLE n-gram embedding; 0: none")
     ap.add_argument("--steps", type=int, default=20)
@@ -72,6 +76,9 @@ def main():
         model.save_pretrained(a.paths[0], safe_serialization=True)
         print("parameters", sum(p.numel() for p in model.parameters()))
         return
+    if a.recurrent:
+        import transformers.models.qwen4_exp.modeling_qwen4_exp as modeling
+        modeling.torch_chunk_gated_delta_rule = modeling.torch_recurrent_gated_delta_rule
     model = Qwen4ExpForCausalLM.from_pretrained(a.paths[0], torch_dtype=torch.float32)
     model.train()
     vocab = model.config.vocab_size

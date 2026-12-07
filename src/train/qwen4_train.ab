@@ -22,10 +22,19 @@ import "safetensors.ab"
 
 class Q4Config(val vocab: int, val dim: int, val layers: int, val heads: int, val kvHeads: int, val headDim: int, val rotary: int,
     val base: f32, val eps: f32, val attention: array<bool>, val experts: int, val topK: int, val ffn: int, val sharedFfn: int,
-    val hc: int, val lowRank: int, val tied: bool, val batch: int, val seq: int)
+    val hc: int, val lowRank: int, val tied: bool, val batch: int, val seq: int,
+    // Gated DeltaNet: key and value heads, their sizes, the conv width
+    val linKeyHeads: int, val linValueHeads: int, val linKeyDim: int, val linValueDim: int, val convK: int)
+
+// the DeltaNet's chunk for saving the recurrent state in the forward
+val Q4_GDN_CHUNK = 64
 
 fun Q4Config.rows(): int = this.batch * this.seq
 fun Q4Config.hcDim(): int = this.hc * this.dim
+fun Q4Config.linKey(): int = this.linKeyHeads * this.linKeyDim
+fun Q4Config.linValue(): int = this.linValueHeads * this.linValueDim
+fun Q4Config.convDim(): int = 2 * this.linKey() + this.linValue()
+fun Q4Config.chunks(): int = (this.seq + Q4_GDN_CHUNK - 1) / Q4_GDN_CHUNK
 
 private var q4Error = ""
 fun q4TrainLastError(): string = q4Error
@@ -54,11 +63,9 @@ fun q4TrainConfig(dir: string, batch: int, seq: int): Q4Config? {
     val types = c.get("layer_types")
     val attention: array<bool> = []
     for (l in 0 until layers) attention.append(types.at(l).asString() != "linear_attention")
-    for (l in 0 until layers) {
-        if (!attention[l]) {
-            q4Error = "Gated DeltaNet layers are not trained yet"
-            return null
-        }
+    if (c.getInt("linear_key_head_dim") > 128 || c.getInt("linear_value_head_dim") > 128) {
+        q4Error = "DeltaNet heads of more than 128 are not supported"
+        return null
     }
     if (c.get("ple_layer_ids").size() > 0) {
         q4Error = "PLE layers are not trained yet"
@@ -76,7 +83,8 @@ fun q4TrainConfig(dir: string, batch: int, seq: int): Q4Config? {
         headDim, f64ToInt(f64FromInt(headDim) * partial), f64ToF32(q4Number(rope.get("rope_theta"))), f64ToF32(q4Number(c.get("rms_norm_eps"))),
         attention, c.getInt("num_experts"), c.getInt("num_experts_per_tok"), c.getInt("moe_intermediate_size"),
         c.getInt("shared_expert_intermediate_size"), c.getInt("hc_count"), c.getInt("hc_lowrank"), c.get("tie_word_embeddings").asBoolean(),
-        batch, seq)
+        batch, seq, c.getInt("linear_num_key_heads"), c.getInt("linear_num_value_heads"), c.getInt("linear_key_head_dim"),
+        c.getInt("linear_value_head_dim"), c.getInt("linear_conv_kernel_dim"))
 }
 
 // ---- parameters: named tensors at byte offsets in one buffer; each layer's tensors contiguous
@@ -107,7 +115,12 @@ class Q4AttnParams(val q: int, val k: int, val v: int, val o: int, val qNorm: in
 
 class Q4MoeParams(val router: int, val w1: int, val w3: int, val w2: int, val s1: int, val s3: int, val s2: int, val sGate: int)
 
-class Q4LayerParams(val start: int, val bytes: int, val attnMix: Q4Mixer, val attn: Q4AttnParams, val mlpMix: Q4Mixer, val moe: Q4MoeParams)
+// Gated DeltaNet: in_proj_qkv, _z, _b, _a, the conv, A_log, dt_bias, the gated norm, out_proj
+class Q4LinParams(val qkv: int, val z: int, val b: int, val a: int, val conv: int, val aLog: int, val dt: int, val norm: int, val out: int)
+
+// a layer's weights: attention (attn) or Gated DeltaNet (lin); the other's offsets are -1
+class Q4LayerParams(val start: int, val bytes: int, val isAttn: bool, val attnMix: Q4Mixer, val attn: Q4AttnParams, val lin: Q4LinParams,
+    val mlpMix: Q4Mixer, val moe: Q4MoeParams)
 
 private fun addMixer(var r: Q4Registry, name: string, hf: string, c: Q4Config, inject: bool): Q4Mixer {
     val HD = c.hcDim()
@@ -128,13 +141,19 @@ class Q4LayerActs(val ra: int, val rb: int, val a: Q4MixActs, val b: Q4MixActs,
     val o: int, val ga: int, val outA: int,
     // MoE
     val rp: int, val topIdx: int, val topW: int, val pos: int, val cnt: int, val offs: int, val xg: int, val h1: int, val h3: int,
-    val hg: int, val yg: int, val sh1: int, val sh3: int, val shg: int, val shOut: int, val sGate: int, val outB: int)
+    val hg: int, val yg: int, val sh1: int, val sh3: int, val shg: int, val shOut: int, val sGate: int, val outB: int,
+    // Gated DeltaNet
+    val qkv: int, val z: int, val bb: int, val aa: int, val pre: int, val yc: int, val qn: int, val kn: int, val rqn: int, val rkn: int,
+    val beta: int, val gg: int, val lo: int, val rg: int, val yo: int, val states: int)
 
 class Q4Scratch(val dR: int, val dxn: int, val du: int, val ds: int, val dlo: int, val dinj: int, val dv: int, val dmixed: int, val dout: int,
     val da: int, val dO: int, val dgate: int, val doh: int, val dp: int, val dqh: int, val dkFull: int, val dvFull: int, val dkh: int,
     val dvh: int, val dq: int, val dk: int, val dvr: int, val dqr: int, val dkr: int, val dqg: int,
     val dyg: int, val dxg: int, val dtopW: int, val dlog: int, val dhg: int, val dh1: int, val dh3: int, val dshOut: int, val dshg: int,
-    val dsh1: int, val dsh3: int, val dsg: int, val x: int, val dlogits: int, val loss: int, val tokens: int, val targets: int)
+    val dsh1: int, val dsh3: int, val dsg: int, val x: int, val dlogits: int, val loss: int, val tokens: int, val targets: int,
+    // Gated DeltaNet
+    val dyo: int, val dlo: int, val dz: int, val dqv: int, val dkv: int, val dqn: int, val dkn: int, val dbeta: int, val dgg: int, val db: int,
+    val dla: int, val dyc: int, val dpre: int, val dqkv: int, val work: int)
 
 private class Q4Cursor(var at: int = 0) {
     fun take(floats: int): int {
@@ -206,9 +225,20 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
         val start = r.at
         val at = "model.layers.$l."
         val attnMix = addMixer(r, "$l.attn_hc", at + "attn_hyper_connection", c, true)
-        val attn = Q4AttnParams(r.add("$l.q", 2 * H * hd * D, at + "self_attn.q_proj.weight"), r.add("$l.k", KV * hd * D, at + "self_attn.k_proj.weight"),
-            r.add("$l.v", KV * hd * D, at + "self_attn.v_proj.weight"), r.add("$l.o", D * H * hd, at + "self_attn.o_proj.weight"),
-            r.add("$l.q_norm", hd, at + "self_attn.q_norm.weight"), r.add("$l.k_norm", hd, at + "self_attn.k_norm.weight"))
+        var attn = Q4AttnParams(-1, -1, -1, -1, -1, -1)
+        var lin = Q4LinParams(-1, -1, -1, -1, -1, -1, -1, -1, -1)
+        if (c.attention[l]) {
+            attn = Q4AttnParams(r.add("$l.q", 2 * H * hd * D, at + "self_attn.q_proj.weight"), r.add("$l.k", KV * hd * D, at + "self_attn.k_proj.weight"),
+                r.add("$l.v", KV * hd * D, at + "self_attn.v_proj.weight"), r.add("$l.o", D * H * hd, at + "self_attn.o_proj.weight"),
+                r.add("$l.q_norm", hd, at + "self_attn.q_norm.weight"), r.add("$l.k_norm", hd, at + "self_attn.k_norm.weight"))
+        } else {
+            val lp = at + "linear_attn."
+            val Hv = c.linValueHeads
+            lin = Q4LinParams(r.add("$l.qkv", c.convDim() * D, lp + "in_proj_qkv.weight"), r.add("$l.z", c.linValue() * D, lp + "in_proj_z.weight"),
+                r.add("$l.b", Hv * D, lp + "in_proj_b.weight"), r.add("$l.a", Hv * D, lp + "in_proj_a.weight"),
+                r.add("$l.conv", c.convDim() * c.convK, lp + "conv1d.weight"), r.add("$l.A_log", Hv, lp + "A_log"), r.add("$l.dt", Hv, lp + "dt_bias"),
+                r.add("$l.gnorm", c.linValueDim, lp + "norm.weight"), r.add("$l.out", D * c.linValue(), lp + "out_proj.weight"))
+        }
         val mlpMix = addMixer(r, "$l.mlp_hc", at + "mlp_hyper_connection", c, true)
         val mp = at + "mlp."
         val moe = Q4MoeParams(r.add("$l.router", E * D, mp + "gate.weight"), r.addExperts("$l.w1", E, F * D, mp + "experts.", ".gate_proj.weight"),
@@ -217,7 +247,7 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
             r.add("$l.s2", D * Fs, mp + "shared_expert.down_proj.weight"), r.add("$l.s_gate", D, mp + "shared_expert_gate.weight"))
         val bytes = r.at - start
         if (bytes > largestLayer) largestLayer = bytes
-        layers.append(Q4LayerParams(start, bytes, attnMix, attn, mlpMix, moe))
+        layers.append(Q4LayerParams(start, bytes, c.attention[l], attnMix, attn, lin, mlpMix, moe))
     }
     val tailStart = r.at
     val finalMix = addMixer(r, "final", "model.hyper_connection_mixer", c, false)
@@ -235,7 +265,11 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
         a.take(N * 2 * H * hd), a.take(N * H * hd), a.take(N * H * hd), a.take(N * H), a.take(N * KV * hd), a.take(N * KV), a.take(N * H * hd),
         a.take(N * KV * hd), a.take(N * KV * hd), a.take(att), a.take(N * H * hd), a.take(N * H * hd), a.take(N * D),
         a.take(N * E), a.take(NK), a.take(NK), a.take(NK), a.take(E), a.take(E), a.take(NK * D), a.take(NK * F), a.take(NK * F), a.take(NK * F),
-        a.take(NK * D), a.take(N * Fs), a.take(N * Fs), a.take(N * Fs), a.take(N * D), a.take(N), a.take(N * D))
+        a.take(NK * D), a.take(N * Fs), a.take(N * Fs), a.take(N * Fs), a.take(N * D), a.take(N), a.take(N * D),
+        a.take(N * c.convDim()), a.take(N * c.linValue()), a.take(N * c.linValueHeads), a.take(N * c.linValueHeads), a.take(N * c.convDim()),
+        a.take(N * c.convDim()), a.take(N * c.linKey()), a.take(N * c.linKey()), a.take(N * c.linKeyHeads), a.take(N * c.linKeyHeads),
+        a.take(N * c.linValueHeads), a.take(N * c.linValueHeads), a.take(N * c.linValue()), a.take(N * c.linValueHeads), a.take(N * c.linValue()),
+        a.take(c.batch * c.linValueHeads * c.chunks() * c.linKeyDim * c.linValueDim))
     val fmix = mixActs(a, c)
     val logits = a.take(N * c.vocab)
     var k = Q4Cursor()
@@ -246,7 +280,11 @@ fun q4TrainModelCreate(var backend: Backend, c: Q4Config, tensorCores: bool): Q4
         k.take(N * QD), k.take(N * QD), k.take(N * QD), k.take(N * QD), k.take(att), k.take(N * QD), k.take(N * QD), k.take(N * QD), k.take(N * KD),
         k.take(N * KD), k.take(N * QD), k.take(N * KD), k.take(N * KD), k.take(N * QD), k.take(N * KD), k.take(N * 2 * QD),
         k.take(NK * D), k.take(NK * D), k.take(NK), k.take(N * E), k.take(NK * F), k.take(NK * F), k.take(NK * F), k.take(N * D), k.take(N * Fs),
-        k.take(N * Fs), k.take(N * Fs), k.take(N), k.take(N * D), k.take(N * c.vocab), k.take(N), k.take(N), k.take(N))
+        k.take(N * Fs), k.take(N * Fs), k.take(N), k.take(N * D), k.take(N * c.vocab), k.take(N), k.take(N), k.take(N),
+        k.take(N * c.linValue()), k.take(N * c.linValue()), k.take(N * c.linValue()), k.take(N * c.linValueHeads * c.linKeyDim),
+        k.take(N * c.linValueHeads * c.linKeyDim), k.take(N * c.linKey()), k.take(N * c.linKey()), k.take(N * c.linValueHeads),
+        k.take(N * c.linValueHeads), k.take(N * c.linValueHeads), k.take(N * c.linValueHeads), k.take(N * c.convDim()), k.take(N * c.convDim()),
+        k.take(N * c.convDim()), k.take(c.batch * c.linValueHeads * Q4_GDN_CHUNK * c.linKeyDim * c.linValueDim))
 
     val params = allocateBuffer(backend, bytes, "parameters", { message -> q4Error = message }) ?? return null
     val gradEmbed = allocateBuffer(backend, c.vocab * D * 4, "embedding gradients", { message -> q4Error = message }) ?? return null
@@ -563,7 +601,7 @@ private fun Q4TrainModel.layerFwd(var backend: Backend, l: int): bool {
     val res = this.rin[l]
     val next = if (l + 1 < c.layers) this.rin[l + 1] else this.rfinal
     var ok = this.mixFwd(backend, res, lp.attnMix, a.a)
-    ok = ok && this.attnFwd(backend, l)
+    ok = ok && (if (lp.isAttn) this.attnFwd(backend, l) else this.linFwd(backend, l))
     ok = ok && this.combine(backend, res, a.a.inj, a.outA, a.rb)
     ok = ok && this.mixFwd(backend, a.rb, lp.mlpMix, a.b)
     ok = ok && this.moeFwd(backend, l)
@@ -579,7 +617,7 @@ private fun Q4TrainModel.layerBwd(var backend: Backend, l: int): bool {
     ok = ok && this.moeBwd(backend, l)
     ok = ok && this.mixBwd(backend, a.rb, lp.mlpMix, a.b, this.gradLayer, lp.start)
     ok = ok && this.combineBwd(backend, a.a.inj, a.outA)
-    ok = ok && this.attnBwd(backend, l)
+    ok = ok && (if (lp.isAttn) this.attnBwd(backend, l) else this.linBwd(backend, l))
     ok = ok && this.mixBwd(backend, this.rin[l], lp.attnMix, a.a, this.gradLayer, lp.start)
     ok && this.adamw(backend, lp.start, this.gradLayer, 0, lp.bytes / 4)
 }
@@ -667,4 +705,90 @@ trusted fun Q4TrainModel.trainStep(var backend: Backend, inputs: array<int>, tar
     var sum = 0.0
     for (i in 0 until N) sum = sum + f32ToF64(f32FromBits(u32(ablaUnsafeLoadU32(nativePointerFromAddress(base + i * 4)))))
     sum / f64FromInt(N)
+}
+
+// ---- Gated DeltaNet, on the attention mixer's output into outA
+
+private fun Q4TrainModel.linFwd(var backend: Backend, l: int): bool {
+    val c = this.config
+    val N = c.rows()
+    val D = c.dim
+    val C = c.convDim()
+    val Kd = c.linKey()
+    val Hk = c.linKeyHeads
+    val Hv = c.linValueHeads
+    val dk = c.linKeyDim
+    val dv = c.linValueDim
+    val p = this.layers[l].lin
+    val a = this.la
+    val x = a.a.mixed
+    var ok = this.ops.linear(backend, this.act, x, this.params, p.qkv, this.act, a.qkv, N, D, C, false)
+    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.z, this.act, a.z, N, D, c.linValue(), false)
+    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.b, this.act, a.bb, N, D, Hv, false)
+    ok = ok && this.ops.linear(backend, this.act, x, this.params, p.a, this.act, a.aa, N, D, Hv, false)
+    ok = ok && this.n1(backend, "q4t_conv_fwd", kernelArgs().pointer(this.act, a.qkv).pointer(this.params, p.conv).pointer(this.act, a.pre)
+        .pointer(this.act, a.yc).u32(N).u32(c.seq).u32(C).u32(c.convK), N * C)
+    ok = ok && backend.launch("q4t_l2norm_fwd", kernelArgs().pointer(this.act, a.yc).pointer(this.act, a.qn).pointer(this.act, a.rqn)
+        .u32(Hk).u32(dk).u32(C).f32(f64ToF32(1.0 / sqrt(f64FromInt(dk)))), [N * Hk])
+    ok = ok && backend.launch("q4t_l2norm_fwd", kernelArgs().pointer(this.act, a.yc + Kd * 4).pointer(this.act, a.kn).pointer(this.act, a.rkn)
+        .u32(Hk).u32(dk).u32(C).f32(1.0), [N * Hk])
+    ok = ok && this.n1(backend, "q4t_gdn_gates_fwd", kernelArgs().pointer(this.act, a.bb).pointer(this.act, a.aa).pointer(this.params, p.aLog)
+        .pointer(this.params, p.dt).pointer(this.act, a.beta).pointer(this.act, a.gg).u32(N).u32(Hv), N * Hv)
+    ok = ok && backend.launch("q4t_gdn_fwd", kernelArgs().pointer(this.act, a.qn).pointer(this.act, a.kn).pointer(this.act, a.yc + 2 * Kd * 4)
+        .pointer(this.act, a.beta).pointer(this.act, a.gg).pointer(this.act, a.lo).pointer(this.act, a.states).u32(c.seq).u32(Hk).u32(Hv)
+        .u32(dk).u32(dv).u32(C).u32(Q4_GDN_CHUNK), [c.batch * Hv])
+    ok = ok && backend.launch("q4t_gnorm_fwd", kernelArgs().pointer(this.act, a.lo).pointer(this.act, a.z).pointer(this.params, p.norm)
+        .pointer(this.act, a.yo).pointer(this.act, a.rg).u32(dv).f32(c.eps), [N * Hv])
+    ok && this.ops.linear(backend, this.act, a.yo, this.params, p.out, this.act, a.outA, N, c.linValue(), D, false)
+}
+
+// from s.dout to s.dmixed
+private fun Q4TrainModel.linBwd(var backend: Backend, l: int): bool {
+    val c = this.config
+    val N = c.rows()
+    val D = c.dim
+    val C = c.convDim()
+    val Kd = c.linKey()
+    val Vd = c.linValue()
+    val Hk = c.linKeyHeads
+    val Hv = c.linValueHeads
+    val dk = c.linKeyDim
+    val dv = c.linValueDim
+    val lp = this.layers[l]
+    val p = lp.lin
+    val o = lp.start
+    val a = this.la
+    val s = this.s
+    val x = a.a.mixed
+    var ok = this.ops.linearBack(backend, this.scr, s.dout, this.act, a.yo, this.params, p.out, this.gradLayer, p.out - o, this.scr, s.dyo, N, Vd, D, false)
+    ok = ok && backend.launch("q4t_gnorm_bwd", kernelArgs().pointer(this.scr, s.dyo).pointer(this.act, a.lo).pointer(this.act, a.z)
+        .pointer(this.params, p.norm).pointer(this.act, a.rg).pointer(this.scr, s.dlo).pointer(this.scr, s.dz).pointer(this.gradLayer, p.norm - o)
+        .u32(dv), [N * Hv])
+    ok = ok && backend.launch("q4t_gdn_bwd", kernelArgs().pointer(this.act, a.qn).pointer(this.act, a.kn).pointer(this.act, a.yc + 2 * Kd * 4)
+        .pointer(this.act, a.beta).pointer(this.act, a.gg).pointer(this.scr, s.dlo).pointer(this.act, a.states).pointer(this.scr, s.work)
+        .pointer(this.scr, s.dqv).pointer(this.scr, s.dkv).pointer(this.scr, s.dyc + 2 * Kd * 4).pointer(this.scr, s.dbeta).pointer(this.scr, s.dgg)
+        .u32(c.seq).u32(Hk).u32(Hv).u32(dk).u32(dv).u32(C).u32(Q4_GDN_CHUNK), [c.batch * Hv])
+    ok = ok && this.n1(backend, "q4t_head_group_sum", kernelArgs().pointer(this.scr, s.dqv).pointer(this.scr, s.dqn).u32(N).u32(Hk).u32(Hv / Hk)
+        .u32(dk), N * Kd)
+    ok = ok && this.n1(backend, "q4t_head_group_sum", kernelArgs().pointer(this.scr, s.dkv).pointer(this.scr, s.dkn).u32(N).u32(Hk).u32(Hv / Hk)
+        .u32(dk), N * Kd)
+    ok = ok && backend.launch("q4t_l2norm_bwd", kernelArgs().pointer(this.scr, s.dqn).pointer(this.act, a.qn).pointer(this.act, a.rqn)
+        .pointer(this.scr, s.dyc).u32(Hk).u32(dk).u32(C).f32(f64ToF32(1.0 / sqrt(f64FromInt(dk)))), [N * Hk])
+    ok = ok && backend.launch("q4t_l2norm_bwd", kernelArgs().pointer(this.scr, s.dkn).pointer(this.act, a.kn).pointer(this.act, a.rkn)
+        .pointer(this.scr, s.dyc + Kd * 4).u32(Hk).u32(dk).u32(C).f32(1.0), [N * Hk])
+    ok = ok && this.n1(backend, "q4t_gdn_gates_bwd", kernelArgs().pointer(this.scr, s.dbeta).pointer(this.scr, s.dgg).pointer(this.act, a.beta)
+        .pointer(this.act, a.aa).pointer(this.params, p.aLog).pointer(this.params, p.dt).pointer(this.scr, s.db).pointer(this.scr, s.dla).u32(N).u32(Hv),
+        N * Hv)
+    ok = ok && backend.launch("q4t_gdn_gates_param_bwd", kernelArgs().pointer(this.scr, s.dgg).pointer(this.act, a.gg).pointer(this.scr, s.dla)
+        .pointer(this.gradLayer, p.aLog - o).pointer(this.gradLayer, p.dt - o).u32(N).u32(Hv), [Hv])
+    ok = ok && this.n1(backend, "q4t_silu_bwd", kernelArgs().pointer(this.scr, s.dyc).pointer(this.act, a.pre).pointer(this.scr, s.dpre)
+        .u64(N * C).f32(1.0), N * C)
+    ok = ok && this.n1(backend, "q4t_conv_bwd_x", kernelArgs().pointer(this.scr, s.dpre).pointer(this.params, p.conv).pointer(this.scr, s.dqkv)
+        .u32(N).u32(c.seq).u32(C).u32(c.convK), N * C)
+    ok = ok && backend.launch("q4t_conv_bwd_w", kernelArgs().pointer(this.scr, s.dpre).pointer(this.act, a.qkv).pointer(this.gradLayer, p.conv - o)
+        .u32(N).u32(c.seq).u32(C).u32(c.convK), [C])
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dqkv, this.act, x, this.params, p.qkv, this.gradLayer, p.qkv - o, this.scr, s.dmixed, N, D, C, false)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.dz, this.act, x, this.params, p.z, this.gradLayer, p.z - o, this.scr, s.dmixed, N, D, Vd, true)
+    ok = ok && this.ops.linearBack(backend, this.scr, s.db, this.act, x, this.params, p.b, this.gradLayer, p.b - o, this.scr, s.dmixed, N, D, Hv, true)
+    ok && this.ops.linearBack(backend, this.scr, s.dla, this.act, x, this.params, p.a, this.gradLayer, p.a - o, this.scr, s.dmixed, N, D, Hv, true)
 }

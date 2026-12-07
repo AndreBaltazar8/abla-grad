@@ -164,4 +164,298 @@ extern "C" __global__ void q4t_shared_bwd(const float *dout, const float *sg, co
     dot = q4t_block_sum(dot, scratch);
     if (threadIdx.x == 0) dsg[t] = dot * s * (1.0f - s);
 }
+// ---- Gated DeltaNet. The projection qkv [N, C] (C = 2 Kd + Vd: q, k as Hk heads of dk, v as Hv heads of dv) goes
+// through a causal depthwise conv of width K and silu; q and k are L2-normalized per head (q also scaled by
+// 1 / sqrt(dk)); v head h reads k head h / (Hv / Hk). Per (sequence, v head) the state S [dk, dv] runs
+//   S = S * exp(g_t); kv = S^T k_t; delta = (v_t - kv) beta_t; S += k_t delta^T; o_t = S^T q_t.
+
+// pre = the causal conv of x (rows of C channels, sequences of T rows), y = silu(pre)
+extern "C" __global__ void q4t_conv_fwd(const float *x, const float *w, float *pre, float *y, unsigned N, unsigned T, unsigned C, unsigned K) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * C) return;
+    const unsigned long long n = i / C;
+    const unsigned c = i % C, t = n % T;
+    float sum = 0.0f;
+    for (unsigned j = 0; j < K; ++j) {
+        if (t + j + 1 < K) continue;
+        sum += w[c * K + j] * x[(n + j + 1 - K) * C + c];
+    }
+    pre[i] = sum;
+    y[i] = sum * q4t_sigmoid(sum);
+}
+
+// dx[n, c] = sum_j w[c, j] dpre[n + K - 1 - j, c] within the sequence
+extern "C" __global__ void q4t_conv_bwd_x(const float *dpre, const float *w, float *dx, unsigned N, unsigned T, unsigned C, unsigned K) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * C) return;
+    const unsigned long long n = i / C;
+    const unsigned c = i % C, t = n % T;
+    float sum = 0.0f;
+    for (unsigned j = 0; j < K; ++j) {
+        if (t + K - 1 - j >= T) continue;
+        sum += w[c * K + j] * dpre[(n + K - 1 - j) * C + c];
+    }
+    dx[i] = sum;
+}
+
+// dw[c, j] += sum_n dpre[n, c] x[n - K + 1 + j, c], a block per channel
+extern "C" __global__ void q4t_conv_bwd_w(const float *dpre, const float *x, float *dw, unsigned N, unsigned T, unsigned C, unsigned K) {
+    __shared__ float scratch[33];
+    const unsigned c = blockIdx.x;
+    for (unsigned j = 0; j < K; ++j) {
+        float sum = 0.0f;
+        for (unsigned n = threadIdx.x; n < N; n += blockDim.x) {
+            if ((n % T) + j + 1 < K) continue;
+            sum += dpre[(unsigned long long)n * C + c] * x[(unsigned long long)(n + j + 1 - K) * C + c];
+        }
+        sum = q4t_block_sum(sum, scratch);
+        if (threadIdx.x == 0) dw[c * K + j] += sum;
+    }
+}
+
+// out[row] = scale * x[row] / sqrt(|x[row]|^2 + 1e-6) for rows of d values at x + (row / H) * stride + (row % H) * d;
+// inv[row] = the 1 / sqrt; a block per row
+extern "C" __global__ void q4t_l2norm_fwd(const float *x, float *out, float *inv, unsigned H, unsigned d, unsigned stride, float scale) {
+    __shared__ float scratch[33];
+    const unsigned row = blockIdx.x;
+    const float *xr = x + (unsigned long long)(row / H) * stride + (row % H) * d;
+    float sum = 0.0f;
+    for (unsigned i = threadIdx.x; i < d; i += blockDim.x) sum += xr[i] * xr[i];
+    const float r = rsqrtf(q4t_block_sum(sum, scratch) + 1e-6f);
+    for (unsigned i = threadIdx.x; i < d; i += blockDim.x) out[(unsigned long long)row * d + i] = xr[i] * r * scale;
+    if (threadIdx.x == 0) inv[row] = r;
+}
+
+// its backward: dx = scale * r * (dout - u (u . dout)), u = out / scale, written at x's layout
+extern "C" __global__ void q4t_l2norm_bwd(const float *dout, const float *out, const float *inv, float *dx, unsigned H, unsigned d,
+    unsigned stride, float scale) {
+    __shared__ float scratch[33];
+    const unsigned row = blockIdx.x;
+    const unsigned long long base = (unsigned long long)row * d;
+    float dot = 0.0f;
+    for (unsigned i = threadIdx.x; i < d; i += blockDim.x) dot += out[base + i] / scale * dout[base + i];
+    dot = q4t_block_sum(dot, scratch);
+    const float r = inv[row];
+    float *dr = dx + (unsigned long long)(row / H) * stride + (row % H) * d;
+    for (unsigned i = threadIdx.x; i < d; i += blockDim.x) dr[i] = scale * r * (dout[base + i] - out[base + i] / scale * dot);
+}
+
+static __device__ __forceinline__ float q4t_softplus(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
+
+// beta = sigmoid(b), g = -exp(A[h]) softplus(a + dt[h]) for [N, Hv]
+extern "C" __global__ void q4t_gdn_gates_fwd(const float *b, const float *a, const float *A, const float *dt, float *beta, float *g,
+    unsigned N, unsigned Hv) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * Hv) return;
+    const unsigned h = i % Hv;
+    beta[i] = q4t_sigmoid(b[i]);
+    g[i] = -expf(A[h]) * q4t_softplus(a[i] + dt[h]);
+}
+
+// db = dbeta beta (1 - beta); da = dg (-exp(A)) sigmoid(a + dt)
+extern "C" __global__ void q4t_gdn_gates_bwd(const float *dbeta, const float *dg, const float *beta, const float *a, const float *A,
+    const float *dt, float *db, float *da, unsigned N, unsigned Hv) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * Hv) return;
+    const unsigned h = i % Hv;
+    db[i] = dbeta[i] * beta[i] * (1.0f - beta[i]);
+    da[i] = dg[i] * -expf(A[h]) * q4t_sigmoid(a[i] + dt[h]);
+}
+
+// dA[h] += sum_n dg g; ddt[h] += sum_n da; a block per head
+extern "C" __global__ void q4t_gdn_gates_param_bwd(const float *dg, const float *g, const float *da, float *dA, float *ddt, unsigned N,
+    unsigned Hv) {
+    __shared__ float scratch[33];
+    const unsigned h = blockIdx.x;
+    float sa = 0.0f, sd = 0.0f;
+    for (unsigned n = threadIdx.x; n < N; n += blockDim.x) {
+        sa += dg[(unsigned long long)n * Hv + h] * g[(unsigned long long)n * Hv + h];
+        sd += da[(unsigned long long)n * Hv + h];
+    }
+    sa = q4t_block_sum(sa, scratch);
+    sd = q4t_block_sum(sd, scratch);
+    if (threadIdx.x == 0) {
+        dA[h] += sa;
+        ddt[h] += sd;
+    }
+}
+
+#define Q4T_MAX_DK 128
+
+// the recurrence, a block per (sequence, v head), a thread per state column; the state before every `chunk`-th token
+// goes to states [B * Hv, ceil(T / chunk), dk, dv]. q, k [N, Hk, dk]; v rows of vStride floats; o [N, Hv, dv].
+extern "C" __global__ void q4t_gdn_fwd(const float *q, const float *k, const float *v, const float *beta, const float *g, float *o,
+    float *states, unsigned T, unsigned Hk, unsigned Hv, unsigned dk, unsigned dv, unsigned vStride, unsigned chunk) {
+    __shared__ float qs[Q4T_MAX_DK], ks[Q4T_MAX_DK];
+    const unsigned bh = blockIdx.x, b = bh / Hv, h = bh % Hv, kh = h / (Hv / Hk), j = threadIdx.x;
+    const unsigned chunks = (T + chunk - 1) / chunk;
+    float S[Q4T_MAX_DK];
+    for (unsigned i = 0; i < dk; ++i) S[i] = 0.0f;
+    for (unsigned t = 0; t < T; ++t) {
+        const unsigned long long n = (unsigned long long)b * T + t;
+        if (t % chunk == 0 && j < dv) {
+            float *st = states + (((unsigned long long)bh * chunks + t / chunk) * dk) * dv;
+            for (unsigned i = 0; i < dk; ++i) st[(unsigned long long)i * dv + j] = S[i];
+        }
+        __syncthreads();
+        for (unsigned i = j; i < dk; i += blockDim.x) {
+            qs[i] = q[(n * Hk + kh) * dk + i];
+            ks[i] = k[(n * Hk + kh) * dk + i];
+        }
+        __syncthreads();
+        if (j < dv) {
+            const float decay = expf(g[n * Hv + h]), bt = beta[n * Hv + h];
+            float kv = 0.0f;
+            for (unsigned i = 0; i < dk; ++i) {
+                S[i] *= decay;
+                kv += S[i] * ks[i];
+            }
+            const float delta = (v[n * vStride + h * dv + j] - kv) * bt;
+            float out = 0.0f;
+            for (unsigned i = 0; i < dk; ++i) {
+                S[i] += ks[i] * delta;
+                out += S[i] * qs[i];
+            }
+            o[(n * Hv + h) * dv + j] = out;
+        }
+    }
+}
+
+// its backward: chunks in reverse, each recomputed from its saved state into work [B * Hv, chunk, dk, dv], then walked
+// back token by token. Writes dq, dk [N, Hv, dk] (per v head; the caller sums each k head's group), dv (rows of vStride),
+// dbeta, dg [N, Hv].
+extern "C" __global__ void q4t_gdn_bwd(const float *q, const float *k, const float *v, const float *beta, const float *g, const float *dO,
+    const float *states, float *work, float *dq, float *dk, float *dv, float *dbeta, float *dg, unsigned T, unsigned Hk, unsigned Hv,
+    unsigned dkd, unsigned dvd, unsigned vStride, unsigned chunk) {
+    __shared__ float qs[Q4T_MAX_DK], ks[Q4T_MAX_DK], rq[Q4T_MAX_DK], rk[Q4T_MAX_DK], sc[2];
+    const unsigned bh = blockIdx.x, b = bh / Hv, h = bh % Hv, kh = h / (Hv / Hk), j = threadIdx.x;
+    const unsigned chunks = (T + chunk - 1) / chunk;
+    float dS[Q4T_MAX_DK], S[Q4T_MAX_DK];
+    for (unsigned i = 0; i < dkd; ++i) dS[i] = 0.0f;
+    float *wk = work + (unsigned long long)bh * chunk * dkd * dvd;
+    for (int c = int(chunks) - 1; c >= 0; --c) {
+        const unsigned t0 = c * chunk, t1 = min(T, t0 + chunk);
+        if (j < dvd) {
+            const float *st = states + (((unsigned long long)bh * chunks + c) * dkd) * dvd;
+            for (unsigned i = 0; i < dkd; ++i) S[i] = st[(unsigned long long)i * dvd + j];
+        }
+        // recompute: work[t - t0] = the state after the decay, before the update
+        for (unsigned t = t0; t < t1; ++t) {
+            const unsigned long long n = (unsigned long long)b * T + t;
+            __syncthreads();
+            for (unsigned i = j; i < dkd; i += blockDim.x) ks[i] = k[(n * Hk + kh) * dkd + i];
+            __syncthreads();
+            if (j < dvd) {
+                const float decay = expf(g[n * Hv + h]), bt = beta[n * Hv + h];
+                float kv = 0.0f;
+                for (unsigned i = 0; i < dkd; ++i) {
+                    S[i] *= decay;
+                    wk[((unsigned long long)(t - t0) * dkd + i) * dvd + j] = S[i];
+                    kv += S[i] * ks[i];
+                }
+                const float delta = (v[n * vStride + h * dvd + j] - kv) * bt;
+                for (unsigned i = 0; i < dkd; ++i) S[i] += ks[i] * delta;
+            }
+        }
+        for (int t = int(t1) - 1; t >= int(t0); --t) {
+            const unsigned long long n = (unsigned long long)b * T + t;
+            __syncthreads();
+            for (unsigned i = j; i < dkd; i += blockDim.x) {
+                qs[i] = q[(n * Hk + kh) * dkd + i];
+                ks[i] = k[(n * Hk + kh) * dkd + i];
+                rq[i] = 0.0f;
+                rk[i] = 0.0f;
+            }
+            if (j == 0) {
+                sc[0] = 0.0f;
+                sc[1] = 0.0f;
+            }
+            __syncthreads();
+            if (j < dvd) {
+                const float decay = expf(g[n * Hv + h]), bt = beta[n * Hv + h];
+                const float *s1 = wk + (unsigned long long)(t - t0) * dkd * dvd;
+                float kv = 0.0f;
+                for (unsigned i = 0; i < dkd; ++i) kv += s1[(unsigned long long)i * dvd + j] * ks[i];
+                const float vj = v[n * vStride + h * dvd + j];
+                const float delta = (vj - kv) * bt;
+                const float doj = dO[(n * Hv + h) * dvd + j];
+                float ddelta = 0.0f;
+                for (unsigned i = 0; i < dkd; ++i) {
+                    const float s2 = s1[(unsigned long long)i * dvd + j] + ks[i] * delta;
+                    dS[i] += qs[i] * doj;
+                    atomicAdd(&rq[i], s2 * doj);
+                    ddelta += dS[i] * ks[i];
+                }
+                dv[n * vStride + h * dvd + j] = ddelta * bt;
+                atomicAdd(&sc[0], ddelta * (vj - kv));
+                const float dkv = -ddelta * bt;
+                float dgs = 0.0f;
+                for (unsigned i = 0; i < dkd; ++i) {
+                    const float s1i = s1[(unsigned long long)i * dvd + j];
+                    atomicAdd(&rk[i], dS[i] * delta + s1i * dkv);
+                    const float ds1 = dS[i] + ks[i] * dkv;
+                    dgs += ds1 * s1i;
+                    dS[i] = ds1 * decay;
+                }
+                atomicAdd(&sc[1], dgs);
+            }
+            __syncthreads();
+            for (unsigned i = j; i < dkd; i += blockDim.x) {
+                dq[(n * Hv + h) * dkd + i] = rq[i];
+                dk[(n * Hv + h) * dkd + i] = rk[i];
+            }
+            if (j == 0) {
+                dbeta[n * Hv + h] = sc[0];
+                dg[n * Hv + h] = sc[1];
+            }
+        }
+    }
+}
+
+// out[n, kh] = sum over the group of v heads of in[n, h] (rows of d)
+extern "C" __global__ void q4t_head_group_sum(const float *in, float *out, unsigned N, unsigned Hk, unsigned group, unsigned d) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)N * Hk * d) return;
+    const unsigned long long nk = i / d;
+    const unsigned e = i % d;
+    float sum = 0.0f;
+    for (unsigned m = 0; m < group; ++m) sum += in[(nk * group + m) * d + e];
+    out[i] = sum;
+}
+
+// the gated RMSNorm, a block per (token, v head) row of d: y = o r w silu(z), r = 1 / sqrt(mean(o^2) + eps)
+extern "C" __global__ void q4t_gnorm_fwd(const float *o, const float *z, const float *w, float *y, float *rstd, unsigned d, float eps) {
+    __shared__ float scratch[33];
+    const unsigned long long base = (unsigned long long)blockIdx.x * d;
+    float sum = 0.0f;
+    for (unsigned i = threadIdx.x; i < d; i += blockDim.x) sum += o[base + i] * o[base + i];
+    const float r = rsqrtf(q4t_block_sum(sum, scratch) / float(d) + eps);
+    for (unsigned i = threadIdx.x; i < d; i += blockDim.x) {
+        const float zi = z[base + i];
+        y[base + i] = o[base + i] * r * w[i] * zi * q4t_sigmoid(zi);
+    }
+    if (threadIdx.x == 0) rstd[blockIdx.x] = r;
+}
+
+extern "C" __global__ void q4t_gnorm_bwd(const float *dy, const float *o, const float *z, const float *w, const float *rstd, float *dO,
+    float *dz, float *dw, unsigned d) {
+    __shared__ float scratch[33];
+    const unsigned long long base = (unsigned long long)blockIdx.x * d;
+    const float r = rstd[blockIdx.x];
+    float dot = 0.0f;
+    for (unsigned i = threadIdx.x; i < d; i += blockDim.x) {
+        const float zi = z[base + i], sg = q4t_sigmoid(zi);
+        const float nrm = o[base + i] * r;
+        const float dh = dy[base + i] * zi * sg;
+        dz[base + i] = dy[base + i] * nrm * w[i] * sg * (1.0f + zi * (1.0f - sg));
+        atomicAdd(dw + i, dh * nrm);
+        dot += dh * w[i] * nrm;
+    }
+    const float mean = q4t_block_sum(dot, scratch) / float(d);
+    for (unsigned i = threadIdx.x; i < d; i += blockDim.x) {
+        const float zi = z[base + i];
+        const float dn = dy[base + i] * zi * q4t_sigmoid(zi) * w[i];
+        dO[base + i] = r * (dn - o[base + i] * r * mean);
+    }
+}
 """
