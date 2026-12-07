@@ -51,7 +51,7 @@ private trusted fun metalNvfp4Part(w: KernelU8Buffer, x: KernelF32Buffer, base: 
 }
 
 // This lane's sum of the NVFP4 row at byte `start` (`blocks` blocks) dot x from element `xStart`.
-private trusted fun metalNvfp4Row(w: KernelU8Buffer, x: KernelF32Buffer, start: int, xStart: int,
+trusted fun metalNvfp4Row(w: KernelU8Buffer, x: KernelF32Buffer, start: int, xStart: int,
     blocks: i32, wFast: bool, xFast: bool): f32 {
     val lane = metalLane()
     val part = int(lane & i32(7))

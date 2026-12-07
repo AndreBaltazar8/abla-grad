@@ -35,6 +35,8 @@ prefill_small_test
 checkpoint_window_test
 bf16_router_test
 moe_batch_test
+verify_matvec_test
+verify_map_test
 # Tile-intrinsic kernels (src/kernels/metal/tile/): outside the tests/kernels/*_test.ab glob, so make test-gpu with
 # either compiler never builds them, and built only by make test-gpu-metal (the branch compiler).
 tile/matmul_f32_tile_test

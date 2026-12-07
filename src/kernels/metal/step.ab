@@ -2,7 +2,9 @@
 // scale_tau and tap_store_step (four elements a thread, as elementwise.ab), which read the position from the step
 // buffer; and their prefill forms over the tokens of a chunk, scale_tau_rows and tap_rows, which read the chunk's first
 // position from a u32 word. The step buffer is u32 words: [0] the token, [1] the position, [2] and [3] reserved, then
-// the token log from word 4 (src/kernels/step.ab).
+// the token log from word 4 (src/kernels/step.ab). The speculation cycle's kernels: spec_begin, spec_accept and
+// spec_accept_n (one thread each) on the u32 spec buffer, and copy_select_f32 and commit_select (four elements a
+// thread), which replace the live convolution histories by the snapshot after the last committed row.
 import "abla/kernel"
 import "abla/simd"
 import "elementwise.ab"
@@ -18,6 +20,11 @@ val metalTapStoreStepTapRingKernel = "tap_store_step_tap_ring"
 val metalScaleTauRowsKernel = "scale_tau_rows"
 val metalTapRowsKernel = "tap_rows"
 val metalTapRowsTapRingKernel = "tap_rows_tap_ring"
+val metalSpecBeginKernel = "spec_begin"
+val metalSpecAcceptKernel = "spec_accept"
+val metalSpecAcceptNKernel = "spec_accept_n"
+val metalCopySelectF32Kernel = "copy_select_f32"
+val metalCommitSelectKernel = "commit_select"
 
 /** step[1] += 1: the next position. */
 @kernel
@@ -134,4 +141,78 @@ fun metal_tap_rows_tap_ring(src: KernelF32Buffer, taps: KernelF32Buffer, pos: Ke
     val t = kernelGroupIdY()
     if (i >= n || t >= tokens) return
     metalCopyRowQuad(src, t * n, i, n, taps, (((pos.load(0) + t) % 2048) * slots + slot) * n)
+}
+
+/** spec[0] = step[0]: the anchor of a speculation cycle (the drafter writes the proposals and their count after it). */
+@kernel
+fun metal_spec_begin(step: KernelU32Buffer, spec: KernelU32Buffer) {
+    if (kernelGlobalId() == 0) spec.store(0, step.load(0))
+}
+
+// Commits a + 1 verification rows whose argmaxes are spec[at ..]: logs each at word 4 + its position (inside maxCtx),
+// makes the argmax after the last accepted row the token, leaves a in step[3] and moves the position on by a + 1.
+private fun metalSpecCommit(step: KernelU32Buffer, spec: KernelU32Buffer, at: int, a: int,
+    maxCtx: int) {
+    val pos = step.load(1)
+    var k = 0
+    while (k <= a) {
+        if (pos + k < maxCtx) step.store(4 + pos + k, spec.load(at + k))
+        k += 1
+    }
+    step.store(0, spec.load(at + a))
+    step.store(3, a)
+    step.store(1, pos + a + 1)
+}
+
+/**
+ * Greedy acceptance of up to two proposals (spec: [0..2] the rows' tokens, [3] the count n, [4..6] the argmax after
+ * each row, [7] the running total of accepted proposals): proposal i is accepted while the argmax after row i - 1 is
+ * it; then the accepted rows commit (metalSpecCommit) and spec[7] += a.
+ */
+@kernel
+fun metal_spec_accept(step: KernelU32Buffer, spec: KernelU32Buffer, maxCtx: int) {
+    if (kernelGlobalId() != 0) return
+    val n = spec.load(3)
+    var a = 0
+    if (n >= 1 && spec.load(4) == spec.load(1)) {
+        a = 1
+        if (n >= 2 && spec.load(5) == spec.load(2)) a = 2
+    }
+    metalSpecCommit(step, spec, 4, a, maxCtx)
+    spec.store(7, spec.load(7) + a)
+}
+
+/**
+ * spec_accept for up to four proposals (spec: [0..4] the rows' tokens, [5] the count n, [6] the running total, [8..12]
+ * the argmax after each row, [16 + a] the histogram of accepted counts).
+ */
+@kernel
+fun metal_spec_accept_n(step: KernelU32Buffer, spec: KernelU32Buffer, maxCtx: int) {
+    if (kernelGlobalId() != 0) return
+    val n = spec.load(5)
+    var a = 0
+    while (a < n && a < 4 && spec.load(8 + a) == spec.load(1 + a)) a += 1
+    metalSpecCommit(step, spec, 8, a, maxCtx)
+    spec.store(6, spec.load(6) + a)
+    spec.store(16 + a, spec.load(16 + a) + 1)
+}
+
+/** dst[i] = src[step[3] * stride + i] for i < n: the snapshot after the last committed row (step[3] accepted). */
+@kernel
+fun metal_copy_select_f32(src: KernelF32Buffer, dst: KernelF32Buffer, step: KernelU32Buffer,
+    n: int, stride: int) {
+    val i = metalQuadStart()
+    if (i >= n) return
+    metalCopyRowQuad(src, step.load(3) * stride, i, n, dst, 0)
+}
+
+/** history[i] = snapshots[min(index[0], maxIndex) * floats + i] for i < floats. */
+@kernel
+fun metal_commit_select(snapshots: KernelF32Buffer, history: KernelF32Buffer,
+    index: KernelU32Buffer, floats: int, maxIndex: int) {
+    val i = metalQuadStart()
+    if (i >= floats) return
+    val chosen = index.load(0)
+    metalCopyRowQuad(snapshots, (if (chosen > maxIndex) maxIndex else chosen) * floats, i, floats,
+        history, 0)
 }

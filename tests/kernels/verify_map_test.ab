@@ -1,17 +1,19 @@
-// Compare every expert and slot word with a first-occurrence host map.
+// Compare every expert and slot word with a first-occurrence host map: Inkling's top-8 routes filling the map exactly,
+// a map with spare entries, other route lengths, and more distinct experts than entries (the map stops at the first
+// expert without one).
 import "../../src/backend/backend.ab"
 import "device_test_support.ab"
+import "abla/io"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 
-trusted fun checkMap(backend: Backend, rows: int, step: int): bool {
-    val k = 8
-    val capacity = rows * k
+trusted fun checkMap(backend: Backend, rows: int, step: int, k: int, capacity: int): bool {
+    val pairs = rows * k
     val width = if (rows <= 3) 4 else 6
     val bytes = width * capacity * 4
-    val host = nativeByteBuffer(bytes)
+    val host = nativeByteBuffer(if (bytes > pairs * 4) bytes else pairs * 4)
     val address = nativePointerAddress(host.address)
-    val input = backend.allocate(capacity * 4) ?? return false
+    val input = backend.allocate(pairs * 4) ?? return false
     val output = backend.allocate(bytes) ?? return false
     val experts: array<int> = []
     val expected: array<int> = []
@@ -19,30 +21,41 @@ trusted fun checkMap(backend: Backend, rows: int, step: int): bool {
         expected.append(0)
         for (word in 1 until width) expected.append(4294967295)
     }
+    var stopped = false
     for (r in 0 until rows) for (slot in 0 until k) {
         val expert = r * step + slot
         ablaUnsafeStoreU32(nativePointerFromAddress(address + (r * k + slot) * 4), expert)
         var entry = 0
         while (entry < experts.size && experts[entry] != expert) entry = entry + 1
-        if (entry == experts.size) experts.append(expert)
-        expected[entry * width] = expert
-        expected[entry * width + 1 + r] = slot
+        if (!stopped && entry == experts.size) {
+            if (entry >= capacity) stopped = true
+            else experts.append(expert)
+        }
+        if (!stopped) {
+            expected[entry * width] = expert
+            expected[entry * width + 1 + r] = slot
+        }
     }
-    if (!backend.upload(input, 0, address, capacity * 4)) return false
+    if (!backend.upload(input, 0, address, pairs * 4)) return false
     for (i in 0 until width * capacity) ablaUnsafeStoreU32(nativePointerFromAddress(address + i * 4), 12345)
     if (!backend.upload(output, 0, address, bytes) ||
         !backend.launch("moe_map_rows", kernelArgs().pointer(input).u32(rows).u32(k).pointer(output).u32(capacity), [1]) ||
         !backend.download(output, 0, address, bytes)) return false
     for (i in 0 until expected.size) {
-        if (ablaUnsafeLoadU32(nativePointerFromAddress(address + i * 4)) != expected[i]) return false
+        val got = ablaUnsafeLoadU32(nativePointerFromAddress(address + i * 4))
+        if (got != expected[i]) {
+            eprintln("moe_map_rows rows=$rows step=$step k=$k capacity=$capacity: word $i is $got, expected ${expected[i]}")
+            return false
+        }
     }
     host.close()
     true
 }
 
 fun verify(backend: Backend): bool {
-    for (rows in 1 until 6) for (step in [0, 3, 8]) if (!checkMap(backend, rows, step)) return false
-    true
+    for (rows in 1 until 6) for (step in [0, 3, 8]) if (!checkMap(backend, rows, step, 8, rows * 8)) return false
+    checkMap(backend, 4, 3, 8, 37) && checkMap(backend, 5, 1, 3, 16) && checkMap(backend, 3, 8, 8, 20) &&
+        checkMap(backend, 2, 2, 5, 3)
 }
 
 fun main: int = runCudaKernelTest("ordered R-row expert map", verify)

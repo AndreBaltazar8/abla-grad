@@ -1,0 +1,182 @@
+// The expert-map matvecs of a verification (a few token rows through their routed experts at once) and the map they
+// read, of the metal kernel set (registry.ab). The map (moe_map_rows) has an entry for each distinct expert of the
+// rows' routes, in route order: the expert, then its slot in each row's route (0xffffffff where the row does not use
+// it), 4 words an entry for up to three rows and 6 for four or five. matvec_<t>_indexed_rows gives each (output row,
+// entry) one 32-lane SIMD group, which takes each row whose route has the entry's expert through the one-row
+// matvec_<t>_indexed's lanes, loads and order, so every output has its bits; the rows share the expert's weights in
+// cache.
+import "abla/kernel"
+import "matvec_k.ab"
+import "matvec_nvfp4.ab"
+import "matvec_q8_0.ab"
+import "quant.ab"
+
+// The launch names of the kernels below (their entries are metal_<name>).
+val metalMatvecNvfp4IndexedRowsKernel = "matvec_nvfp4_indexed_rows"
+val metalMatvecQ8IndexedRowsKernel = "matvec_q8_0_indexed_rows"
+val metalMatvecQ5KIndexedRowsKernel = "matvec_q5_k_indexed_rows"
+val metalMatvecNvfp4InklingFiveKernel = "matvec_nvfp4_inkling_five"
+val metalMoeMapRowsKernel = "moe_map_rows"
+
+// The bytes of a row of `cols` columns in `format` (0 NVFP4, 1 Q8_0, 2 Q5_K).
+private fun metalIndexedRowBytes(format: int, cols: int): int =
+    if (format == 0) cols / 64 * 36 else if (format == 1) cols / 32 * 34 else cols / 256 * 176
+
+// This lane's sum of the `format` row at byte `start` dot x from element `xStart`, with the loads the one-row indexed
+// matvec picks for it.
+private trusted fun metalIndexedSum(format: int, w: KernelU8Buffer, x: KernelF32Buffer, start: int,
+    xStart: int, cols: int): f32 {
+    val bytes = metalIndexedRowBytes(format, cols)
+    val xFast = metalInputFastAt(x, xStart, cols)
+    if (format == 0)
+        return metalNvfp4Row(w, x, start, xStart, i32(cols / 64), metalBytesFast(w, start, bytes,
+            4),
+            xFast)
+    if (format == 1)
+        return metalQ8Row(w, x, start, xStart, i32(cols / 32), metalBytesFast(w, start, bytes, 2),
+            xFast)
+    metalK45Row(w, x, start, xStart, i32(cols / 256), true, metalBytesFast(w, start, bytes, 4),
+        xFast)
+}
+
+// Map entry `entry` (`width` words) for output row `row`: y[(v * slots + slot) * rows + row] = row `row` of the entry's
+// expert (expertStride bytes apart) dot x from element v * vectorStride + slot * slotStride, times scales[expert] when
+// scales are given, for each of the `vectors` rows v whose slot is one of the `slots`. Every lane of the SIMD group
+// calls it.
+private trusted fun metalIndexedEntry(format: int, w: KernelU8Buffer, x: KernelF32Buffer,
+    y: KernelF32Buffer, rows: int, cols: int, vectors: int, map: KernelU32Buffer, entry: int,
+    width: int, expertStride: int, slots: int, vectorStride: int, slotStride: int,
+    scales: KernelF32Buffer, row: int) {
+    val record = entry * width
+    val expert = map.load(record)
+    val start = expert * expertStride + row * metalIndexedRowBytes(format, cols)
+    var v = 0
+    while (v < vectors) {
+        val slot = map.load(record + 1 + v)
+        if (slot < slots) {
+            val sum = metalIndexedSum(format, w, x, start, v * vectorStride + slot * slotStride,
+                cols)
+            metalStoreExpertRow(y, (v * slots + slot) * rows + row, sum, scales, expert)
+        }
+        v += 1
+    }
+}
+
+/**
+ * For each of the `capacity` entries of the map (group row y) and the `vectors` rows v with a slot in it: y[(v *
+ * slotsPerVector + slot) * rows + row] = row `row` of the entry's expert of the NVFP4 matrices `w` (expertStride bytes
+ * apart) dot x from element v * xVectorStride + slot * xSlotStride, times expertScales[expert] when scales are given,
+ * with matvec_nvfp4_indexed's bits. One SIMD group a row.
+ */
+@kernel
+trusted fun metal_matvec_nvfp4_indexed_rows(w: KernelU8Buffer, x: KernelF32Buffer,
+    y: KernelF32Buffer, rows: int, cols: int, vectors: int, map: KernelU32Buffer, capacity: int,
+    expertStride: int, slotsPerVector: int, xVectorStride: int, xSlotStride: int,
+    expertScales: KernelF32Buffer) {
+    val row = metalRow()
+    val entry = kernelGroupIdY()
+    if (row >= rows || entry >= capacity) return
+    metalIndexedEntry(0, w, x, y, rows, cols, vectors, map, entry, if (vectors <= 3) 4 else 6,
+        expertStride, slotsPerVector, xVectorStride, xSlotStride, expertScales, row)
+}
+
+/** matvec_nvfp4_indexed_rows of Q8_0 matrices, with matvec_q8_0_indexed's bits. */
+@kernel
+trusted fun metal_matvec_q8_0_indexed_rows(w: KernelU8Buffer, x: KernelF32Buffer,
+    y: KernelF32Buffer, rows: int, cols: int, vectors: int, map: KernelU32Buffer, capacity: int,
+    expertStride: int, slotsPerVector: int, xVectorStride: int, xSlotStride: int,
+    expertScales: KernelF32Buffer) {
+    val row = metalRow()
+    val entry = kernelGroupIdY()
+    if (row >= rows || entry >= capacity) return
+    metalIndexedEntry(1, w, x, y, rows, cols, vectors, map, entry, if (vectors <= 3) 4 else 6,
+        expertStride, slotsPerVector, xVectorStride, xSlotStride, expertScales, row)
+}
+
+/** matvec_nvfp4_indexed_rows of Q5_K matrices, with matvec_q5_k_indexed's bits. */
+@kernel
+trusted fun metal_matvec_q5_k_indexed_rows(w: KernelU8Buffer, x: KernelF32Buffer,
+    y: KernelF32Buffer, rows: int, cols: int, vectors: int, map: KernelU32Buffer, capacity: int,
+    expertStride: int, slotsPerVector: int, xVectorStride: int, xSlotStride: int,
+    expertScales: KernelF32Buffer) {
+    val row = metalRow()
+    val entry = kernelGroupIdY()
+    if (row >= rows || entry >= capacity) return
+    metalIndexedEntry(2, w, x, y, rows, cols, vectors, map, entry, if (vectors <= 3) 4 else 6,
+        expertStride, slotsPerVector, xVectorStride, xSlotStride, expertScales, row)
+}
+
+/**
+ * matvec_nvfp4_indexed_rows for Inkling's five-row verification at top-8 (the registry checks the shape: 2304 rows,
+ * five rows of 8 slots, the 40 entries of 6 words, scales given): entry y of the 40 a group row, whatever rows of
+ * entries the launch's problem names.
+ */
+@kernel
+trusted fun metal_matvec_nvfp4_inkling_five(w: KernelU8Buffer, x: KernelF32Buffer,
+    y: KernelF32Buffer, rows: int, cols: int, vectors: int, map: KernelU32Buffer, capacity: int,
+    expertStride: int, slotsPerVector: int, xVectorStride: int, xSlotStride: int,
+    expertScales: KernelF32Buffer) {
+    val row = metalRow()
+    val entry = kernelGroupIdY()
+    if (row >= rows || entry >= capacity) return
+    metalIndexedEntry(0, w, x, y, rows, cols, vectors, map, entry, 6, expertStride, slotsPerVector,
+        xVectorStride, xSlotStride, expertScales, row)
+}
+
+/**
+ * The expert map of the `vectors` rows' routes ids[v * k + s] (1 to 5 rows): entry e of the `capacity` (4 words for up
+ * to three rows, 6 for four or five) = the e-th distinct expert in route order, then for each row v the last slot s
+ * whose expert it is (0xffffffff if none); entries past the distinct experts {0, 0xffffffff, ...}. Routes with more
+ * distinct experts than entries stop at the first expert without one, as the serial CUDA kernel does. One group of 64
+ * threads, a thread an entry, each word written once.
+ */
+@kernel
+fun metal_moe_map_rows(ids: KernelU32Buffer, vectors: int, k: int, map: KernelU32Buffer,
+    capacity: int) {
+    if (vectors > 5) return
+    val width = if (vectors <= 3) 4 else 6
+    val pairs = vectors * k
+    var entry = kernelGlobalId()
+    while (entry < capacity) {
+        // The pair that opens this entry, and the first pair the map leaves out (pairs if none).
+        var opener = pairs
+        var stop = pairs
+        var distinct = 0
+        var i = 0
+        while (i < stop) {
+            val expert = ids.load(i)
+            var first = true
+            var j = 0
+            while (first && j < i) {
+                if (ids.load(j) == expert) first = false
+                j += 1
+            }
+            if (first) {
+                if (distinct == capacity) {
+                    stop = i
+                } else {
+                    if (distinct == entry) opener = i
+                    distinct += 1
+                }
+            }
+            i += 1
+        }
+        val record = entry * width
+        val expert = if (opener < pairs) ids.load(opener) else 0
+        map.store(record, expert)
+        var v = 0
+        while (v + 1 < width) {
+            var slot = 4294967295
+            if (opener < pairs && v < vectors) {
+                var s = 0
+                while (s < k && v * k + s < stop) {
+                    if (ids.load(v * k + s) == expert) slot = s
+                    s += 1
+                }
+            }
+            map.store(record + 1 + v, slot)
+            v += 1
+        }
+        entry += 64
+    }
+}

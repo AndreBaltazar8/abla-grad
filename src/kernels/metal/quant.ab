@@ -97,6 +97,16 @@ fun metalStoreRow(y: KernelF32Buffer, row: int, sum: f32) {
     if (kernelSubgroupLane() == 0) y.store(row, total)
 }
 
+// metalStoreRow for the `count` (1 to 5) inputs of an R-row matvec: y[at + i * rows] = the lanes' sums s_i.
+fun metalStoreRows(y: KernelF32Buffer, at: int, rows: int, count: int, s0: f32, s1: f32, s2: f32,
+    s3: f32, s4: f32) {
+    metalStoreRow(y, at, s0)
+    if (count > 1) metalStoreRow(y, at + rows, s1)
+    if (count > 2) metalStoreRow(y, at + 2 * rows, s2)
+    if (count > 3) metalStoreRow(y, at + 3 * rows, s3)
+    if (count > 4) metalStoreRow(y, at + 4 * rows, s4)
+}
+
 // metalStoreRow for an indexed matvec: y[at] = the row's sum, times scales[expert] when the launch passed scales (a
 // null pointer is an empty buffer).
 fun metalStoreExpertRow(y: KernelF32Buffer, at: int, sum: f32, scales: KernelF32Buffer,

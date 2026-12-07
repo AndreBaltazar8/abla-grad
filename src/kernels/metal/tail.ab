@@ -4,7 +4,8 @@
 // channel (a convolution reads its history rows a channel apart, so a SIMD group's loads are contiguous); moe_combine
 // four rows a thread, one 16-byte load of each expert's four outputs when they are aligned. conv_seq and conv_history
 // are the convolution of a prefill chunk (src/kernels/prefill_small.ab): conv_step's sums for every token, a thread a
-// channel and token, then the history moved on by the chunk.
+// channel and token, then the history moved on by the chunk. conv_verify_four and conv_history_rows keep, for a
+// verification's few rows, the history after each row in snapshots instead (the speculative cycle commits one of them).
 import "abla/kernel"
 import "abla/simd"
 import "elementwise.ab"
@@ -17,6 +18,8 @@ val metalConvStepResidualKernel = "conv_step_residual"
 val metalMoeCombineConvResidualKernel = "moe_combine_conv_residual"
 val metalConvSeqKernel = "conv_seq"
 val metalConvHistoryKernel = "conv_history"
+val metalConvVerifyFourKernel = "conv_verify_four"
+val metalConvHistoryRowsKernel = "conv_history_rows"
 
 // sum over the nUsed experts i of weights[i] * expertOut[i * rows + r], an fma each in expert order.
 private fun metalCombine(expertOut: KernelF32Buffer, weights: KernelF32Buffer, r: int, rows: int,
@@ -261,6 +264,52 @@ fun metal_conv_history(x: KernelF32Buffer, history: KernelF32Buffer, channels: i
     var k = 0
     while (k + 1 < nConv) {
         history.store(k * channels + c, metalSequence(x, history, tokens + k, c, channels, nConv))
+        k += 1
+    }
+}
+
+/**
+ * conv_seq for nConv 4 (other nConv do nothing) that also keeps the history after each token: row k - 1 of snapshot t
+ * (snapBase + t * snapStride) = entry t + k of channel c's sequence for k 1 to 3, the history conv_step leaves after
+ * token t. The live history is only read.
+ */
+@kernel
+fun metal_conv_verify_four(x: KernelF32Buffer, history: KernelF32Buffer, w: KernelF32Buffer,
+    dyn: KernelF32Buffer, out: KernelF32Buffer, channels: int, nConv: int, heads: int,
+    outScale: f32, tokens: int, snapBase: KernelF32Buffer, snapStride: int) {
+    val c = kernelGlobalId()
+    val t = kernelGroupIdY()
+    if (c >= channels || t >= tokens || nConv != 4) return
+    val dynamic = dyn.size() > 0
+    val taps = (t * heads + c / (channels / heads)) * 4
+    val sum = if (metalInputFastAt(w, c * 4, 4))
+        metalConvSeq4(x, history, w, dyn, dynamic, c, t, channels, taps)
+        else metalConvSeqAny(x, history, w, dyn, dynamic, c, t, channels, 4, taps)
+    out.store(t * channels + c, sum * outScale)
+    val snapshot = t * snapStride + c
+    snapBase.store(snapshot, metalSequence(x, history, t + 1, c, channels, 4))
+    snapBase.store(snapshot + channels, metalSequence(x, history, t + 2, c, channels, 4))
+    snapBase.store(snapshot + 2 * channels, metalSequence(x, history, t + 3, c, channels, 4))
+}
+
+/**
+ * The history after each of the first `tokens` entries of x without moving the live one: snapshot k (1 to tokens, at
+ * snapBase + (k - 1) * snapStride) row j = entry k + j of channel c's sequence (history, then x) for j < nConv - 1.
+ */
+@kernel
+fun metal_conv_history_rows(x: KernelF32Buffer, history: KernelF32Buffer, snapBase: KernelF32Buffer,
+    channels: int, nConv: int, tokens: int, snapStride: int) {
+    val c = kernelGlobalId()
+    if (c >= channels || nConv > 64) return
+    var k = 1
+    while (k <= tokens) {
+        val snapshot = (k - 1) * snapStride + c
+        var j = 0
+        while (j + 1 < nConv) {
+            snapBase.store(snapshot + j * channels, metalSequence(x, history, k + j, c, channels,
+                nConv))
+            j += 1
+        }
         k += 1
     }
 }

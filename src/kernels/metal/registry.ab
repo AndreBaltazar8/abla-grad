@@ -24,6 +24,7 @@ import "rope.ab"
 import "route.ab"
 import "step.ab"
 import "tail.ab"
+import "verify.ab"
 
 // One launch's size: gridX x gridY threadgroups of `threads` threads, with `dynamicSharedBytes` of dynamic threadgroup
 // memory.
@@ -453,6 +454,92 @@ fun metalPrefillMergeShape(args: KernelArgs, problem: array<int>): bool =
 // One group of 128 threads a problem item (a head of 128 elements of a token).
 fun metalHeadGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 1, 128)
 
+// ---- verification and speculation (the CUDA set's src/kernels/verify_matvec.ab, prefill_small.ab and step.ab) ----
+
+// matvec_<t>_rows (w, x, y, rows, cols, vectors): a matvec of 1 to 5 or 8 inputs, cols apart.
+fun metalVerifyDenseShape(args: KernelArgs, problem: array<int>): bool =
+    metalMatvecShape(args, problem) && ((args.words[5] >= 1 && args.words[5] <= 5) ||
+        args.words[5] == 8)
+
+fun metalVerifyQ8Shape(args: KernelArgs, problem: array<int>): bool =
+    metalVerifyDenseShape(args, problem) && args.words[4] % 32 == 0
+
+// matvec_bf16_output (the matvec_<t>_rows arguments): a problem of rows x the 1 to 5 tokens, w 2-byte aligned.
+fun metalVerifyBf16OutputShape(args: KernelArgs, problem: array<int>): bool =
+    metalVerifyDenseShape(args, problem) && args.words[0] % 2 == 0 && args.words[5] == problem[1] &&
+        problem[1] <= 5
+
+// matvec_f32_output: w 4-byte aligned besides.
+fun metalVerifyF32OutputShape(args: KernelArgs, problem: array<int>): bool =
+    metalVerifyBf16OutputShape(args, problem) && args.words[0] % 4 == 0
+
+// matvec_<t>_indexed_rows (w, x, y, rows, cols, vectors, map, capacity, expertStride, slotsPerVector, xVectorStride,
+// xSlotStride, expertScales) over a problem of rows x capacity entries: 1 to 5 vectors, rows in whole blocks of
+// `elements` columns (`bytes` bytes) inside each expert's stride, a 4-byte aligned map, at least one slot, and each
+// input a whole row (vectors xVectorStride apart, slots xSlotStride apart or all one input).
+fun metalVerifyIndexedShape(args: KernelArgs, problem: array<int>, elements: int,
+    bytes: int): bool {
+    if (!metalMatvecShape(args, problem) || args.words[5] < 1 || args.words[5] > 5 ||
+        args.words[4] % elements != 0 || args.words[7] != problem[1]) return false
+    val cols = args.words[4]
+    val rowBytes = cols / elements * bytes
+    val expertStride = args.words[8]
+    val slotStride = args.words[11]
+    expertStride > 0 && args.words[6] % 4 == 0 && problem[0] <= expertStride / rowBytes &&
+        args.words[9] > 0 && (args.words[5] == 1 || args.words[10] >= cols) &&
+        (slotStride == 0 || slotStride >= cols)
+}
+
+// NVFP4 weights and strides a multiple of 4 bytes besides.
+fun metalVerifyNvfp4Shape(args: KernelArgs, problem: array<int>): bool =
+    args.words[0] % 4 == 0 && args.words[8] % 4 == 0 && metalVerifyIndexedShape(args, problem, 64,
+        36)
+
+fun metalVerifyQ8IndexedShape(args: KernelArgs, problem: array<int>): bool =
+    metalVerifyIndexedShape(args, problem, 32, 34)
+
+fun metalVerifyQ5KIndexedShape(args: KernelArgs, problem: array<int>): bool =
+    metalVerifyIndexedShape(args, problem, 256, 176)
+
+// matvec_nvfp4_inkling_five: 2304 rows, 40 entries (any 1 to 40 rows of them in the problem), five vectors of 8 slots,
+// a 16-byte aligned input, scales given, and the gate-up (2304 columns, one input a vector) or down (1152 columns, one
+// input a slot) layout.
+fun metalVerifyNvfp4FiveShape(args: KernelArgs, problem: array<int>): bool {
+    val cols = args.words[4]
+    val gateUp = cols == 2304 && args.words[10] == cols && args.words[11] == 0
+    val down = cols == 1152 && args.words[10] == 8 * cols && args.words[11] == cols
+    args.words[7] == 40 && problem[1] > 0 && problem[1] <= 40 &&
+        metalVerifyNvfp4Shape(args, [problem[0], 40]) && problem[0] == 2304 && args.words[5] == 5 &&
+        args.words[9] == 8 && args.words[1] % 16 == 0 && args.words[12] != 0 && (gateUp || down)
+}
+
+// The five-row matvec's rows by all 40 entries, a group row an entry.
+fun metalVerifyFiveGeometry(problem: array<int>): MetalKernelGeometry =
+    MetalKernelGeometry((problem[0] + 3) / 4, 40, 128)
+
+// moe_map_rows (ids, vectors, k, map, capacity): one launch, 1 to 5 vectors, at least one slot and one entry.
+fun metalMoeMapRowsShape(args: KernelArgs, problem: array<int>): bool =
+    problem[0] == 1 && args.words[1] >= 1 && args.words[1] <= 5 && args.words[2] > 0 &&
+        args.words[4] > 0
+
+// One group of 64 threads.
+fun metalMapGeometry(problem: array<int>): MetalKernelGeometry = MetalKernelGeometry(1, 1, 64)
+
+// conv_verify_four (the conv_seq arguments, snapBase, snapStride): four taps, snapshots of at least the three history
+// rows.
+fun metalVerifyConvFourShape(args: KernelArgs, problem: array<int>): bool =
+    metalConvSeqShape(args, problem) && args.words[6] == 4 && args.words[11] >= 3 * problem[0]
+
+// conv_history_rows (x, history, snapBase, channels, nConv, tokens, snapStride): a problem of channels, 2 to 64 taps,
+// at least one token.
+fun metalConvHistoryRowsShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[3] == problem[0] && args.words[4] >= 2 && args.words[4] <= 64 && args.words[5] > 0
+
+// matmul_f32_exact (w, x, y, rows, cols, tokens): a problem of rows x the 16-token tiles, a row of at least one column.
+fun metalMatmulExactShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[3] == problem[0] && args.words[4] > 0 && args.words[5] > 0 &&
+        problem[1] == (args.words[5] + 15) / 16
+
 // ---- the registry ----
 
 private val metalArgsBinary = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
@@ -615,6 +702,24 @@ private val metalArgsPrefillAttention = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
     KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_F32]
 private val metalArgsPrefillMerge = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
+private val metalArgsVerify = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
+private val metalArgsVerifyIndexed = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32,
+    KERNEL_ARG_U64, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_POINTER]
+private val metalArgsMoeMapRows = [KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_POINTER, KERNEL_ARG_U32]
+private val metalArgsConvVerify = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_F32, KERNEL_ARG_U32, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
+private val metalArgsConvHistoryRows = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
+private val metalArgsSelect = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_U32, KERNEL_ARG_U32]
+private val metalArgsSpecBegin = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER]
+private val metalArgsSpecAccept = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32]
+private val metalArgsMatmulExact = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
     KERNEL_ARG_U32, KERNEL_ARG_U32, KERNEL_ARG_U32]
 // Packed weights and tables are bytes (KernelU8Buffer); the other pointers are f32.
 private val metalBytesFirst = [1]
@@ -894,7 +999,44 @@ val metalKernelSpecs = [
         nullablePointer = 1),
     metalKernel(metalMoeSortKernel, metalArgsMoeSort, metalMoeSortShape, metalSingleGroupGeometry),
     metalKernel(metalMoeCombineBatchKernel, metalArgsMoeCombineBatch, metalMoeCombineBatchShape,
-        metalQuadGeometry, 2)
+        metalQuadGeometry, 2),
+    // verification: matvec.ab, matvec_q8_0.ab
+    metalKernel(metalMatvecF32RowsKernel, metalArgsVerify, metalVerifyDenseShape, metalRowGeometry),
+    metalKernel(metalMatvecBf16RowsKernel, metalArgsVerify, metalVerifyDenseShape, metalRowGeometry,
+        elementBytes = metalBytesFirst),
+    metalKernel(metalMatvecQ8RowsKernel, metalArgsVerify, metalVerifyQ8Shape, metalRowGeometry,
+        elementBytes = metalBytesFirst),
+    metalKernel(metalMatvecF32OutputKernel, metalArgsVerify, metalVerifyF32OutputShape,
+        metalGroupGeometry, 2),
+    metalKernel(metalMatvecBf16OutputKernel, metalArgsVerify, metalVerifyBf16OutputShape,
+        metalGroupGeometry, 2, elementBytes = metalBytesFirst),
+    // verification: verify.ab
+    metalKernel(metalMatvecNvfp4InklingFiveKernel, metalArgsVerifyIndexed,
+        metalVerifyNvfp4FiveShape, metalVerifyFiveGeometry, 2, elementBytes = metalBytesFirst),
+    metalKernel(metalMatvecNvfp4IndexedRowsKernel, metalArgsVerifyIndexed, metalVerifyNvfp4Shape,
+        metalRowGeometry, 2, 12, metalBytesFirst),
+    metalKernel(metalMatvecQ8IndexedRowsKernel, metalArgsVerifyIndexed, metalVerifyQ8IndexedShape,
+        metalRowGeometry, 2, 12, metalBytesFirst),
+    metalKernel(metalMatvecQ5KIndexedRowsKernel, metalArgsVerifyIndexed, metalVerifyQ5KIndexedShape,
+        metalRowGeometry, 2, 12, metalBytesFirst),
+    metalKernel(metalMoeMapRowsKernel, metalArgsMoeMapRows, metalMoeMapRowsShape, metalMapGeometry),
+    // verification: tail.ab
+    metalKernel(metalConvVerifyFourKernel, metalArgsConvVerify, metalVerifyConvFourShape,
+        metalElementwiseGeometry, 2, 3),
+    metalKernel(metalConvHistoryRowsKernel, metalArgsConvHistoryRows, metalConvHistoryRowsShape,
+        metalElementwiseGeometry),
+    // speculation: step.ab
+    metalKernel(metalSpecBeginKernel, metalArgsSpecBegin, metalOneLaunch,
+        metalSingleThreadGeometry),
+    metalKernel(metalSpecAcceptKernel, metalArgsSpecAccept, metalOneLaunch,
+        metalSingleThreadGeometry),
+    metalKernel(metalSpecAcceptNKernel, metalArgsSpecAccept, metalOneLaunch,
+        metalSingleThreadGeometry),
+    metalKernel(metalCopySelectF32Kernel, metalArgsSelect, metalCountIsLast3, metalQuadGeometry),
+    metalKernel(metalCommitSelectKernel, metalArgsSelect, metalCountIsLast3, metalQuadGeometry),
+    // matmul_exact.ab
+    metalKernel(metalMatmulF32ExactKernel, metalArgsMatmulExact, metalMatmulExactShape,
+        metalExactSplitGeometry, 2, elementBytes = metalBytesFirst)
 ]
 
 // Tile-intrinsic kernels (src/kernels/metal/tile/) need the ablac branch's tile intrinsics, which the installed ablac

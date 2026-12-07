@@ -105,7 +105,7 @@ private fun verifyDense(var backend: Backend, kind: string, rows: int, cols: int
             val expected = downloadFloats(backend, ref, vectors * rows) ?? return false
             for (i in 0 until got.size) if (!testNear(projection, i, got[i], f32ToF64(expected[i]))) return false
         }
-        if (kind == "q8" && vectors >= 2 && vectors <= 4) {
+        if (kind == "q8" && vectors >= 2 && vectors <= 4 && testSetHas("matvec_q8_0_decode_batch")) {
             val decoded = verifyOutput(backend, vectors * rows) ?? return false
             var separate = kernelArgs().pointer(w, wOffset).u32(rows).u32(cols).u32(vectors)
             for (stream in 0 until 4) {
@@ -214,7 +214,11 @@ private fun verifyAll(var backend: Backend): bool {
             verifyIndexed(backend, 2304, 1152, 8, "mixed", 1152, 0, false, bench = true, kind = "q8_0")
     }
     verifyDense(backend, "f32", 7, 93) &&
+        verifyDense(backend, "f32", 9, 384) &&
+        verifyDense(backend, "f32", 5, 256, xOffset = 4) &&
         verifyDense(backend, "bf16", 37, 2304) &&
+        verifyDense(backend, "bf16", 6, 70) &&
+        verifyDense(backend, "bf16", 6, 256, wOffset = 2) &&
         verifyDense(backend, "q8", 7, 160) &&
         verifyDense(backend, "q8", 11, 96, xOffset = 4) &&
         verifyDense(backend, "q8", 11, 96, wOffset = 1) &&
@@ -238,6 +242,8 @@ private fun noVerifyCuda(): int {
 
 fun main: int {
     var backend = testPlatform().createBackend(0) ?? return noVerifyCuda()
+    if (!testSetHas("matvec_q8_0_decode_batch"))
+        println("verify: not in the ${testPlatform().kernelSet()} kernel set, not checked: matvec_q8_0_decode_batch")
     val passed = verifyAll(backend)
     val closed = testPlatform().closeBackend(backend)
     if (!passed || !closed) {

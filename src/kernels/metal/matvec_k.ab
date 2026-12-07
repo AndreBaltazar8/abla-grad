@@ -71,7 +71,7 @@ private trusted fun metalK45Part(w: KernelU8Buffer, x: KernelF32Buffer, base: in
 }
 
 // This lane's sum of the Q4_K or (five) Q5_K row at byte `start` (`blocks` blocks) dot x from element `xStart`.
-private trusted fun metalK45Row(w: KernelU8Buffer, x: KernelF32Buffer, start: int, xStart: int,
+trusted fun metalK45Row(w: KernelU8Buffer, x: KernelF32Buffer, start: int, xStart: int,
     blocks: i32, five: bool, wFast: bool, xFast: bool): f32 {
     val lane = metalLane()
     val chunk = int(lane >> 3)

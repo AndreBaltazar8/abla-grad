@@ -49,11 +49,27 @@ fun same(label: string, a: array<f32>, b: array<f32>, relative: f64 = 0.0001, ab
     true
 }
 
-// conv_verify_four (nConv 4) runs where the kernel set has it.
+// commit_select of each snapshot (stride floats each, `count` of them) and of an index past the last (clamped to it):
+// the history becomes the snapshot exactly.
+fun testCommitSelect(backend: Backend, snapshots: DeviceBuffer, stride: int, count: int): bool {
+    val history = deviceFloats(backend, stride, 9, 0.5) ?? return false
+    for (index in [0, count / 2, count - 1, count + 6]) {
+        val chosen = if (index < count) index else count - 1
+        val indexWord = deviceWord(backend, index) ?? return false
+        if (!backend.launch("commit_select", kernelArgs().pointer(snapshots).pointer(history).pointer(indexWord).u32(stride).u32(count - 1),
+            [stride])) return false
+        if (!same("commit_select index $index", downloadFloats(backend, history, 0, stride) ?? return false,
+            downloadFloats(backend, snapshots, chosen * stride * 4, stride) ?? return false, 0.0, 0.0)) return false
+    }
+    true
+}
+
+// conv_verify_four (nConv 4), conv_history_rows and commit_select run where the kernel set has them.
 fun testConv(backend: Backend, nConv: int): bool {
     val channels = 70
     val heads = 5
     val verify = nConv == 4 && testSetHas("conv_verify_four")
+    val historyRows = testSetHas("conv_history_rows") && testSetHas("commit_select")
     val tokens = 9
     val scale = f64ToF32(0.35)
     for (dynamic in [false, true]) {
@@ -75,6 +91,7 @@ fun testConv(backend: Backend, nConv: int): bool {
         }
         val stride = (nConv - 1) * channels + 5
         val snapshots = deviceFloats(backend, tokens * stride, 0, 0.0) ?? return false
+        val rowSnapshots = deviceFloats(backend, tokens * stride, 0, 0.0) ?? return false
         val fused = deviceFloats(backend, tokens * channels, 0, 0.0) ?? return false
         var args = kernelArgs().pointer(x).pointer(historyA).pointer(w)
         if (dynamic) args.pointer(dyn) else args.u64(0)
@@ -87,6 +104,10 @@ fun testConv(backend: Backend, nConv: int): bool {
         args.pointer(snapshots)
         args.u32(stride)
         if (verify) ok = ok && backend.launch("conv_verify_four", args, [channels, tokens])
+        if (historyRows) {
+            ok = ok && backend.launch("conv_history_rows", kernelArgs().pointer(x).pointer(historyA).pointer(rowSnapshots)
+                .u32(channels).u32(nConv).u32(tokens).u32(stride), [channels])
+        }
         ok = ok && backend.launch("conv_history", kernelArgs().pointer(x).pointer(historyA).u32(channels).u32(nConv).u32(tokens), [channels])
         for (t in 0 until tokens) {
             if (dynamic) {
@@ -99,7 +120,11 @@ fun testConv(backend: Backend, nConv: int): bool {
             if (!ok) return false
             if (verify && !same("verify snapshot $t", downloadFloats(backend, snapshots, t * stride * 4, (nConv - 1) * channels) ?? return false,
                 downloadFloats(backend, historyB, 0, (nConv - 1) * channels) ?? return false, 0.0, 0.0)) return false
+            if (historyRows && !same("conv_history_rows snapshot $t (nConv $nConv)",
+                downloadFloats(backend, rowSnapshots, t * stride * 4, (nConv - 1) * channels) ?? return false,
+                downloadFloats(backend, historyB, 0, (nConv - 1) * channels) ?? return false, 0.0, 0.0)) return false
         }
+        if (historyRows && !testCommitSelect(backend, rowSnapshots, stride, tokens)) return false
         val a = downloadFloats(backend, outA, 0, tokens * channels) ?? return false
         if (verify && !same("verify conv output", a, downloadFloats(backend, fused, 0, tokens * channels) ?? return false, 0.0, 0.0)) return false
         val b = downloadFloats(backend, outB, 0, tokens * channels) ?? return false
@@ -475,6 +500,9 @@ fun testRows(backend: Backend): bool =
         testGatherRows(backend) && testQuantizeRows(backend)
 fun verify(backend: Backend): bool {
     if (!testSetHas("conv_verify_four")) println("prefill: not in the ${testPlatform().kernelSet()} kernel set, not checked: conv_verify_four")
+    for (name in ["conv_history_rows", "commit_select"]) {
+        if (!testSetHas(name)) println("prefill: not in the ${testPlatform().kernelSet()} kernel set, not checked: $name")
+    }
     testConv(backend, 4) && testConv(backend, 3) && testDepthMix(backend, 300) && testDepthMix(backend, 256) &&
         testAttention(backend) && testRows(backend)
 }

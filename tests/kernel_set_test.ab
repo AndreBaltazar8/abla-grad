@@ -260,6 +260,98 @@ fun indexed(): string {
     ""
 }
 
+// matvec_<kind>_indexed_rows / matvec_nvfp4_inkling_five (w, x, y, rows, cols, vectors, map, capacity, expertStride,
+// slotsPerVector, xVectorStride, xSlotStride, scales), the weights at `wAddress`, scales null or not.
+fun indexedRowsArgs(rows: int, cols: int, vectors: int, capacity: int, stride: int, slots: int, xVectorStride: int,
+    xSlotStride: int, scaled: bool, wAddress: int = 4096): KernelArgs =
+    KernelArgs([P, P, P, U, U, U, P, U, U64, U, U, U, if (scaled) P else U64],
+        [wAddress, 8192, 12288, rows, cols, vectors, 16384, capacity, stride, slots, xVectorStride, xSlotStride,
+            if (scaled) 20480 else 0],
+        [1000000, 100000, 100000, 0, 0, 0, 200, 0, 0, 0, 0, 0, if (scaled) 512 else 0])
+
+// Whether `name` accepts (args, problem) and runs gridX x gridY groups of `threads`.
+fun runsAs(name: string, args: KernelArgs, problem: array<int>, gridX: int, gridY: int, threads: int): string {
+    val checked = metalLaunchCheck(name, args, problem)
+    val geometry = checked.geometry ?? return "a valid $name launch is refused: ${checked.error}"
+    if (geometry.gridX != gridX || geometry.gridY != gridY || geometry.threads != threads)
+        return "$name runs ${geometry.gridX}x${geometry.gridY} groups of ${geometry.threads}"
+    ""
+}
+
+class RefusedCase(val name: string, val args: KernelArgs, val problem: array<int>)
+
+// The verification and speculation launches: R-row matvecs (1 to 5 or 8 inputs), output-major matvecs of up to 5
+// tokens, the indexed R-row matvecs and Inkling's five-row form, the R-row expert map, the conv history rows and the
+// exact matmul.
+fun verification(): string {
+    val dense = KernelArgs([P, P, P, U, U, U], [4096, 8192, 12288, 51200, 2304, 5], [1000000, 100000, 100000, 0, 0, 0])
+    val five = indexedRowsArgs(2304, 2304, 5, 40, 2304 * 1296, 8, 2304, 0, true)
+    val down = indexedRowsArgs(2304, 1152, 5, 40, 2304 * 648, 8, 8 * 1152, 1152, true)
+    for (check in [
+        runsAs("matvec_q8_0_rows", dense, [51200], 12800, 1, 128),
+        runsAs("matvec_f32_rows", KernelArgs(dense.kinds, [4096, 8192, 12288, 2304, 2304, 8], dense.extents), [2304], 576,
+            1, 128),
+        runsAs("matvec_f32_output", dense, [51200, 5], 51200, 5, 256),
+        runsAs("matvec_bf16_output", KernelArgs(dense.kinds, [4098, 8192, 12288, 7, 70, 3], dense.extents), [7, 3], 7, 3,
+            256),
+        runsAs("matvec_nvfp4_indexed_rows", five, [2304, 40], 576, 40, 128),
+        runsAs("matvec_q8_0_indexed_rows", indexedRowsArgs(9, 64, 1, 3, 9 * 68 + 1, 1, 0, 0, false, 4097), [9, 3], 3, 3,
+            128),
+        runsAs("matvec_q5_k_indexed_rows", indexedRowsArgs(5, 256, 2, 4, 5 * 176, 2, 256, 256, false), [5, 4], 2, 4, 128),
+        runsAs("matvec_nvfp4_inkling_five", five, [2304, 40], 576, 40, 128),
+        runsAs("matvec_nvfp4_inkling_five", down, [2304, 17], 576, 40, 128),
+        runsAs("moe_map_rows", KernelArgs([P, U, U, P, U], [4096, 5, 8, 8192, 40], [40, 0, 0, 40, 0]), [1], 1, 1, 64),
+        runsAs("conv_history_rows", KernelArgs([P, P, P, U, U, U, U], [4096, 8192, 12288, 4608, 4, 5, 13824],
+            [23040, 13824, 69120, 0, 0, 0, 0]), [4608], 18, 1, 256),
+        runsAs("matmul_f32_exact", KernelArgs([P, P, P, U, U, U], [4096, 8192, 12288, 19, 70, 17],
+            [5320, 1190, 323, 0, 0, 0]), [19, 2], 2, 2, 256)
+    ]) if (check != "") return check
+    val refused = [
+        // 6 or 7 inputs
+        RefusedCase("matvec_f32_rows", KernelArgs(dense.kinds, [4096, 8192, 12288, 9, 64, 6], dense.extents), [9]),
+        RefusedCase("matvec_bf16_rows", KernelArgs(dense.kinds, [4096, 8192, 12288, 9, 64, 7], dense.extents), [9]),
+        // Q8_0 columns not whole blocks
+        RefusedCase("matvec_q8_0_rows", KernelArgs(dense.kinds, [4096, 8192, 12288, 9, 48, 2], dense.extents), [9]),
+        // tokens other than problem[1], more than 5, f32 weights off a 4-byte boundary
+        RefusedCase("matvec_f32_output", KernelArgs(dense.kinds, [4096, 8192, 12288, 9, 64, 3], dense.extents), [9, 2]),
+        RefusedCase("matvec_bf16_output", KernelArgs(dense.kinds, [4096, 8192, 12288, 9, 64, 8], dense.extents), [9, 8]),
+        RefusedCase("matvec_f32_output", KernelArgs(dense.kinds, [4098, 8192, 12288, 9, 64, 2], dense.extents), [9, 2]),
+        // capacity other than problem[1], 6 vectors, a stride off a 4-byte boundary, an expert shorter than the rows, no
+        // slots, an input slot stride shorter than a row
+        RefusedCase("matvec_nvfp4_indexed_rows", five, [2304, 39]),
+        RefusedCase("matvec_nvfp4_indexed_rows", indexedRowsArgs(7, 64, 6, 3, 7 * 36, 1, 64, 0, true), [7, 3]),
+        RefusedCase("matvec_nvfp4_indexed_rows", indexedRowsArgs(7, 64, 2, 3, 7 * 36 + 2, 1, 64, 0, true), [7, 3]),
+        RefusedCase("matvec_q8_0_indexed_rows", indexedRowsArgs(7, 64, 2, 3, 6 * 68, 1, 64, 0, true), [7, 3]),
+        RefusedCase("matvec_q5_k_indexed_rows", indexedRowsArgs(7, 256, 2, 3, 7 * 176, 0, 256, 0, true), [7, 3]),
+        RefusedCase("matvec_q8_0_indexed_rows", indexedRowsArgs(7, 64, 2, 3, 7 * 68, 2, 64, 63, true), [7, 3]),
+        // the five-row form: rows other than 2304, more than 40 entries, null scales, neither Inkling layout
+        RefusedCase("matvec_nvfp4_inkling_five", five, [2303, 40]),
+        RefusedCase("matvec_nvfp4_inkling_five", five, [2304, 41]),
+        RefusedCase("matvec_nvfp4_inkling_five", indexedRowsArgs(2304, 2304, 5, 40, 2304 * 1296, 8, 2304, 0, false),
+            [2304, 40]),
+        RefusedCase("matvec_nvfp4_inkling_five", indexedRowsArgs(2304, 2304, 5, 40, 2304 * 1296, 8, 2304, 2304, true),
+            [2304, 40]),
+        // 6 vectors, more than one launch
+        RefusedCase("moe_map_rows", KernelArgs([P, U, U, P, U], [4096, 6, 8, 8192, 40], [48, 0, 0, 40, 0]), [1]),
+        RefusedCase("moe_map_rows", KernelArgs([P, U, U, P, U], [4096, 5, 8, 8192, 40], [40, 0, 0, 40, 0]), [2]),
+        // one tap, 65 taps
+        RefusedCase("conv_history_rows", KernelArgs([P, P, P, U, U, U, U], [4096, 8192, 12288, 64, 1, 2, 64],
+            [128, 64, 128, 0, 0, 0, 0]), [64]),
+        RefusedCase("conv_history_rows", KernelArgs([P, P, P, U, U, U, U], [4096, 8192, 12288, 64, 65, 2, 64],
+            [128, 64, 128, 0, 0, 0, 0]), [64]),
+        // a token tile count other than ceil(tokens / 16)
+        RefusedCase("matmul_f32_exact", KernelArgs([P, P, P, U, U, U], [4096, 8192, 12288, 19, 70, 17],
+            [5320, 1190, 323, 0, 0, 0]), [19, 1])
+    ]
+    for (bad in refused) {
+        if (metalLaunchCheck(bad.name, bad.args, bad.problem).spec != null)
+            return "${bad.name} accepts an invalid launch (words ${listed(bad.args.words)}, problem ${listed(bad.problem)})"
+    }
+    // Inkling's verification launches name launch names that only the CUDA set used to have.
+    for (name in ["spec_begin", "spec_accept", "spec_accept_n", "copy_select_f32", "commit_select", "conv_verify_four",
+        "attention_rel_merge"]) if (metalKernelSpec(name) == null) return "the metal set has no $name"
+    ""
+}
 // Whether the $fuse definition's argument `index` has `kind` and `shape`.
 fun fusedTensorIs(kernel: FusedKernel, index: int, kind: string, shape: array<int>): bool {
     if (index >= kernel.arguments.size) return false
@@ -310,7 +402,7 @@ fun fused(): string {
 }
 
 fun main: int {
-    for (check in [parsing(), expansion(), shapes(), registry(), indexed(), fused(), tileHook()]) if (check != "") return fail(check)
+    for (check in [parsing(), expansion(), shapes(), registry(), indexed(), verification(), fused(), tileHook()]) if (check != "") return fail(check)
     println("kernel set test passed (${metalKernelSpecs.size} metal kernels)")
     0
 }
