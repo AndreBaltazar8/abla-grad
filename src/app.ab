@@ -17,11 +17,14 @@ import "cli/chat_session.ab"
 import "serve/server.ab"
 import "cli/decode_bench.ab"
 import "cli/train.ab"
+import "train/files.ab"
 
 // Commands: compare, info; tokenize and logits arrive with the tokenizer (ablac-90) and the model graph.
 fun appMain(platform: Platform): int {
     platformUseForCaches(platform)
     ggufUseFileMapper(platform.fileMapper())
+    val trainFiles = platform.trainFiles()
+    if (trainFiles != null) trainUseFiles(trainFiles)
     val args: array<string> = []
     for (index in 1 until processArgumentCount()) args.append(processArgument(index))
     val command = if (processArgumentCount() > 0) processArgument(0) else ""

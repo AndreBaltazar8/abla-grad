@@ -1,26 +1,31 @@
-// Writing binary files (training checkpoints) on Linux: open, write from a host address, close.
-import "abla/sys/linux"
-import "abla/unsafe/memory"
-import "abla/unsafe/memory/raw"
+// Writing binary files (training checkpoints) through the OS service each entry installs (trainUseFiles, from its
+// Platform's trainFiles()): Linux programs the system-call one (files_linux.ab). Without one, files cannot be created.
 
-class TrainFile(val descriptor: int)
+interface TrainFiles {
+    // A descriptor for `path`, created or truncated for writing, or a negative number when it cannot be opened.
+    fun create(path: string): int
+    // Writes `bytes` bytes at host `address`; false on an error.
+    fun write(descriptor: int, address: int, bytes: int): bool
+    fun close(descriptor: int): bool
+}
 
-// Creates or truncates `path` for writing; null when it cannot be opened.
-trusted fun trainFileCreate(path: string): TrainFile? {
-    val descriptor = linuxSyscall4(257, -100, nativeCStringAddress(path), 524865, 0o644) // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC
-    if (descriptor < 0) null else TrainFile(descriptor)
+private var trainInstalledFiles: TrainFiles? = null
+
+fun trainUseFiles(files: TrainFiles): void {
+    trainInstalledFiles = files
+}
+
+class TrainFile(val descriptor: int, val files: TrainFiles)
+
+// Creates or truncates `path` for writing; null when it cannot be opened or no TrainFiles is installed.
+fun trainFileCreate(path: string): TrainFile? {
+    val files = trainInstalledFiles
+    if (files == null) return null
+    val descriptor = files.create(path)
+    if (descriptor < 0) null else TrainFile(descriptor, files)
 }
 
 // Writes `bytes` bytes at host `address`; false on an error.
-trusted fun TrainFile.write(address: int, bytes: int): bool {
-    var written = 0
-    while (written < bytes) {
-        var amount = linuxSyscall3(1, this.descriptor, address + written, bytes - written)
-        while (amount == -4) amount = linuxSyscall3(1, this.descriptor, address + written, bytes - written)
-        if (amount <= 0) return false
-        written = written + amount
-    }
-    true
-}
+fun TrainFile.write(address: int, bytes: int): bool = this.files.write(this.descriptor, address, bytes)
 
-trusted fun TrainFile.close(): bool = linuxSyscall1(3, this.descriptor) == 0
+fun TrainFile.close(): bool = this.files.close(this.descriptor)

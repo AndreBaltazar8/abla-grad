@@ -1,0 +1,24 @@
+// TrainFiles by Linux system call (open, write, close); only the Linux platform (cuda_platform.ab) imports it.
+import "files.ab"
+import "abla/sys/linux"
+import "abla/unsafe/memory"
+
+class LinuxTrainFiles : TrainFiles {
+    trusted fun create(path: string): int =
+        linuxSyscall4(257, -100, nativeCStringAddress(path), 524865, 0o644) // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC
+
+    trusted fun write(descriptor: int, address: int, bytes: int): bool {
+        var written = 0
+        while (written < bytes) {
+            var amount = linuxSyscall3(1, descriptor, address + written, bytes - written)
+            while (amount == -4) amount = linuxSyscall3(1, descriptor, address + written, bytes - written)
+            if (amount <= 0) return false
+            written = written + amount
+        }
+        true
+    }
+
+    trusted fun close(descriptor: int): bool = linuxSyscall1(3, descriptor) == 0
+}
+
+fun linuxTrainFiles(): TrainFiles = LinuxTrainFiles()

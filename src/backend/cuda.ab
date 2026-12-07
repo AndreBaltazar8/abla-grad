@@ -458,7 +458,7 @@ private fun cudaNvfp4IndexedLanesShape(args: KernelArgs, problem: array<int>): b
     val cols = args.words[14]
     val nUsed = args.words[15]
     val nLanes = args.words[16]
-    val stride = args.words[16]
+    val stride = args.words[17]
     val xStride = args.words[18]
     if (rows != problem[0] || cols <= 0 || cols % 64 != 0 || nUsed <= 0 || nLanes < 1 || nLanes > 4 ||
         problem[1] != nUsed * nLanes) return false

@@ -3,6 +3,7 @@
 // (src/app.ab); nothing above src/backend/ names a concrete backend.
 import "backend.ab"
 import "../gguf/mapping.ab"
+import "../train/files.ab"
 import "abla/crypto"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
@@ -58,6 +59,8 @@ interface Platform {
     fun sha256Memory(address: int, size: int): string?
     // How this OS maps model files into memory (appMain installs it for the GGUF reader).
     fun fileMapper(): FileMapper
+    // How this OS writes training checkpoints (appMain installs it for src/train/), or null where training is unavailable.
+    fun trainFiles(): TrainFiles? = null
 }
 
 // What a command says after createBackend failed: "no <name> device: <error>" when the device is missing or failed,
