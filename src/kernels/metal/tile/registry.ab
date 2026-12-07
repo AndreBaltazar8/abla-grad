@@ -6,6 +6,7 @@
 // and a launch name only these kernels have fails loudly there, as any other missing name does.
 import "../../../backend/backend.ab"
 import "../registry.ab"
+import "grouped.ab"
 import "matmul.ab"
 
 // matmul_<t>(w, x, y, rows, cols, tokens) of the CUDA registry, problem [rows, ceil(tokens / 64)].
@@ -33,6 +34,26 @@ private val metalArgsTileMatmulX5 = metalTileArgsX5([KERNEL_ARG_POINTER, KERNEL_
     KERNEL_ARG_POINTER, KERNEL_ARG_U32])
 private val metalArgsTileMatmulI8X5 = metalTileArgsX5([KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
     KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32])
+// The grouped matmuls (w, x, xmap, y, scales, plan, rows, cols, nExpert, expertStride), problem [rows, maxTiles]; the
+// int8 ones add sx, the SiTU ones beta and lb ([features, maxTiles]), the packed one the packed scales. scales may be
+// null.
+private val metalArgsTileGrouped = [KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER,
+    KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_POINTER, KERNEL_ARG_U32, KERNEL_ARG_U32,
+    KERNEL_ARG_U32, KERNEL_ARG_U64]
+private val metalArgsTileGroupedI8 = metalTileArgsWith(metalArgsTileGrouped, [KERNEL_ARG_POINTER])
+private val metalArgsTileGroupedSitu = metalTileArgsWith(metalArgsTileGroupedI8,
+    [KERNEL_ARG_F32, KERNEL_ARG_F32])
+private val metalArgsTileGroupedSituPack = metalTileArgsWith(metalArgsTileGroupedSitu,
+    [KERNEL_ARG_POINTER])
+
+// The kinds of `first` followed by those of `more`.
+private fun metalTileArgsWith(first: array<int>, more: array<int>): array<int> {
+    val kinds: array<int> = []
+    for (kind in first) kinds.append(kind)
+    for (kind in more) kinds.append(kind)
+    kinds
+}
+
 // The weights are bytes (KernelU8Buffer), and so are the int8 activations qx; the other pointers are f32.
 private val metalTileBytesFirst = [1]
 private val metalTileBytesFirstTwo = [1, 1]
@@ -107,9 +128,57 @@ private fun metalTileMatmulI8X5Shape(args: KernelArgs, problem: array<int>): boo
     problem[0] == tiles * 128
 }
 
+// cudaPrefillGroupedShape: rows (problem[0]) even, columns in whole blocks of `elements`, at most 256 experts, and the
+// alignment of the weights and expert stride the format's loads need.
+private fun metalTileGroupedShape(args: KernelArgs, problem: array<int>, elements: int,
+    alignment: int): bool =
+    args.words[6] == problem[0] && args.words[6] % 2 == 0 && args.words[7] > 0 &&
+        args.words[7] % elements == 0 && args.words[8] > 0 && args.words[8] <= 256 &&
+        args.words[9] > 0 && args.words[9] % alignment == 0 && args.words[0] % alignment == 0
+
+private fun metalTileGroupedNvfp4Shape(args: KernelArgs, problem: array<int>): bool =
+    metalTileGroupedShape(args, problem, 64, 4)
+
+private fun metalTileGroupedQ8Shape(args: KernelArgs, problem: array<int>): bool =
+    metalTileGroupedShape(args, problem, 32, 2)
+
+private fun metalTileGroupedQ5KShape(args: KernelArgs, problem: array<int>): bool =
+    metalTileGroupedShape(args, problem, 256, 16)
+
+// The int8 ones (cudaPrefillGrouped*I8Shape): qx 16-byte and sx 4-byte aligned.
+private fun metalTileGroupedI8(args: KernelArgs): bool = args.words[1] % 16 == 0 && args.words[10] %
+    4 == 0
+
+private fun metalTileGroupedNvfp4I8Shape(args: KernelArgs, problem: array<int>): bool =
+    metalTileGroupedNvfp4Shape(args, problem) && metalTileGroupedI8(args)
+
+private fun metalTileGroupedQ8I8Shape(args: KernelArgs, problem: array<int>): bool =
+    metalTileGroupedQ8Shape(args, problem) && metalTileGroupedI8(args)
+
+private fun metalTileGroupedQ5KI8Shape(args: KernelArgs, problem: array<int>): bool =
+    metalTileGroupedQ5KShape(args, problem) && metalTileGroupedI8(args)
+
+// cudaPrefillInt8SituShape: problem[0] the features, half the rows.
+private fun metalTileGroupedSituShape(args: KernelArgs, problem: array<int>): bool =
+    args.words[6] == 2 * problem[0] && metalTileGroupedNvfp4I8Shape(args, [args.words[6],
+        problem[1]])
+
+// cudaPrefillInt8SituPackShape: features in whole 64s, the packed words 16-byte and their scales 4-byte aligned.
+private fun metalTileGroupedSituPackShape(args: KernelArgs, problem: array<int>): bool =
+    metalTileGroupedSituShape(args, problem) && problem[0] % 64 == 0 && args.words[3] % 16 == 0 &&
+        args.words[13] % 4 == 0
+
 // A threadgroup of 8 SIMD groups for 64 output rows (problem[0]) by the problem's 64-token tiles along y (for a split,
 // each slice's tiles; for five projections, each 128-row tile is two threadgroups).
 fun metalTileGemmGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem, 64, 256)
+
+// A grouped matmul of 32-token tiles: 4 SIMD groups for 64 rows.
+private fun metalTileGrouped32Geometry(problem: array<int>): MetalKernelGeometry =
+    metalGroups(problem, 64, 128)
+
+// A SiTU grouped matmul: 8 SIMD groups for 32 features (their 32 gate and 32 up rows).
+private fun metalTileSituGeometry(problem: array<int>): MetalKernelGeometry = metalGroups(problem,
+    32, 256)
 
 val metalTileKernelSpecs = [
     metalKernel(metalTileMatmulQ8Kernel, metalArgsTileMatmul, metalTileMatmulQ8Shape,
@@ -129,5 +198,30 @@ val metalTileKernelSpecs = [
     metalKernel(metalTileMatmulQ8I8Kernel, metalArgsTileMatmulI8, metalTileMatmulI8Shape,
         metalTileGemmGeometry, 2, elementBytes = metalTileBytesFirstTwo),
     metalKernel(metalTileMatmulQ8I8X5Kernel, metalArgsTileMatmulI8X5, metalTileMatmulI8X5Shape,
-        metalTileGemmGeometry, 2, elementBytes = metalTileBytesI8X5)
+        metalTileGemmGeometry, 2, elementBytes = metalTileBytesI8X5),
+    // grouped.ab
+    metalKernel(metalTileGroupedNvfp4Kernel, metalArgsTileGrouped, metalTileGroupedNvfp4Shape,
+        metalTileGemmGeometry, 2, 4, metalTileBytesFirst),
+    metalKernel(metalTileGroupedQ8Kernel, metalArgsTileGrouped, metalTileGroupedQ8Shape,
+        metalTileGemmGeometry, 2, 4, metalTileBytesFirst),
+    metalKernel(metalTileGroupedQ5KKernel, metalArgsTileGrouped, metalTileGroupedQ5KShape,
+        metalTileGemmGeometry, 2, 4, metalTileBytesFirst),
+    metalKernel(metalTileGrouped32Nvfp4Kernel, metalArgsTileGrouped, metalTileGroupedNvfp4Shape,
+        metalTileGrouped32Geometry, 2, 4, metalTileBytesFirst),
+    metalKernel(metalTileGrouped32Q8Kernel, metalArgsTileGrouped, metalTileGroupedQ8Shape,
+        metalTileGrouped32Geometry, 2, 4, metalTileBytesFirst),
+    metalKernel(metalTileGrouped32Q5KKernel, metalArgsTileGrouped, metalTileGroupedQ5KShape,
+        metalTileGrouped32Geometry, 2, 4, metalTileBytesFirst),
+    metalKernel(metalTileGroupedNvfp4RdKernel, metalArgsTileGrouped, metalTileGroupedNvfp4Shape,
+        metalTileGemmGeometry, 2, 4, metalTileBytesFirst),
+    metalKernel(metalTileGroupedNvfp4I8Kernel, metalArgsTileGroupedI8, metalTileGroupedNvfp4I8Shape,
+        metalTileGemmGeometry, 2, 4, metalTileBytesFirstTwo),
+    metalKernel(metalTileGroupedQ8I8Kernel, metalArgsTileGroupedI8, metalTileGroupedQ8I8Shape,
+        metalTileGemmGeometry, 2, 4, metalTileBytesFirstTwo),
+    metalKernel(metalTileGroupedQ5KI8Kernel, metalArgsTileGroupedI8, metalTileGroupedQ5KI8Shape,
+        metalTileGemmGeometry, 2, 4, metalTileBytesFirstTwo),
+    metalKernel(metalTileGroupedSituKernel, metalArgsTileGroupedSitu, metalTileGroupedSituShape,
+        metalTileSituGeometry, 2, 4, metalTileBytesFirstTwo),
+    metalKernel(metalTileGroupedSituPackKernel, metalArgsTileGroupedSituPack,
+        metalTileGroupedSituPackShape, metalTileSituGeometry, 2, 4, metalTileBytesFirstTwo)
 ]

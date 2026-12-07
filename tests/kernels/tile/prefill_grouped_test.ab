@@ -1,0 +1,13 @@
+// The grouped prefill matmuls (../prefill_grouped_support.ab) with the metal set's tile-intrinsic kernels
+// (src/kernels/metal/tile/grouped.ab). The test installs the tile specs itself (metalInstallTileSpecs) and lives
+// outside the tests/kernels/*_test.ab glob, so only make test-gpu-metal (the branch compiler) builds it.
+import "../../../src/kernels/metal/registry.ab"
+import "../../../src/kernels/metal/tile/registry.ab"
+import "../device_test_support.ab"
+import "../prefill_grouped_support.ab"
+
+fun main: int {
+    metalInstallTileSpecs(metalTileKernelSpecs)
+    runCudaKernelTest("moe_sort and matmul_*_grouped (prefill, tile intrinsics)",
+        verifyPrefillGrouped)
+}

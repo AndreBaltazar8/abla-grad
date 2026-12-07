@@ -1,0 +1,224 @@
+// The prefill MoE kernels around the grouped matmuls against CPU references: moe_route_batch (per token the k experts
+// with the highest sigmoid(logit) + bias, the lowest index first on ties, and their normalized weights; with and
+// without bias, k above the 32 lanes of a SIMD group, token counts that are not a multiple of a threadgroup's),
+// moe_sort (the exact plan of group offsets and token tiles at both tile sizes, an empty expert, more pairs than
+// threads, and slots that point back to their tokens inside their expert's group) and moe_combine_batch (rows that are
+// not a multiple of 4, a single row, k of 1 and 8).
+import "../../src/backend/backend.ab"
+import "../device_platform.ab"
+import "device_test_support.ab"
+import "support.ab"
+import "abla/float"
+import "abla/io"
+import "abla/math"
+
+// Logit of expert e for token t: distinct values 1/16 apart within a token, with expert nExpert - 1 a copy of the
+// token's largest every third token (a tie the lower index must win). Integer biases keep every unequal score more than
+// 1e-5 apart, far above f32 rounding.
+fun routeLogit(nExpert: int, t: int, e: int): f32 {
+    val index = if (t % 3 == 0 && e == nExpert - 1 && nExpert > 2) routeTop(nExpert, t) else e
+    f32FromInt((index * 37 + t * 11) % nExpert - nExpert / 2) / 16.0
+}
+
+// The expert below nExpert - 1 with the largest logit of token t.
+fun routeTop(nExpert: int, t: int): int {
+    var best = 0
+    for (e in 0 until nExpert - 1) {
+        if ((e * 37 + t * 11) % nExpert > (best * 37 + t * 11) % nExpert) best = e
+    }
+    best
+}
+
+fun routeBias(e: int): f32 = f32FromInt((e * 5) % 7 - 3)
+
+fun testRouteBatch(var backend: Backend, nExpert: int, k: int, tokens: int, withBias: bool): bool {
+    val logits: array<f32> = []
+    for (t in 0 until tokens) for (e in 0 until nExpert) logits.append(routeLogit(nExpert, t, e))
+    val bias: array<f32> = []
+    for (e in 0 until nExpert) bias.append(routeBias(e))
+    val seedIds: array<int> = []
+    val seedWeights: array<f32> = []
+    for (i in 0 until tokens * k) {
+        seedIds.append(-1)
+        seedWeights.append(-1.0)
+    }
+    val normEps = f32(0.00000000000000000001)
+    val weightScale = f32(2.5)
+    val dl = uploadFloats(backend, logits) ?? return false
+    val db = uploadFloats(backend, bias) ?? return false
+    val di = uploadWords(backend, seedIds) ?? return false
+    val dw = uploadFloats(backend, seedWeights) ?? return false
+    var args = kernelArgs().pointer(dl)
+    if (withBias) args.pointer(db) else args.u64(0)
+    args.u32(nExpert)
+    args.u32(k)
+    args.pointer(di)
+    args.pointer(dw)
+    args.f32(normEps)
+    args.f32(weightScale)
+    args.u32(tokens)
+    if (!backend.launch("moe_route_batch", args, [tokens])) return false
+    val ids = downloadWords(backend, di, tokens * k) ?? return false
+    val weights = downloadFloats(backend, dw, tokens * k) ?? return false
+    for (t in 0 until tokens) {
+        val p: array<f64> = []
+        val score: array<f64> = []
+        val used: array<bool> = []
+        for (e in 0 until nExpert) {
+            val value = 1.0 / (1.0 + exp(-f32ToF64(routeLogit(nExpert, t, e))))
+            p.append(value)
+            score.append(if (withBias) value + f32ToF64(routeBias(e)) else value)
+            used.append(false)
+        }
+        val chosen: array<int> = []
+        var sum = 0.0
+        for (s in 0 until k) {
+            var best = -1
+            for (e in 0 until nExpert) if (!used[e] && (best < 0 || score[e] > score[best])) best =
+                e
+            used[best] = true
+            chosen.append(best)
+            sum += p[best]
+        }
+        for (s in 0 until k) {
+            if (ids[t * k + s] != chosen[s]) {
+                eprintln("moe_route_batch ($nExpert experts, k $k) token $t rank $s: expert ${ids[t * k + s]}, expected ${chosen[s]}")
+                return false
+            }
+            val expected = p[chosen[s]] / (sum + f32ToF64(normEps)) * f32ToF64(weightScale)
+            if (!testNear("moe_route_batch weight token $t", s, weights[t * k + s], expected,
+                0.00001, 0.000001)) return false
+        }
+    }
+    true
+}
+
+fun sortExpert(t: int, s: int,
+    nExpert: int): int = if (nExpert == 1) 0 else (t * 7 + s * 13 + t / 3) % (nExpert - 1)
+
+fun testSort(var backend: Backend, tokens: int, k: int, nExpert: int, tileSize: int): bool {
+    val pairs = tokens * k
+    val ids: array<int> = []
+    val counts: array<int> = []
+    for (e in 0 until nExpert) counts.append(0)
+    for (t in 0 until tokens) for (s in 0 until k) {
+                val expert = sortExpert(t, s, nExpert)
+                ids.append(expert)
+                counts[expert] = counts[expert] + 1
+        }
+    val maxTiles = pairs / tileSize + nExpert
+    val planWords = nExpert + 2 + 2 * maxTiles
+    val seed: array<int> = []
+    for (i in 0 until planWords) seed.append(-1)
+    val di = uploadWords(backend, ids) ?? return false
+    val dsorted = uploadWords(backend, ids) ?? return false
+    val dslot = uploadWords(backend, ids) ?? return false
+    val dplan = uploadWords(backend, seed) ?? return false
+    if (!backend.launch("moe_sort",
+        kernelArgs().pointer(di).u32(pairs).u32(k).u32(nExpert).u32(tileSize).pointer(dsorted)
+        .pointer(dslot).pointer(dplan), [1])) return false
+    val sorted = downloadWords(backend, dsorted, pairs) ?? return false
+    val slots = downloadWords(backend, dslot, pairs) ?? return false
+    val plan = downloadWords(backend, dplan, planWords) ?? return false
+    val expected: array<int> = []
+    var offset = 0
+    for (e in 0 until nExpert) {
+        expected.append(offset)
+        offset += counts[e]
+    }
+    expected.append(offset)
+    var tiles = 0
+    val tileList: array<int> = []
+    for (e in 0 until nExpert) {
+        var first = 0
+        while (first < counts[e]) {
+            tileList.append(e)
+            tileList.append(first)
+            tiles += 1
+            first += tileSize
+        }
+    }
+    expected.append(tiles)
+    for (value in tileList) expected.append(value)
+    for (i in 0 until expected.size) {
+        if (plan[i] != expected[i]) {
+            eprintln("moe_sort ($pairs pairs, $nExpert experts, tile $tileSize) plan word $i: ${plan[i]}, expected ${expected[i]}")
+            return false
+        }
+    }
+    val taken: array<bool> = []
+    for (i in 0 until pairs) taken.append(false)
+    for (pair in 0 until pairs) {
+        val slot = slots[pair]
+        val expert = ids[pair]
+        if (slot < expected[expert] || slot >= expected[expert + 1] || taken[slot] ||
+            sorted[slot] != pair / k) {
+            eprintln("moe_sort ($pairs pairs, tile $tileSize): pair $pair has slot $slot outside expert $expert's group, taken twice or not its token")
+            return false
+        }
+        taken[slot] = true
+    }
+    true
+}
+
+fun testCombine(var backend: Backend, rows: int, k: int, tokens: int): bool {
+    val pairs = tokens * k
+    val down: array<f32> = []
+    for (i in 0 until pairs * rows) down.append(f32FromInt((i * 29 + i / 7) % 53 - 26) / 8.0)
+    val weights: array<f32> = []
+    for (i in 0 until pairs) weights.append(f32FromInt((i * 11) % 13 + 1) / 16.0)
+    // a permutation of the slots: pair p's row in down
+    val slots: array<int> = []
+    for (p in 0 until pairs) slots.append((p * 5 + 3) % pairs)
+    if (pairs % 5 == 0) for (p in 0 until pairs) slots[p] = pairs - 1 - p
+    val seed: array<f32> = []
+    for (i in 0 until tokens * rows) seed.append(-7.0)
+    val dd = uploadFloats(backend, down) ?? return false
+    val ds = uploadWords(backend, slots) ?? return false
+    val dw = uploadFloats(backend, weights) ?? return false
+    val dout = uploadFloats(backend, seed) ?? return false
+    if (!backend.launch("moe_combine_batch",
+        kernelArgs().pointer(dd).pointer(ds).pointer(dw).pointer(dout).u32(rows).u32(k).u32(tokens),
+        [rows, tokens])) return false
+    val out = downloadFloats(backend, dout, tokens * rows) ?? return false
+    for (t in 0 until tokens) for (r in 0 until rows) {
+                var sum = 0.0
+                var magnitude = 0.0
+                for (s in 0 until k) {
+                        val term = f32ToF64(weights[t * k + s]) * f32ToF64(down[slots[t * k + s] *
+                            rows + r])
+                        sum += term
+                        magnitude += fabs(term)
+                }
+                if (!testNear("moe_combine_batch ($rows rows, k $k) token $t", r, out[t * rows + r],
+                    sum, 0.0, 0.000001 * magnitude + 0.000001)) return false
+        }
+    true
+}
+
+fun verify(var backend: Backend): bool {
+    if (!testRouteBatch(backend, 256, 8, 37, true) || !testRouteBatch(backend, 256, 8, 37, false) ||
+        !testRouteBatch(backend, 6, 2, 5, true) || !testRouteBatch(backend, 100, 40, 9, false) ||
+        !testRouteBatch(backend, 256, 64, 4, true) || !testRouteBatch(backend, 1, 1, 3,
+            true)) return false
+    for (tile in [64, 32]) {
+        if (!testSort(backend, 600, 8, 256, tile) || !testSort(backend, 50, 2, 6,
+            tile) || !testSort(backend, 1, 1, 1, tile) ||
+            !testSort(backend, 130, 8, 128, tile)) return false
+    }
+    testCombine(backend, 2304, 8, 5) && testCombine(backend, 70, 8, 3) && testCombine(backend, 3, 1,
+        4) &&
+        testCombine(backend, 1, 8, 2)
+}
+
+fun main: int {
+    var backend = testPlatform().createBackend(0) ?? return 1
+    val ok = verify(backend)
+    val closed = testPlatform().closeBackend(backend)
+    if (!ok || !closed) {
+        eprintln("moe_route_batch, moe_sort and moe_combine_batch failed ${testPlatform().lastError()}")
+        return 1
+    }
+    println("moe_route_batch, moe_sort and moe_combine_batch match the CPU reference")
+    0
+}

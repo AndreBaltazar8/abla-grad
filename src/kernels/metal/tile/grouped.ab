@@ -1,0 +1,223 @@
+// The expert-grouped prefill matmuls of the metal kernel set on the SIMD-group tile intrinsics (matmul.ab's
+// metalTileGemm), under the CUDA registry's launch names (src/backend/cuda.ab; the CUDA set's
+// src/kernels/prefill_matmul.ab and prefill_nvfp4_i8.ab). moe_sort's plan lists the token tiles: plan[0 .. nExpert] the
+// offsets of the experts' groups of sorted rows, plan[nExpert + 1] the tile count and then (expert, first token in
+// its group) pairs. Threadgroup row y takes tile y (none past the count), threadgroup x 64 rows (32 features of the
+// SiTU kernels): token t of the tile is x row xmap[offsets[e] + first + t] while first + t is inside the group, and
+// its results go to row offsets[e] + first + t of y, times scales[e] (1 without scales) through the expert's weights
+// at w + e * expertStride (GGUF rows of NVFP4, Q8_0 or Q5_K). The values stay exact in f32 as in matmul.ab: the
+// weights, scaled, and the activations (f32 x, or quantize_rows_i8's int8 qx times their group scales sx) are
+// dequantized on the way into threadgroup memory.
+import "abla/kernel"
+import "../quantize.ab"
+import "matmul.ab"
+
+// The launch names of the kernels below (their entries are metal_<name>).
+val metalTileGroupedNvfp4Kernel = "matmul_nvfp4_grouped"
+val metalTileGroupedQ8Kernel = "matmul_q8_0_grouped"
+val metalTileGroupedQ5KKernel = "matmul_q5_k_grouped"
+val metalTileGrouped32Nvfp4Kernel = "matmul_nvfp4_grouped32"
+val metalTileGrouped32Q8Kernel = "matmul_q8_0_grouped32"
+val metalTileGrouped32Q5KKernel = "matmul_q5_k_grouped32"
+val metalTileGroupedNvfp4RdKernel = "matmul_nvfp4_grouped_rd"
+val metalTileGroupedNvfp4I8Kernel = "matmul_nvfp4_grouped_i8"
+val metalTileGroupedQ8I8Kernel = "matmul_q8_0_grouped_i8"
+val metalTileGroupedQ5KI8Kernel = "matmul_q5_k_grouped_i8"
+val metalTileGroupedSituKernel = "matmul_nvfp4_grouped_i8_situ"
+val metalTileGroupedSituPackKernel = "matmul_nvfp4_grouped_i8_situ_pack"
+
+// Threadgroup (x, y) of a grouped launch: tile y of the plan, rows (features for the SiTU epilogues) from x * 64 (x *
+// 32), the tokens of a tile of `tile` (64 or 32; 256 or 128 threads). For epilogue 2 every thread of a live tile
+// returns after metalTileGemm, whose act the caller quantizes.
+private trusted fun metalTileGrouped(format: int, int8: bool, w: KernelU8Buffer, x: KernelF32Buffer,
+    qx: KernelU8Buffer, xmap: KernelU32Buffer, y: KernelF32Buffer, scales: KernelF32Buffer,
+    plan: KernelU32Buffer, rows: int, cols: int, nExpert: int, expertStride: int, tile: int,
+    epilogue: int, beta: f32, lb: f32, xs: KernelF32Buffer, ws: KernelF32Buffer,
+    scratch: KernelF32Buffer) {
+    val t = kernelGroupIdY()
+    if (t >= plan.load(nExpert + 1)) return
+    val expert = plan.load(nExpert + 2 + 2 * t)
+    val first = plan.load(nExpert + 3 + 2 * t)
+    val offset = plan.load(expert)
+    val count = plan.load(expert + 1) - offset
+    val tokens = if (count < first + tile) count else first + tile
+    val token = first + (kernelLocalId() >> 2)
+    val xRow = if (token < tokens) xmap.load(offset + token) else -1
+    val scale = if (scales.size() > 0) scales.load(expert) else f32(1.0)
+    val situ = epilogue != 0
+    val yStride = if (situ) rows / 2 else rows
+    val rowBase = kernelGroupId() * (if (situ) 32 else 64)
+    metalTileGemm(format, int8, w, expert * expertStride, scale, x, qx, xRow, y, offset * yStride,
+        rows,
+        cols, tokens, rowBase, first, tile, epilogue, 0, cols / 32, beta, lb, xs, ws, scratch)
+}
+
+/**
+ * y[offsets[e] + t][row] = scales[e] * row `row` of expert e's NVFP4 matrix (rows x cols at w + e * expertStride) dot
+ * x row xmap[offsets[e] + t], for the tokens t of the plan's 64-token tiles.
+ */
+@kernel
+trusted fun metal_matmul_nvfp4_grouped(w: KernelU8Buffer, x: KernelF32Buffer, xmap: KernelU32Buffer,
+    y: KernelF32Buffer, scales: KernelF32Buffer, plan: KernelU32Buffer, rows: int, cols: int,
+    nExpert: int, expertStride: int) {
+    metalTileGrouped(1, false, w, x, w, xmap, y, scales, plan, rows, cols, nExpert, expertStride,
+        64,
+        0, f32(0.0), f32(0.0), kernelSharedF32(2304), kernelSharedF32(2304), kernelSharedF32(1024))
+}
+
+/** matmul_nvfp4_grouped of Q8_0 experts. */
+@kernel
+trusted fun metal_matmul_q8_0_grouped(w: KernelU8Buffer, x: KernelF32Buffer, xmap: KernelU32Buffer,
+    y: KernelF32Buffer, scales: KernelF32Buffer, plan: KernelU32Buffer, rows: int, cols: int,
+    nExpert: int, expertStride: int) {
+    metalTileGrouped(0, false, w, x, w, xmap, y, scales, plan, rows, cols, nExpert, expertStride,
+        64,
+        0, f32(0.0), f32(0.0), kernelSharedF32(2304), kernelSharedF32(2304), kernelSharedF32(1024))
+}
+
+/** matmul_nvfp4_grouped of Q5_K experts. */
+@kernel
+trusted fun metal_matmul_q5_k_grouped(w: KernelU8Buffer, x: KernelF32Buffer, xmap: KernelU32Buffer,
+    y: KernelF32Buffer, scales: KernelF32Buffer, plan: KernelU32Buffer, rows: int, cols: int,
+    nExpert: int, expertStride: int) {
+    metalTileGrouped(4, false, w, x, w, xmap, y, scales, plan, rows, cols, nExpert, expertStride,
+        64,
+        0, f32(0.0), f32(0.0), kernelSharedF32(2304), kernelSharedF32(2304), kernelSharedF32(1024))
+}
+
+/** matmul_nvfp4_grouped for a plan of 32-token tiles (moe_sort's tileSize 32): 4 SIMD groups a threadgroup. */
+@kernel
+trusted fun metal_matmul_nvfp4_grouped32(w: KernelU8Buffer, x: KernelF32Buffer,
+    xmap: KernelU32Buffer,
+    y: KernelF32Buffer, scales: KernelF32Buffer, plan: KernelU32Buffer, rows: int, cols: int,
+    nExpert: int, expertStride: int) {
+    metalTileGrouped(1, false, w, x, w, xmap, y, scales, plan, rows, cols, nExpert, expertStride,
+        32,
+        0, f32(0.0), f32(0.0), kernelSharedF32(2304), kernelSharedF32(2304), kernelSharedF32(1024))
+}
+
+/** matmul_q8_0_grouped for a plan of 32-token tiles. */
+@kernel
+trusted fun metal_matmul_q8_0_grouped32(w: KernelU8Buffer, x: KernelF32Buffer,
+    xmap: KernelU32Buffer,
+    y: KernelF32Buffer, scales: KernelF32Buffer, plan: KernelU32Buffer, rows: int, cols: int,
+    nExpert: int, expertStride: int) {
+    metalTileGrouped(0, false, w, x, w, xmap, y, scales, plan, rows, cols, nExpert, expertStride,
+        32,
+        0, f32(0.0), f32(0.0), kernelSharedF32(2304), kernelSharedF32(2304), kernelSharedF32(1024))
+}
+
+/** matmul_q5_k_grouped for a plan of 32-token tiles. */
+@kernel
+trusted fun metal_matmul_q5_k_grouped32(w: KernelU8Buffer, x: KernelF32Buffer,
+    xmap: KernelU32Buffer,
+    y: KernelF32Buffer, scales: KernelF32Buffer, plan: KernelU32Buffer, rows: int, cols: int,
+    nExpert: int, expertStride: int) {
+    metalTileGrouped(4, false, w, x, w, xmap, y, scales, plan, rows, cols, nExpert, expertStride,
+        32,
+        0, f32(0.0), f32(0.0), kernelSharedF32(2304), kernelSharedF32(2304), kernelSharedF32(1024))
+}
+
+/**
+ * matmul_nvfp4_grouped under the CUDA set's register-direct name (its weights skip shared memory there). Apple GPUs
+ * stage the dequantized f32 weights in threadgroup memory for the tile loads, so this is matmul_nvfp4_grouped.
+ */
+@kernel
+trusted fun metal_matmul_nvfp4_grouped_rd(w: KernelU8Buffer, x: KernelF32Buffer,
+    xmap: KernelU32Buffer,
+    y: KernelF32Buffer, scales: KernelF32Buffer, plan: KernelU32Buffer, rows: int, cols: int,
+    nExpert: int, expertStride: int) {
+    metalTileGrouped(1, false, w, x, w, xmap, y, scales, plan, rows, cols, nExpert, expertStride,
+        64,
+        0, f32(0.0), f32(0.0), kernelSharedF32(2304), kernelSharedF32(2304), kernelSharedF32(1024))
+}
+
+/** matmul_nvfp4_grouped of the int8 activations (qx, sx) quantize_rows_i8 made of x; xmap indexes their rows. */
+@kernel
+trusted fun metal_matmul_nvfp4_grouped_i8(w: KernelU8Buffer, qx: KernelU8Buffer,
+    xmap: KernelU32Buffer, y: KernelF32Buffer, scales: KernelF32Buffer, plan: KernelU32Buffer,
+    rows: int, cols: int, nExpert: int, expertStride: int, sx: KernelF32Buffer) {
+    metalTileGrouped(1, true, w, sx, qx, xmap, y, scales, plan, rows, cols, nExpert, expertStride,
+        64,
+        0, f32(0.0), f32(0.0), kernelSharedF32(2304), kernelSharedF32(2304), kernelSharedF32(1024))
+}
+
+/** matmul_nvfp4_grouped_i8 of Q8_0 experts. */
+@kernel
+trusted fun metal_matmul_q8_0_grouped_i8(w: KernelU8Buffer, qx: KernelU8Buffer,
+    xmap: KernelU32Buffer, y: KernelF32Buffer, scales: KernelF32Buffer, plan: KernelU32Buffer,
+    rows: int, cols: int, nExpert: int, expertStride: int, sx: KernelF32Buffer) {
+    metalTileGrouped(0, true, w, sx, qx, xmap, y, scales, plan, rows, cols, nExpert, expertStride,
+        64,
+        0, f32(0.0), f32(0.0), kernelSharedF32(2304), kernelSharedF32(2304), kernelSharedF32(1024))
+}
+
+/** matmul_nvfp4_grouped_i8 of Q5_K experts. */
+@kernel
+trusted fun metal_matmul_q5_k_grouped_i8(w: KernelU8Buffer, qx: KernelU8Buffer,
+    xmap: KernelU32Buffer, y: KernelF32Buffer, scales: KernelF32Buffer, plan: KernelU32Buffer,
+    rows: int, cols: int, nExpert: int, expertStride: int, sx: KernelF32Buffer) {
+    metalTileGrouped(4, true, w, sx, qx, xmap, y, scales, plan, rows, cols, nExpert, expertStride,
+        64,
+        0, f32(0.0), f32(0.0), kernelSharedF32(2304), kernelSharedF32(2304), kernelSharedF32(1024))
+}
+
+/**
+ * The experts' fused gate-up: matmul_nvfp4_grouped_i8 of the rows features + rows (features = rows / 2, gate rows
+ * first, then up), y[offsets[e] + t][feature] = SiTU(gate, up) as the situ kernel computes it (beta, lb).
+ */
+@kernel
+trusted fun metal_matmul_nvfp4_grouped_i8_situ(w: KernelU8Buffer, qx: KernelU8Buffer,
+    xmap: KernelU32Buffer, y: KernelF32Buffer, scales: KernelF32Buffer, plan: KernelU32Buffer,
+    rows: int, cols: int, nExpert: int, expertStride: int, sx: KernelF32Buffer, beta: f32,
+    lb: f32) {
+    metalTileGrouped(1, true, w, sx, qx, xmap, y, scales, plan, rows, cols, nExpert, expertStride,
+        64,
+        1, beta, lb, kernelSharedF32(2304), kernelSharedF32(2304), kernelSharedF32(1024))
+}
+
+/**
+ * matmul_nvfp4_grouped_i8_situ with its rows quantized as quantize_rows_i8 does them: y holds the int8 words of each
+ * output row (features / 4 words) and packedScales its scale for each 32 features, bit for bit those of
+ * quantize_rows_i8 on the situ kernel's output (features a multiple of 64). A threadgroup's 32 features of a token
+ * are one group of 32: after the SiTU values meet in threadgroup memory, a thread takes a word of two of the tile's
+ * tokens, 8 lanes a token.
+ */
+@kernel
+trusted fun metal_matmul_nvfp4_grouped_i8_situ_pack(w: KernelU8Buffer, qx: KernelU8Buffer,
+    xmap: KernelU32Buffer, y: KernelU32Buffer, scales: KernelF32Buffer, plan: KernelU32Buffer,
+    rows: int, cols: int, nExpert: int, expertStride: int, sx: KernelF32Buffer, beta: f32, lb: f32,
+    packedScales: KernelF32Buffer) {
+    val t = kernelGroupIdY()
+    if (t >= plan.load(nExpert + 1)) return
+    val act = kernelSharedF32(2304)
+    metalTileGrouped(1, true, w, sx, qx, xmap, packedScales, scales, plan, rows, cols, nExpert,
+        expertStride, 64, 2, beta, lb, act, kernelSharedF32(2304), kernelSharedF32(1024))
+    kernelBarrier()
+    val expert = plan.load(nExpert + 2 + 2 * t)
+    val first = plan.load(nExpert + 3 + 2 * t)
+    val offset = plan.load(expert)
+    val count = plan.load(expert + 1) - offset
+    val features = rows / 2
+    val featureBase = kernelGroupId() * 32
+    val local = kernelLocalId()
+    val word = local & 7
+    val lo = (word >> 2) * 16 + (word & 3) * 2
+    for (half in 0 until 2) {
+        val token = (local >> 3) + half * 32
+        val live = first + token < count
+        val at = token * 33 + lo
+        val a = if (live) act.load(at) else f32(0.0)
+        val b = if (live) act.load(at + 8) else f32(0.0)
+        val c = if (live) act.load(at + 1) else f32(0.0)
+        val d = if (live) act.load(at + 9) else f32(0.0)
+        val inv = metalQuantizeInverse(a, b, c, d)
+        if (live) {
+            val row = offset + first + token
+            y.store(row * (features / 4) + featureBase / 4 + word, metalQuantizeWord(a, b, c, d,
+                inv))
+            if (word == 0) packedScales.store(row * (features / 32) + featureBase / 32,
+                metalQuantizeScale(inv))
+        }
+    }
+}
