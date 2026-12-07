@@ -64,6 +64,83 @@ Q4_MM(qwen4_mm_f32_32, 2, 32)
 Q4_MM(qwen4_mm_f32_128, 2, 128)
 Q4_MM(qwen4_mm_f32_256, 2, 256)
 
+// The activations of T tokens as GGML Q8_0 does them for a Q8_0 dot (quantize_row_q8_0): per 32 values d = max|x| / 127,
+// q = round(x / d). xq [T][cols] int8, xd [T][cols / 32]. One warp a block of 32.
+extern "C" __global__ void qwen4_quant_x_b(const float *x, signed char *xq, float *xd, unsigned cols, unsigned T, unsigned xStride) {
+    const unsigned item = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned blocks = cols / 32;
+    if (item >= blocks * T) return;
+    const unsigned t = item / blocks, blk = item % blocks;
+    const float v = x[static_cast<unsigned long long>(t) * xStride + blk * 32 + lane];
+    float amax = fabsf(v);
+    for (unsigned width = 16; width; width /= 2) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, width));
+    const float d = amax / 127.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    xq[static_cast<unsigned long long>(t) * cols + blk * 32 + lane] = static_cast<signed char>(roundf(v * id));
+    if (lane == 0) xd[static_cast<unsigned long long>(t) * blocks + blk] = d;
+}
+
+// y[t][row] = W[row] . x[t] for repacked Q8_0 W and Q8_0-quantized x: per 16 quants, four dp4a per token, scaled by
+// the weight's and the token's block scales.
+template <int TPR>
+static __device__ __forceinline__ void q4_mm8(const unsigned char *w, const signed char *xq, const float *xd, float *y, unsigned rows,
+    unsigned cols, unsigned T, unsigned yStride) {
+    constexpr unsigned RPB = 256 / TPR;
+    __shared__ float partial[8][Q4_MAXT];
+    const unsigned t0 = threadIdx.x % TPR, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const unsigned row = blockIdx.x * RPB + threadIdx.x / TPR;
+    const unsigned blocks = cols / 32;
+    float sums[Q4_MAXT];
+    #pragma unroll
+    for (unsigned t = 0; t < Q4_MAXT; ++t) sums[t] = 0.0f;
+    if (row < rows) {
+        const unsigned char *r = w + row * (static_cast<unsigned long long>(blocks) * 34);
+        for (unsigned ch = t0; ch < cols / 16; ch += TPR) {
+            const int4 q = *reinterpret_cast<const int4 *>(r + static_cast<unsigned long long>(ch) * 16);
+            const float ws = q4_half(r + cols + (ch / 2) * 2);
+            #pragma unroll
+            for (unsigned t = 0; t < Q4_MAXT; ++t) {
+                if (t < T) {
+                    const int4 xv = *reinterpret_cast<const int4 *>(xq + static_cast<unsigned long long>(t) * cols + ch * 16);
+                    int acc = __dp4a(q.x, xv.x, 0);
+                    acc = __dp4a(q.y, xv.y, acc);
+                    acc = __dp4a(q.z, xv.z, acc);
+                    acc = __dp4a(q.w, xv.w, acc);
+                    sums[t] = fmaf(float(acc), ws * xd[static_cast<unsigned long long>(t) * blocks + ch / 2], sums[t]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < Q4_MAXT; ++t)
+        for (unsigned width = 16; width; width /= 2) sums[t] += __shfl_xor_sync(0xffffffffu, sums[t], width);
+    if (TPR == 32) {
+        if (lane == 0 && row < rows) {
+            #pragma unroll
+            for (unsigned t = 0; t < Q4_MAXT; ++t) if (t < T) y[static_cast<unsigned long long>(t) * yStride + row] = sums[t];
+        }
+        return;
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (unsigned t = 0; t < Q4_MAXT; ++t) partial[warp][t] = sums[t];
+    }
+    __syncthreads();
+    if (t0 < T && row < rows) {
+        float total = 0.0f;
+        const unsigned first = (threadIdx.x / TPR) * (TPR / 32);
+        for (unsigned i = 0; i < TPR / 32; ++i) total += partial[first + i][t0];
+        y[static_cast<unsigned long long>(t0) * yStride + row] = total;
+    }
+}
+
+#define Q4_MM8(NAME, TPR) \
+extern "C" __global__ void NAME(const unsigned char *w, const signed char *xq, const float *xd, float *y, unsigned rows, unsigned cols, \
+    unsigned T, unsigned yStride) { q4_mm8<TPR>(w, xq, xd, y, rows, cols, T, yStride); }
+Q4_MM8(qwen4_mm8_q8r_32, 32)
+Q4_MM8(qwen4_mm8_q8r_128, 128)
+Q4_MM8(qwen4_mm8_q8r_256, 256)
+
 // res[t][c][i] = emb[t][i].
 extern "C" __global__ void qwen4_hc_init_b(const float *emb, float *res, unsigned n, unsigned hc, unsigned T, unsigned embStride) {
     const unsigned long long item = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;

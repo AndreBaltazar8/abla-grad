@@ -797,6 +797,10 @@ private fun q4MmShape(args: KernelArgs, problem: array<int>): bool =
 private val q4MmArgs = [q4P, q4P, q4P, q4U, q4U, q4U, q4U, q4U]
 private fun q4Any(args: KernelArgs, problem: array<int>): bool = problem[0] > 0
 private fun q4Tokens2(args: KernelArgs, problem: array<int>): bool = q4T(problem[1])
+private val q4Mm8Args = [q4P, q4P, q4P, q4P, q4U, q4U, q4U, q4U]
+private fun q4Mm8Shape(args: KernelArgs, problem: array<int>): bool =
+    args.words[4] == problem[0] && args.words[5] > 0 && args.words[5] % 256 == 0 && q4T(args.words[6]) &&
+        args.words[0] % 16 == 0 && args.words[1] % 16 == 0
 private val cudaQwen4BatchKernels = [
     CudaKernelSpec("qwen4_mm_q8r_32", kernelQwen4Batch, 8, 256, q4MmArgs, q4MmShape),
     CudaKernelSpec("qwen4_mm_q8r_128", kernelQwen4Batch, 2, 256, q4MmArgs, q4MmShape),
@@ -807,6 +811,11 @@ private val cudaQwen4BatchKernels = [
     CudaKernelSpec("qwen4_mm_f32_32", kernelQwen4Batch, 8, 256, q4MmArgs, q4MmShape),
     CudaKernelSpec("qwen4_mm_f32_128", kernelQwen4Batch, 2, 256, q4MmArgs, q4MmShape),
     CudaKernelSpec("qwen4_mm_f32_256", kernelQwen4Batch, 1, 256, q4MmArgs, q4MmShape),
+    CudaKernelSpec("qwen4_quant_x_b", kernelQwen4Batch, 8, 256, [q4P, q4P, q4P, q4U, q4U, q4U],
+        { args, problem -> args.words[3] % 32 == 0 && q4T(args.words[4]) && problem[0] == args.words[3] / 32 * args.words[4] && args.words[5] % 32 == 0 }),
+    CudaKernelSpec("qwen4_mm8_q8r_32", kernelQwen4Batch, 8, 256, q4Mm8Args, q4Mm8Shape),
+    CudaKernelSpec("qwen4_mm8_q8r_128", kernelQwen4Batch, 2, 256, q4Mm8Args, q4Mm8Shape),
+    CudaKernelSpec("qwen4_mm8_q8r_256", kernelQwen4Batch, 1, 256, q4Mm8Args, q4Mm8Shape),
     CudaKernelSpec("qwen4_hc_init_b", kernelQwen4Batch, 256, 256, [q4P, q4P, q4U, q4U, q4U, q4U],
         { args, problem -> q4T(args.words[4]) && args.words[2] * args.words[3] * args.words[4] == problem[0] }),
     CudaKernelSpec("qwen4_hc_post_norm_b", kernelQwen4Batch, 1, 1024, [q4P, q4P, q4P, q4P, q4P, q4F, q4U, q4F, q4U, q4U, q4U], q4Tokens2, 2),

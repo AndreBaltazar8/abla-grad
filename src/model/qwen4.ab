@@ -391,7 +391,7 @@ class Qwen4BatchScratch(
     val qkvz: int, val qkvzStride: int, val conv: int, val ba: int, val o: int,
     val router: int, val routerStride: int, val ids: int, val weights: int, val actE: int, val downE: int,
     val shGU: int, val shAct: int, val shDown: int, val logits: int, val score: int, val scoreStride: int, val sel: int, val selStride: int,
-    val total: int
+    val xq: int, val xd: int, val total: int
 )
 
 private fun batchScratchFor(config: Qwen4Config, maxCtx: int): Qwen4BatchScratch {
@@ -449,9 +449,12 @@ private fun batchScratchFor(config: Qwen4Config, maxCtx: int): Qwen4BatchScratch
     val score = cursor.take(T * scoreStride)
     val selStride = config.indexerTopK + ratio + 1
     val sel = cursor.take(T * selStride)
+    // a matmul's Q8_0-quantized activations: int8 values and per-32 scales (the widest input is hc * n)
+    val xq = cursor.take(T * wide / 4)
+    val xd = cursor.take(T * wide / 32)
     Qwen4BatchScratch(res, xn, lo, loStride, mixed, blockOut, emb, ple, step, pleKey, pleValue, pleKeyN, pleQueryN, pleGated, pleNorm,
         qkv, qkvStride, q, qgate, att, idxQ, idxK, qkvz, qkvzStride, conv, ba, o, router, routerStride, ids, weights, actE, downE,
-        shGU, shAct, shDown, logits, score, scoreStride, sel, selStride, cursor.at)
+        shGU, shAct, shDown, logits, score, scoreStride, sel, selStride, xq, xd, cursor.at)
 }
 
 // The QSA indexer's device memory, per attention layer an f16 raw key per position and an f16 pooled key per block,
@@ -1130,12 +1133,26 @@ trusted fun Qwen4Model.readLogits(var backend: Backend): array<f32>? {
 
 // ---- the batched forward: T tokens (1 <= T <= QWEN4_MAX_BATCH) at positions pos .. pos + T - 1 ----
 
+// ABLA_GRAD_QWEN4_INT8_ACT=1 quantizes the batched Q8_0 matmuls' activations to Q8_0 and uses integer dots: prompts
+// 30% faster (1.69 against 2.19 ms of GPU a token), but further from llama.cpp (33-token mean KL 0.0083 against 0.0060)
+// and from the decode path's numerics, which a draft verification should match.
+private val qwen4Int8Activations = processEnvironmentOr("ABLA_GRAD_QWEN4_INT8_ACT", "") != ""
+
 // y[t] = W . x[t] over the batch scratch, for t < T (token strides in floats).
 private fun Qwen4Model.mm(var backend: Backend, w: WeightRef, x: int, xStride: int, y: int, yStride: int, T: int): bool {
     val kind = qwen4FastKind(w)
     if (kind == "") {
         qwen4Error = "no batched matvec for ${ggmlTypeName(w.type)} with ${w.cols} columns"
         return false
+    }
+    if (kind == "q8r" && qwen4Int8Activations) {
+        // Q8_0 activations and integer dots, as GGML's own Q8_0 dot product does them
+        val ok = backend.launch("qwen4_quant_x_b",
+            kernelArgs().pointer(this.bscratch, x).pointer(this.bscratch, this.b.xq).pointer(this.bscratch, this.b.xd).u32(w.cols).u32(T).u32(xStride),
+            [w.cols / 32 * T])
+        return ok && backend.launch("qwen4_mm8_q8r_${qwen4ThreadsPerRow(w.rows)}",
+            kernelArgs().pointer(this.arena, w.offset).pointer(this.bscratch, this.b.xq).pointer(this.bscratch, this.b.xd).pointer(this.bscratch, y)
+                .u32(w.rows).u32(w.cols).u32(T).u32(yStride), [w.rows])
     }
     backend.launch("qwen4_mm_${kind}_${qwen4ThreadsPerRow(w.rows)}",
         kernelArgs().pointer(this.arena, w.offset).pointer(this.bscratch, x).pointer(this.bscratch, y).u32(w.rows).u32(w.cols)
