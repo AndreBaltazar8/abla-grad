@@ -118,7 +118,10 @@ extern "C" __global__ void __launch_bounds__(256) train_hgemm(const float *A, co
     unsigned aDiv, unsigned bDiv) {
     __shared__ __align__(16) unsigned short smA[2][5120];
     __shared__ __align__(16) unsigned short smB[2][5120];
-    const unsigned batch = blockIdx.y / mTiles, m0 = (blockIdx.y % mTiles) * 128, n0 = blockIdx.x * 128;
+    // the m tiles of one n tile run next to each other, so each 128-row slice of B is read from memory once (B can
+    // exceed the L2 cache: the output layer's weights, 2x faster forward), while A's few m tiles stay cached
+    const unsigned batch = blockIdx.y / mTiles, tile = (blockIdx.y % mTiles) * gridDim.x + blockIdx.x;
+    const unsigned m0 = (tile % mTiles) * 128, n0 = (tile / mTiles) * 128;
     A += (batch / aDiv) * sA;
     B += (batch / bDiv) * sB;
     C += batch * sC;

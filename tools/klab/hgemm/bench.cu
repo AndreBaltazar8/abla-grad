@@ -188,7 +188,8 @@ int main() {
             candTotal += tC * s.count;
         }
         const double flops = 2.0 * s.M * s.N * s.K * s.batches;
-        printf("%-26s %s  error %.2e (reference %.2e)  diff %.1e", s.name, pass ? "ok  " : "FAIL", errC, errR, rel);
+        printf("%-26s M%u N%u K%u x%u %s%s  %s  error %.2e (reference %.2e)  diff %.1e", s.name, s.M, s.N, s.K, s.batches,
+            s.transA ? "T" : "N", s.transB ? "T" : "N", pass ? "ok  " : "FAIL", errC, errR, rel);
         if (pass && s.count > 0)
             printf("  %8.3f ms vs %8.3f ms  %6.1f TFLOPS  %.3fx", tC, tR, flops / tC / 1e9, tR / tC);
         printf("%s\n", finite ? (padding ? "" : "  (wrote past column N)") : "  (non-finite outputs)");

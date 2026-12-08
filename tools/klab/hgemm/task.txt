@@ -2,7 +2,9 @@
 
 You are optimizing one CUDA kernel of a training engine, on an NVIDIA RTX 4090 (Ada, sm_89): 128 SMs, 72 MB L2,
 about 1 TB/s of memory bandwidth, about 165 TFLOPS of bf16 tensor-core math with f32 accumulation, 100 KB of shared
-memory per block at most (opt-in above 48 KB needs cudaFuncSetAttribute in launch_candidate).
+memory per block at most. Static __shared__ arrays are limited to 48 KB in total; above that, use one
+`extern __shared__` buffer and call cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes)
+in launch_candidate before launching with that many dynamic shared bytes.
 
 The kernel computes C = alpha * op(A) op(B) + beta * C for row-major f32 matrices, batched: batch i (0 <= i < batches)
 reads A matrix i / aDiv (element offset (i / aDiv) * sA), B matrix i / bDiv, and writes C matrix i (offset i * sC).
